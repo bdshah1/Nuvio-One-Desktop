@@ -15,7 +15,7 @@ import kotlin.concurrent.withLock
 internal data class AccountOwnerKey(val user: UUID, val slot: Int, val profile: UUID)
 internal data class AccountOwner(val key: AccountOwnerKey, val linkedId: String?, val linkRevision: Long)
 
-internal data class AccountCapabilities(val browse: Boolean = true, val write: Boolean = false)
+internal data class AccountCapabilities(val browse: Boolean = true, val write: Boolean = false, val history: Boolean = false)
 internal data class AccountStatus(
     val status: String,
     val identity: AccountIdentity? = null,
@@ -28,6 +28,9 @@ internal data class ActivationState(val status: String, val handle: String, val 
 /** One server-owned account session per verified Nuvio profile. Durable storage is explicit opt-in. */
 internal class AccountService(private val transport: TVAccountTransport?, private val store: EncryptedAccountStore? = null,
                               private val writesEnabled: Boolean = false,
+                              private val historyEnabled: Boolean = false,
+                              private val historyVerifier: HistoryMediaVerifier? = null,
+                              private val historyMonotonic: () -> Long = { System.nanoTime() / 1_000_000L },
                               private val now: () -> Long = System::currentTimeMillis) {
     private data class Pending(
         val handle: String,
@@ -48,6 +51,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         var visitorData: String? = null,
         val cursors: LinkedHashMap<String, Cursor> = linkedMapOf(),
         var channelSlice: ChannelSlice? = null,
+        var history: AccountHistoryTracker? = null,
         var touched: Long,
     )
     private data class Cursor(val token: String, val type: Int, val grouped: Boolean,
@@ -59,7 +63,8 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     private val pendingSlots = Semaphore(32)
     private val locks = Array(32) { ReentrantLock() }
     private val maxGrants = Semaphore(32)
-    private val capabilities = AccountCapabilities(transport != null, transport != null && writesEnabled)
+    private val capabilities = AccountCapabilities(transport != null, transport != null && writesEnabled,
+        historyEnabled && historyVerifier != null && transport?.historyTrackingAvailable == true)
 
     private fun lock(key: AccountOwnerKey) = locks[((31 * key.user.hashCode() + key.slot) and Int.MAX_VALUE) % locks.size]
 
@@ -102,6 +107,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
                     browse(owner, action, args, transport)
                 "playlist-membership", "playlist-add", "playlist-remove" ->
                     playlistMembership(owner, action, args, transport)
+                "history-start", "history-update", "history-stop" -> history(owner, action, args, transport)
                 else -> throw EngineException(404, "unsupported_account_action")
             }
         }
@@ -317,6 +323,32 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         }
         ensureToken(owner, grant, transport, force = true)
         return read()
+    }
+
+    private fun history(owner: AccountOwner, action: String, args: JsonObject, transport: TVAccountTransport): Any {
+        if (!capabilities.history || !historyEnabled)
+            throw EngineException(403, "history_reporting_disabled")
+        val verifier = historyVerifier ?: throw EngineException(403, "history_reporting_disabled")
+        val grant = grants[owner.key] ?: throw EngineException(401, "youtube_not_connected")
+        grant.touched = now()
+        // This state belongs to the selected immutable grant and disappears
+        // automatically when it is disconnected, replaced or revoked.
+        val tracker = grant.history ?: run {
+            if (action != "history-start") throw EngineException(404, "history_session_not_found")
+            AccountHistoryTracker(owner.key, verifier, now, historyMonotonic).also { grant.history = it }
+        }
+        if (action == "history-stop") return tracker.stop(args)
+        val operations = object : HistoryOperations {
+            override fun permission() = accountRead(owner, grant, transport) { transport.historyPermission(grant.tokens, grant.identity) }
+            override fun prepare(videoId: String, nonce: String) = accountRead(owner, grant, transport) {
+                transport.prepareHistory(grant.tokens, grant.identity, videoId, nonce)
+            }
+            override fun begin(context: HistoryTrackingContext, startMs: Long) =
+                transport.beginHistory(grant.tokens, grant.identity, context, startMs)
+            override fun report(context: HistoryTrackingContext, startMs: Long, endMs: Long) =
+                transport.reportHistory(grant.tokens, grant.identity, context, startMs, endMs)
+        }
+        return if (action == "history-start") tracker.start(args, operations) else tracker.update(args, operations)
     }
 
     private fun playlistMembership(owner: AccountOwner, action: String, args: JsonObject, transport: TVAccountTransport): Map<String, List<PlaylistMembership>> {

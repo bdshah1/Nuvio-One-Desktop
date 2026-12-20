@@ -14,7 +14,8 @@ ENV ONETUBE_BIND=0.0.0.0 \
     ONETUBE_ACCOUNT_STORE_DIR=/data/grants \
     ONETUBE_ACCOUNT_STORE_KEY_FILE=/run/secrets/onetube_account_store_key \
     ONETUBE_ACCOUNT_LINK_SYNC_ENABLED=false \
-    ONETUBE_ACCOUNT_WRITES_ENABLED=false
+    ONETUBE_ACCOUNT_WRITES_ENABLED=false \
+    ONETUBE_ACCOUNT_HISTORY_ENABLED=false
 EXPOSE 8099
 HEALTHCHECK --interval=15s --timeout=5s --retries=3 CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8099; printf "GET /health HTTP/1.0\r\n\r\n" >&3; read -r status <&3; [[ "$status" == *" 200 "* ]]'
 ENTRYPOINT ["java", "-Xmx192m", "-XX:MaxMetaspaceSize=128m", "-Duser.home=/tmp", "-cp", "/app/lib/*", "home.nuvio.onetube.ServerKt"]

@@ -27,6 +27,21 @@ An access-token rejection triggers a single refresh and read retry. Client confi
 
 Fixture tests exercise activation pacing and expiry, verified account selection, profile/owner binding, cursor isolation, link conflicts, token rotation, encryption, exclusive writer locking, and upstream renderer projections. Live Google pairing and personalized payloads remain owner acceptance work. No real OAuth tokens are required for the tests.
 
+## Offline account watch-history proof
+
+The pinned One Desktop `YouTubeEngine.updateHistoryPosition` calls `YouTubeMediaItemService.updateHistoryPosition`. Its `FormatInfoWrapper.syncWithAuthInfoIfNeeded` requests signed-in video metadata using the engine's `TV_DOWNGRADED` client, version `5.20260901`; `VideoInfo.parseTrackingParams` extracts the watchtime URL's `ei`, `vm`, and `of`. Its singleton `TrackingService` creates a playback record and then reports a watchtime range using a playback nonce from singleton `AppService`. Those global account and nonce objects cannot serve an isolated multi-user Web account service. One's public media resolution plus authenticated metadata is conceptually compatible, subject to obtaining valid selected-account tracking metadata. The retained SmartTubeIOS source also describes a WEB-authenticated tracking-URL request with optional Bearer fallback; its TV 7.x tracking metadata and actual credit were reported inconsistently. Neither establishes that the current Web grant provides credited history reporting.
+
+The local test adapter implements the scoped contract without executing a Google tracking request. An independent `ONETUBE_ACCOUNT_HISTORY_ENABLED` flag defaults off. Even when set, the actual TV transport advertises no tracking capability and no trusted media verifier is configured. The existing public relay does not attest media delivery to this account provider. Google has no supported public history-write API or reliable paused-history read in the retained One implementation. Permission for the undocumented tracking interface, authenticated TV metadata availability, the account's paused-history behavior, and actual Google History acceptance all require separate qualification. The adapter does not import browser cookies or send tracking pings, alter paused-history settings, or replay existing self-hosted Nuvio progress.
+
+The fixture-qualified route contract is:
+
+- `status.capabilities.history` is false unless the flag, qualified transport and trusted media verifier are present.
+- `history-start` takes `videoId`, `mediaSessionId`, `positionMs`, `durationMs`, `rate` and explicit `consent:true`, alongside normal verified account/profile request fields. The client invokes this only after actual media time has advanced. The provider independently requires trusted evidence of active, recent media delivery for the same owner/profile/video, then creates an opaque UUID handle and private playback nonce, without crediting pre-handshake progress. A paused or unverified account policy yields `paused` or `unavailable`.
+- `history-update` takes `handle`, sequential integer `sequence` starting at one, observed `positionMs`, `rate`, `state` (playing, paused, seeking, buffering, ended), and `consent:true`. Only contiguous forward samples supported by monotonic server elapsed time and playback speed are eligible. Seek discontinuities, buffering, expired proof, repeated sequence numbers, paused/unknown history and unplayed tail receive no credit. A confirmed first interval creates the account-specific record, then reports the exact interval. Ambiguous mutations close the session without replay. Results return the next sequence and accepted, ignored, or closed status.
+- `history-stop` takes the handle and discards the session without a Google request. Disconnect, profile replacement and process restart also discard sessions. The transient session lifetime is at most 90 minutes, independent of the seven-day media duration bound.
+
+The pure `HistoryProtocol` fixture parses authenticated player response metadata only for the exact video and allowed HTTPS tracking paths, builds the fixed-host One playback/watchtime query with a private nonce, specifies only the observed interval, and never emits a synthetic `final=1`. A 2xx/empty reply is only a transport acknowledgement and is insufficient to verify account attribution. The current production implementation intentionally has no HTTP tracking execution.
+
 ## Private container candidate
 
 Use the existing pinned JRE 21 Jammy base in `provider/Dockerfile`. The Dockerfile packages the already-tested distribution; it does not execute Gradle or fetch dependencies during image creation. Assemble a new staging context containing only `Dockerfile` and `lib/` from `provider/build/install/provider/`. The context must contain no grant data, secret files, local state, test artifacts, or working-tree credentials.
@@ -56,6 +71,7 @@ ONETUBE_ACCOUNT_STORE_DIR: "/data/grants"
 ONETUBE_ACCOUNT_STORE_KEY_FILE: "/run/secrets/onetube_account_store_key"
 ONETUBE_ACCOUNT_LINK_SYNC_ENABLED: "true"
 ONETUBE_ACCOUNT_WRITES_ENABLED: "false"
+ONETUBE_ACCOUNT_HISTORY_ENABLED: "false"
 ONETUBE_NATIVE_ENABLED: "false"
 ```
 

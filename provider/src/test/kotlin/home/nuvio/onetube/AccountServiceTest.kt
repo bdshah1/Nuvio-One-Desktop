@@ -209,6 +209,45 @@ class AccountServiceTest {
         assertEquals("yt-page:987654321", transport.relatedIdentity)
     }
 
+    @Test fun historyCapabilityRequiresQualifiedTransportFlagVerifierAndSelectedGrant() {
+        val mediaId = "a".repeat(32)
+        val videoId = "11111111111"
+        val verifyMedia = HistoryMediaVerifier { key, id ->
+            HistoryMediaProof(key, id, videoId, 60_000, now + 60_000, now, true, false)
+        }
+        val disabled = AccountService(transport, historyEnabled = true, historyVerifier = verifyMedia) { now }
+        assertFalse((disabled.dispatch(owner, "status", JsonObject()) as AccountStatus).capabilities.history)
+        transport.historySupport = true
+        val flagOff = AccountService(transport, historyVerifier = verifyMedia) { now }
+        assertFalse((flagOff.dispatch(owner, "status", JsonObject()) as AccountStatus).capabilities.history)
+        val noVerifier = AccountService(transport, historyEnabled = true) { now }
+        assertFalse((noVerifier.dispatch(owner, "status", JsonObject()) as AccountStatus).capabilities.history)
+        assertFalse(GoogleTVAccountTransport({ issuedConfiguration }).historyTrackingAvailable)
+        val qualified = AccountService(transport, historyEnabled = true, historyVerifier = verifyMedia,
+            historyMonotonic = { now }) { now }
+        fun authorize(account: AccountOwner, id: String) {
+            val activation = qualified.dispatch(account, "begin", JsonObject()) as ActivationState
+            now += 5000
+            qualified.dispatch(account, "poll", jsonObject("handle" to activation.handle))
+            val status = qualified.dispatch(account, "select", jsonObject("handle" to activation.handle, "identityId" to id)) as AccountStatus
+            assertTrue(status.capabilities.history)
+        }
+        authorize(owner, brand.id)
+        val start = qualified.dispatch(owner, "history-start", jsonObject("videoId" to videoId, "mediaSessionId" to mediaId,
+            "positionMs" to 0, "durationMs" to 60_000, "rate" to 1.0, "consent" to true)) as HistoryStartResult
+        val handle = assertNotNull(start.handle)
+        assertEquals(brand.id, transport.historyIdentity)
+        authorize(other, identity.id)
+        val sample = jsonObject("handle" to handle, "sequence" to 1, "positionMs" to 5000, "rate" to 1.0,
+            "state" to "playing", "consent" to true)
+        assertEquals(404, assertFailsWith<EngineException> { qualified.dispatch(other, "history-update", sample) }.status)
+        assertEquals("accepted", (qualified.dispatch(owner, "history-update", sample) as HistoryUpdateResult).status)
+        assertEquals(brand.id, transport.historyIdentity)
+        assertEquals(listOf(brand.id to (0L to 5000L)), transport.historyReports)
+        qualified.dispatch(owner, "disconnect", JsonObject())
+        assertEquals(401, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
+    }
+
     @Test fun optionalLinkPublisherReturnsRevisionAndRejectsConcurrentUnlink() {
         val attempt = begin()
         now += 5000
@@ -311,6 +350,9 @@ class AccountServiceTest {
         var throwAfterPlaylistWrite = false
         var channelCount = 0
         var relatedIdentity: String? = null
+        var historySupport = false
+        var historyIdentity: String? = null
+        val historyReports = mutableListOf<Pair<String, Pair<Long, Long>>>()
         var onBrowse: (() -> Unit)? = null
 
         override fun begin() = DeviceChallenge("device-code", "USER-CODE", "https://yt.be/activate", now + 300_000, 5000)
@@ -327,6 +369,20 @@ class AccountServiceTest {
             return AccountTokens("access-${refreshCalls+1}", "refresh-${refreshCalls+1}", now + 120_000, "123456789012345678901", configuration)
         }
         override fun accounts(tokens: AccountTokens) = listOf(identity, brand)
+        override val historyTrackingAvailable: Boolean get() = historySupport
+        override fun historyPermission(tokens: AccountTokens, identity: AccountIdentity): HistoryPermission {
+            historyIdentity = identity.id
+            return HistoryPermission.ALLOWED
+        }
+        override fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String) =
+            HistoryTrackingContext(videoId, nonce, 60_000, "fixture-event", "fixture-visitor", "fixture-of")
+        override fun beginHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long) {
+            historyIdentity = identity.id
+        }
+        override fun reportHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long, endMs: Long) {
+            historyIdentity = identity.id
+            historyReports += identity.id to (startMs to endMs)
+        }
         override fun playlistMembership(tokens: AccountTokens, identity: AccountIdentity, videoId: String): List<PlaylistMembership> {
             playlistIdentity = identity.id
             return listOf(PlaylistMembership("WL", "Watch Later", selected))

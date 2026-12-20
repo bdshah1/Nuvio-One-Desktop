@@ -56,6 +56,17 @@ internal interface TVAccountTransport {
         throw EngineException(503, "playlist_management_unavailable")
     fun setPlaylistMembership(tokens: AccountTokens, identity: AccountIdentity, videoId: String, playlistId: String, selected: Boolean): Unit =
         throw EngineException(503, "playlist_management_unavailable")
+    // An actual implementation must first qualify account-bound tracking
+    // metadata, permission to use the undocumented service, and paused-history
+    // behavior. The bearer-only production transport intentionally has no
+    // history mutation path even when the local fixture flag is set.
+    val historyTrackingAvailable: Boolean get() = false
+    fun historyPermission(tokens: AccountTokens, identity: AccountIdentity): HistoryPermission = HistoryPermission.UNKNOWN
+    fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String): HistoryTrackingContext? = null
+    fun beginHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long): Unit =
+        throw EngineException(503, "history_tracking_unavailable")
+    fun reportHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long, endMs: Long): Unit =
+        throw EngineException(503, "history_tracking_unavailable")
 }
 
 /** Bounded, credential-isolated TV session requests. Fixed HTTPS URLs, no redirects, cookies, or logging. */

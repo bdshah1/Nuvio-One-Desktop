@@ -50,7 +50,8 @@ internal class AccountRoutes(
                 try { EncryptedAccountStore(directory, key) } finally { key.fill(0) }
             }.getOrNull()
             return AccountRoutes(AccountService(transport.takeIf { !storeEnabled || store != null }, store,
-                System.getenv("ONETUBE_ACCOUNT_WRITES_ENABLED") == "true"),
+                System.getenv("ONETUBE_ACCOUNT_WRITES_ENABLED") == "true",
+                historyEnabled = System.getenv("ONETUBE_ACCOUNT_HISTORY_ENABLED") == "true"),
                 System.getenv("ONETUBE_ACCOUNT_LINK_SYNC_ENABLED") == "true")
         }
     }
@@ -67,7 +68,8 @@ internal class AccountRoutes(
                 val action = exchange.requestURI.path.removePrefix("/onetube/v1/account/")
                 if (action !in setOf("status", "begin", "poll", "select", "cancel", "disconnect", "home",
                         "history", "subscriptions", "channels", "playlists", "playlist", "related", "more",
-                        "playlist-membership", "playlist-add", "playlist-remove"))
+                        "playlist-membership", "playlist-add", "playlist-remove",
+                        "history-start", "history-update", "history-stop"))
                     throw EngineException(404, "unsupported_account_action")
                 val bytes = exchange.requestBody.use { it.readNBytes(4097) }
                 if (bytes.size > 4096) throw EngineException(413, "request_too_large")
