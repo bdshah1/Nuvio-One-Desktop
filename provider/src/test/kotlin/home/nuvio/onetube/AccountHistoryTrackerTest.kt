@@ -20,8 +20,9 @@ class AccountHistoryTrackerTest {
     private var proofVideo = video
     private var proofActive = true
     private var proofTtl = 100_000L
+    private var proofClockSkew = 0L
     private val verifier = HistoryMediaVerifier { _, sessionId, _ ->
-        HistoryMediaProof(proofOwner, sessionId, proofVideo, duration, wall + proofTtl, wall, proofActive, false)
+        HistoryMediaProof(proofOwner, sessionId, proofVideo, duration, wall + proofTtl, wall + proofClockSkew, proofActive, false)
     }
     private val tracker = AccountHistoryTracker(owner, verifier, { wall }, { monotonic })
     private val operations = FixtureOperations()
@@ -29,10 +30,15 @@ class AccountHistoryTrackerTest {
     @Test fun reportsOnlyObservedIntervalsAndNoLongSeekOrPauseGaps() {
         val start = open(1000)
         assertEquals("ready", start.status)
-        val handle = assertNotNull(start.handle)
+        val oldHandle = assertNotNull(start.handle)
         assertTrue(operations.begins.isEmpty())
         assertEquals(1L, start.nextSequence)
-        assertEquals(handle, open(1000).handle)
+        val rebound = open(1000)
+        val handle = assertNotNull(rebound.handle)
+        assertNotEquals(oldHandle, handle)
+        assertEquals(1L, rebound.nextSequence)
+        assertEquals(404, assertFailsWith<EngineException> { tracker.stop(jsonObject("handle" to oldHandle)) }.status)
+        assertNotEquals(operations.prepared[0].nonce, operations.prepared[1].nonce)
         tick(5000)
         assertEquals("accepted", update(handle, 1, 6000).status)
         assertEquals(listOf(1000L), operations.begins.map { it.second })
@@ -60,6 +66,54 @@ class AccountHistoryTrackerTest {
         assertEquals(listOf(1000L to 6000L, 150_000_000L to 150_005_000L,
             100_005_000L to 100_010_000L, 100_010_000L to 100_015_000L), operations.ranges)
         assertEquals(1, operations.begins.size)
+    }
+
+    @Test fun reporterRebindAfterProgressUsesFreshSequenceAndBoundedStartAttempts() {
+        val first = assertNotNull(open(1000).handle)
+        tick(5000)
+        assertEquals("accepted", update(first, 1, 6000).status)
+        val replacement = open(6000)
+        val next = assertNotNull(replacement.handle)
+        assertNotEquals(first, next)
+        assertEquals(1L, replacement.nextSequence)
+        assertEquals(404, assertFailsWith<EngineException> { tracker.stop(jsonObject("handle" to first)) }.status)
+        tick(5000)
+        assertEquals("accepted", update(next, 1, 11_000).status)
+        assertEquals(listOf(1000L to 6000L, 6000L to 11_000L), operations.ranges)
+        assertNotEquals(operations.begins[0].first, operations.begins[1].first)
+        // A video-specific metadata failure does not poison later valid starts.
+        operations.prepareUnavailable = true
+        assertEquals("unavailable", open(11_000).status)
+        operations.prepareUnavailable = false
+        assertNotNull(open(11_000).handle)
+        repeat(4) { assertNotNull(open(11_000).handle) }
+        assertEquals(429, assertFailsWith<EngineException> { open(11_000) }.status)
+        tick(60_000)
+        assertNotNull(open(11_000).handle)
+    }
+
+    @Test fun durationRoundingToleranceClampsToShortestVerifiedDuration() {
+        duration = 62_000L
+        operations.metadataDuration = 59_500L // 2500ms shorter than trusted media
+        val handle = assertNotNull(open(58_000, browserDuration = 60_000).handle)
+        tick(2000)
+        assertEquals("accepted", update(handle, 1, 60_000).status)
+        assertEquals(listOf(58_000L to 59_500L), operations.ranges)
+        assertEquals("history_media_unverified", assertFailsWith<EngineException> {
+            open(58_000, browserDuration = 59_000) // proof differs by 3000ms
+        }.reason)
+    }
+
+    @Test fun trustedMediaProofAllowsSmallNodeClockSkewButNotStaleOrExpiredEvidence() {
+        proofClockSkew = 5000L
+        assertNotNull(open(0).handle)
+        proofClockSkew = 5001L
+        assertEquals("history_media_unverified", assertFailsWith<EngineException> { open(0) }.reason)
+        proofClockSkew = -120_001L
+        assertEquals("history_media_unverified", assertFailsWith<EngineException> { open(0) }.reason)
+        proofClockSkew = 1000L
+        proofTtl = 0L
+        assertEquals("history_media_unverified", assertFailsWith<EngineException> { open(0) }.reason)
     }
 
     @Test fun proofAndConsentAndPausedPolicyFailClosed() {
@@ -162,8 +216,8 @@ class AccountHistoryTrackerTest {
         assertEquals(1, operations.begins.size)
     }
 
-    private fun open(position: Long, consent: Boolean = true) = tracker.start(jsonObject(
-        "videoId" to video, "mediaSessionId" to media, "durationMs" to duration, "positionMs" to position,
+    private fun open(position: Long, consent: Boolean = true, browserDuration: Long = duration) = tracker.start(jsonObject(
+        "videoId" to video, "mediaSessionId" to media, "durationMs" to browserDuration, "positionMs" to position,
         "rate" to 1.0, "consent" to consent), operations)
     private fun update(handle: String, seq: Long, position: Long, state: String = "playing", consent: Boolean = true) =
         tracker.update(sample(handle, seq, position, state, consent), operations)
@@ -180,10 +234,13 @@ class AccountHistoryTrackerTest {
         var prepareDelay = 0L
         var permissionDelay = 0L
         var beginDelay = 0L
+        var metadataDuration: Long? = null
+        var prepareUnavailable = false
         override fun permission(): HistoryPermission { tick(permissionDelay); return policy }
-        override fun prepare(videoId: String, nonce: String): HistoryTrackingContext {
+        override fun prepare(videoId: String, nonce: String): HistoryTrackingContext? {
             tick(prepareDelay)
-            return HistoryTrackingContext(videoId, nonce, duration, "event", "visitor", "of").also(prepared::add)
+            if (prepareUnavailable) return null
+            return HistoryTrackingContext(videoId, nonce, metadataDuration ?: duration, "event", "visitor", "of").also(prepared::add)
         }
         override fun begin(context: HistoryTrackingContext, startMs: Long) {
             begins += context.nonce to startMs

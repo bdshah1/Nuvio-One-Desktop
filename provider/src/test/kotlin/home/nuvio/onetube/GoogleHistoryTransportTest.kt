@@ -98,4 +98,24 @@ class GoogleHistoryTransportTest {
         assertEquals(6, calls.size)
         assertTrue(transport.historyTrackingAvailable)
     }
+
+    @Test fun genericPlayerDenialIsVideoScopedButExplicitAccountOrPauseDenialIsHonored() {
+        val validMetadata = metadata
+        metadataCode = 403
+        metadata = """{"error":{"status":"PERMISSION_DENIED"}}"""
+        assertNull(transport.prepareHistory(tokens, primary, video, nonce, null))
+        assertEquals(1, calls.size)
+        metadata = """{"error":{"status":"WATCH_HISTORY_PAUSED"}}"""
+        assertEquals("history_paused", assertFailsWith<EngineException> {
+            transport.prepareHistory(tokens, primary, video, nonce, null)
+        }.reason)
+        metadata = """{"error":{"reason":"ACCOUNT_DISABLED"}}"""
+        assertEquals("history_google_denied", assertFailsWith<EngineException> {
+            transport.prepareHistory(tokens, primary, video, nonce, null)
+        }.reason)
+        metadataCode = 200
+        metadata = validMetadata
+        assertNotNull(transport.prepareHistory(tokens, primary, video, nonce, null))
+        assertEquals(4, calls.size)
+    }
 }

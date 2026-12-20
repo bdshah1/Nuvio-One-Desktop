@@ -8,6 +8,8 @@ import kotlin.math.abs
 
 internal const val MAX_HISTORY_DURATION_MS = 604_800_000L
 private const val MAX_MEDIA_SESSION_LEASE_MS = 7_200_000L // existing media service TTL
+private const val DURATION_TOLERANCE_MS = 2500L
+private const val MAX_STARTS_PER_MINUTE = 8
 
 /** Only a trusted media service may attest to this state. Never synthesize it from a browser body. */
 internal data class HistoryMediaProof(
@@ -71,6 +73,7 @@ internal class AccountHistoryTracker(
         val mediaSessionId: String,
         val context: HistoryTrackingContext,
         val durationMs: Long,
+        val browserDurationMs: Long,
         val expiresAt: Long,
         var receiptMs: Long,
         var positionMs: Long,
@@ -82,6 +85,7 @@ internal class AccountHistoryTracker(
 
     private val random = SecureRandom()
     private val sessions = linkedMapOf<String, Session>()
+    private val startReceipts = ArrayDeque<Long>()
     private var deniedReason: String? = null
 
     fun start(args: JsonObject, operations: HistoryOperations): HistoryStartResult {
@@ -97,6 +101,9 @@ internal class AccountHistoryTracker(
         val duration = integral(args, "durationMs").takeIf { it in 1..MAX_HISTORY_DURATION_MS } ?: invalid()
         val position = integral(args, "positionMs").takeIf { it in 0..duration } ?: invalid()
         val rate = rate(args)
+        while (startReceipts.firstOrNull()?.let { startReceipt - it >= 60_000L } == true) startReceipts.removeFirst()
+        if (startReceipts.size >= MAX_STARTS_PER_MINUTE) throw EngineException(429, "history_session_busy")
+        startReceipts.addLast(startReceipt)
         val proof = verifiedMedia(media, video, duration) ?: throw EngineException(403, "history_media_unverified")
         // The caller first observes actual HTML media advancement. The server
         // establishes its own baseline now, without crediting any prior watch.
@@ -107,7 +114,10 @@ internal class AccountHistoryTracker(
         }
         sessions.values.firstOrNull { it.mediaSessionId == media }?.let {
             if (it.context.videoId != video) throw EngineException(409, "history_session_conflict")
-            return HistoryStartResult("ready", it.handle, it.expiresAt, it.nextSequence)
+            // A replacement reporter cannot reuse the old reporter's sequence,
+            // nonce or observed-time baseline. Close just that prior handle;
+            // a delayed stop from it cannot affect the new playback.
+            sessions.remove(it.handle)
         }
         if (sessions.size >= 4) throw EngineException(429, "history_session_busy")
         val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(12).also(random::nextBytes))
@@ -121,13 +131,14 @@ internal class AccountHistoryTracker(
             throw e
         }
         val context = prepared?.takeIf {
-            it.videoId == video && it.nonce == nonce && abs(it.durationMs - proof.durationMs) <= 1000 &&
+            it.videoId == video && it.nonce == nonce && abs(it.durationMs - proof.durationMs) <= DURATION_TOLERANCE_MS &&
                 printableToken(it.eventId, 4096) && printableToken(it.visitorMonitoring, 4096) && printableToken(it.ofParam, 4096)
         } ?: return HistoryStartResult("unavailable")
         val expiresAt = minOf(proof.expiresAt, startWall + MAX_MEDIA_SESSION_LEASE_MS)
         if (expiresAt <= wall()) return HistoryStartResult("unavailable")
-        val session = Session(UUID.randomUUID().toString(), media, context, minOf(duration, proof.durationMs),
-            expiresAt, startReceipt, minOf(position, proof.durationMs), rate, "playing")
+        val watchedDuration = minOf(duration, proof.durationMs, context.durationMs)
+        val session = Session(UUID.randomUUID().toString(), media, context, watchedDuration, duration,
+            expiresAt, startReceipt, minOf(position, watchedDuration), rate, "playing")
         sessions[session.handle] = session
         return HistoryStartResult("ready", session.handle, expiresAt, session.nextSequence)
     }
@@ -140,7 +151,7 @@ internal class AccountHistoryTracker(
         val sequence = integral(args, "sequence")
         if (sequence != session.nextSequence || sequence !in 1..100_000L)
             throw EngineException(409, "history_sequence_mismatch")
-        val position = integral(args, "positionMs").takeIf { it in 0..session.durationMs + 1000L }
+        val position = integral(args, "positionMs").takeIf { it in 0..session.browserDurationMs + DURATION_TOLERANCE_MS }
             ?.coerceAtMost(session.durationMs) ?: invalid()
         val rate = rate(args)
         val state = args.requiredText("state", 12).takeIf {
@@ -213,8 +224,11 @@ internal class AccountHistoryTracker(
         val now = wall()
         return proof.takeIf {
             it.owner == owner && it.mediaSessionId == media && it.videoId == video && it.active && !it.live &&
-                it.durationMs in 1..MAX_HISTORY_DURATION_MS && abs(it.durationMs - duration) <= 1000 &&
-                it.expiresAt > now && it.lastMediaDeliveryAt in (now - 120_000L)..now
+                it.durationMs in 1..MAX_HISTORY_DURATION_MS && abs(it.durationMs - duration) <= DURATION_TOLERANCE_MS &&
+                // The authenticated proof can come from another Swarm node.
+                // A small upper skew tolerance does not extend the stale window
+                // or the strict media-session expiration.
+                it.expiresAt > now && it.lastMediaDeliveryAt in (now - 120_000L)..(now + 5000L)
         }
     }
 

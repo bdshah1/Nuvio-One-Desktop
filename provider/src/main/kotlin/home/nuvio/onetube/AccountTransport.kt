@@ -112,8 +112,10 @@ internal class GoogleTVAccountTransport(
         val result = execute(request, historyHttp)
         if (result.code == 401 || result.body.obj("error")?.text("status") == "UNAUTHENTICATED")
             throw EngineException(401, "youtube_reauthorize") // metadata read only; one scoped refresh is safe
-        if (result.code == 403) throw EngineException(403, "history_google_denied")
-        HistoryProtocol.explicitDenial(result.body)?.let { throw EngineException(403, it) }
+        HistoryProtocol.explicitMetadataDenial(result.body)?.let { throw EngineException(403, it) }
+        // A generic player/metadata 403 may be specific to this video or
+        // client shape. It is not a grant-wide stats/account denial.
+        if (result.code == 403) return null
         requireSuccess(result)
         val context = HistoryProtocol.contextFromAuthenticatedPlayer(result.body, videoId, nonce) ?: return null
         val confirmedVisitor = result.body.obj("responseContext")?.text("visitorData")?.takeIf { printableToken(it, 4096) }

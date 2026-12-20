@@ -69,6 +69,18 @@ internal object HistoryProtocol {
         }
     }
 
+    /** A player permission denial can be video-specific. Only an explicitly
+     * account/history-scoped denial is sufficient to block the grant tracker. */
+    fun explicitMetadataDenial(body: JsonObject): String? {
+        if (explicitDenial(body) == "history_paused") return "history_paused"
+        val error = body.obj("error")
+        val status = error?.text("status") ?: body.text("status")
+        val reason = error?.text("reason") ?: body.text("reason")
+        val accountDenials = setOf("ACCOUNT_DISABLED", "ACCOUNT_SUSPENDED", "ACCOUNT_ACCESS_DENIED")
+        return if (status?.uppercase(Locale.ROOT) in accountDenials || reason?.uppercase(Locale.ROOT) in accountDenials)
+            "history_google_denied" else null
+    }
+
     /** A locally constructed start-record request, never a response-provided URL. */
     fun playback(context: HistoryTrackingContext, startMs: Long): HttpUrl {
         require(startMs in 0..context.durationMs)
