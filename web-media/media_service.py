@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import io
 import ipaddress
 import json
 import math
@@ -21,21 +22,35 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 import uuid
+import zlib
 
 
 PREFIX = "/onetube/web/media"
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 GUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+VISIBLE_ASCII_URL = re.compile(r"[\x21-\x7e]{1,8192}")
 SESSION_PATH = re.compile(
     PREFIX + r"/session/([a-f0-9]{32})/(master\.m3u8|[a-f0-9]{32}\.[a-z0-9]{1,5})"
+)
+COMPACT_SEGMENT_PATH = re.compile(
+    PREFIX + r"/session/([a-f0-9]{32})/segment/([a-f0-9]{32})/(\d{1,5})-([a-f0-9]{24})\.([a-z0-9]{1,5})"
 )
 BYTE_RANGE = re.compile(r"bytes=(\d{1,18})?-(\d{1,18})?")
 CONTENT_RANGE = re.compile(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)")
 JSON_LIMIT = 1024 * 1024
 MASTER_MANIFEST_LIMIT = 1024 * 1024
 MEDIA_MANIFEST_LIMIT = 8 * 1024 * 1024
+LONG_VOD_MANIFEST_LIMIT = 48 * 1024 * 1024
 MASTER_LINE_LIMIT = 2048
 MEDIA_LINE_LIMIT = 65536
+LONG_VOD_LINE_LIMIT = 150000
+COMPACT_THRESHOLD_BYTES = 4 * 1024 * 1024
+COMPACT_THRESHOLD_SEGMENTS = 4096
+COMPACT_URL_LIMIT = 65536
+COMPACT_BLOCK_SIZE = 128
+COMPACT_BYTES_LIMIT = 24 * 1024 * 1024
+PLAYLIST_SECONDS = 40
+LONG_VOD_HINT_MS = 6 * 60 * 60 * 1000
 MEDIA_LIMIT = 24 * 1024 * 1024
 SESSION_TTL = 7200
 SESSION_IDLE = 300
@@ -93,8 +108,7 @@ def media_cookie(headers):
 
 def checked_url(url, sponsor=False):
     if (
-        not isinstance(url, str) or len(url) > 8192
-        or any(ord(char) < 33 or ord(char) > 126 for char in url)
+        not isinstance(url, str) or not VISIBLE_ASCII_URL.fullmatch(url)
         or "\\" in url
     ):
         raise upstream_error("unapproved_destination")
@@ -362,7 +376,10 @@ def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None):
 
 
 def signed_expiry(url):
-    parsed = checked_url(url)
+    return parsed_expiry(checked_url(url))
+
+
+def parsed_expiry(parsed):
     values = parse_qs(parsed.query).get("expire", [])
     path_match = re.search(r"/expire/(\d{1,12})(?:/|$)", parsed.path)
     if path_match:
@@ -394,6 +411,35 @@ def manifest_lines(body, limit, line_limit):
     return lines
 
 
+def long_manifest_lines(body, deadline=None):
+    """Iterate a large VOD manifest without decoding/copying every URL at once."""
+    if len(body) > LONG_VOD_MANIFEST_LIMIT or body.count(b"\n") > LONG_VOD_LINE_LIMIT:
+        raise upstream_error("manifest_too_large")
+    try:
+        for index, raw in enumerate(io.BytesIO(body)):
+            if index % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
+                raise ServiceError(504, "playlist_timeout")
+            if len(raw) > 16386 or index >= LONG_VOD_LINE_LIMIT:
+                raise upstream_error("manifest_too_large")
+            line = raw.rstrip(b"\r\n").decode("utf-8")
+            if index == 0 and line != "#EXTM3U":
+                raise upstream_error("invalid_manifest")
+            yield line
+    except UnicodeDecodeError:
+        raise upstream_error("invalid_manifest") from None
+
+
+def media_suffix(parsed):
+    suffix = parsed.path.rsplit(".", 1)[-1].lower()
+    return suffix if suffix in MEDIA_SUFFIXES else "bin"
+
+
+def compact_eligible(body):
+    if len(body) <= COMPACT_THRESHOLD_BYTES and body.count(b"#EXTINF:") < COMPACT_THRESHOLD_SEGMENTS:
+        return False
+    return re.search(rb"(?m)^#EXT-X-ENDLIST\r?$", body) is not None
+
+
 @dataclass(frozen=True)
 class Target:
     url: str
@@ -419,8 +465,109 @@ class TargetBudget:
             self.used -= cost
 
 
+@dataclass(frozen=True)
+class CompactPlaylist:
+    body: bytes
+    blocks: tuple[bytes, ...]
+    count: int
+    accounted_bytes: int
+    expires_at: float
+    auxiliary_targets: tuple[tuple[str, Target], ...]
+
+    def lookup(self, index):
+        if not 0 <= index < self.count:
+            raise ServiceError(404, "unknown_media")
+        block, offset = divmod(index, COMPACT_BLOCK_SIZE)
+        try:
+            raw = zlib.decompress(self.blocks[block])
+            if len(raw) > COMPACT_BLOCK_SIZE * 8193:
+                raise ValueError()
+            return raw.split(b"\n")[offset].decode("ascii")
+        except (IndexError, ValueError, UnicodeDecodeError, zlib.error):
+            raise upstream_error("invalid_segment_table") from None
+
+
+class CompactBuilder:
+    """Keep exact validated upstream URLs in small compressed seekable blocks."""
+
+    def __init__(self, session, playlist):
+        self.session = session
+        self.playlist = playlist
+        self.blocks = []
+        self.pending = []
+        self.count = 0
+        self.compressed_bytes = 0
+        self.expires_at = math.inf
+        self.previous_url = None
+        self.previous_handle = None
+        self.auxiliary_targets = {}
+        self.auxiliary_bytes = 0
+
+    def add(self, base, uri):
+        if not uri or "{$" in uri:
+            raise upstream_error("invalid_manifest_uri")
+        url = uri if uri.startswith("https://") else urljoin(base, uri)
+        if url == self.previous_url:
+            # HLS implicit byte-range offsets require consecutive uses of the
+            # same resource to retain the identical URI.
+            return self.previous_handle
+        if self.count >= COMPACT_URL_LIMIT:
+            raise upstream_error("too_many_media_targets")
+        parsed = checked_url(url)
+        expiry = parsed_expiry(parsed)
+        if expiry is not None:
+            self.expires_at = min(self.expires_at, expiry)
+        suffix = media_suffix(parsed)
+        index = self.count
+        self.pending.append(url.encode("ascii"))
+        self.count += 1
+        if len(self.pending) >= COMPACT_BLOCK_SIZE:
+            self.flush()
+        # Relative to the original same-origin playlist, with a session HMAC
+        # binding the rendition, index and extension. No signed URL leaves RAM.
+        stem = self.playlist.removesuffix(".m3u8")
+        tag = self.session.segment_tag(stem, index, suffix)
+        self.previous_url = url
+        self.previous_handle = f"segment/{stem}/{index}-{tag}.{suffix}"
+        return self.previous_handle
+
+    def flush(self):
+        if not self.pending:
+            return
+        block = zlib.compress(b"\n".join(self.pending), level=6)
+        self.compressed_bytes += len(block) + 128
+        if self.compressed_bytes > COMPACT_BYTES_LIMIT:
+            raise upstream_error("media_target_budget")
+        self.blocks.append(block)
+        self.pending.clear()
+
+    def handle(self, base, uri, playlist):
+        # URI-bearing attributes, such as EXT-X-MAP, need ordinary handles.
+        # Stage them so a rejected compact manifest cannot retain mappings.
+        child, target, expiry = self.session.target_for(base, uri, playlist)
+        if expiry is not None:
+            self.expires_at = min(self.expires_at, expiry)
+        if child not in self.auxiliary_targets:
+            cost = len(target.url) + TARGET_OVERHEAD
+            if len(self.auxiliary_targets) >= TARGET_LIMIT or self.auxiliary_bytes + cost > SESSION_TARGET_BYTES:
+                raise upstream_error("media_target_budget")
+            self.auxiliary_targets[child] = target
+            self.auxiliary_bytes += cost
+        return f"{PREFIX}/session/{self.session.key}/{child}"
+
+    def finish(self, body):
+        self.flush()
+        cost = self.compressed_bytes + len(body) + 512
+        if cost > COMPACT_BYTES_LIMIT:
+            raise upstream_error("media_target_budget")
+        return CompactPlaylist(
+            body, tuple(self.blocks), self.count, cost, self.expires_at,
+            tuple(self.auxiliary_targets.items()),
+        )
+
+
 class Session:
-    def __init__(self, video_id, owner, root, now, budget=None):
+    def __init__(self, video_id, owner, root, now, budget=None, duration_ms=None, is_live=False):
         self.key = secrets.token_hex(16)
         self.cookie = secrets.token_hex(32)
         self.handle_key = secrets.token_bytes(32)
@@ -428,7 +575,11 @@ class Session:
         self.owner = owner
         self.expires_at = min(now + SESSION_TTL, signed_expiry(root) or math.inf)
         self.last_used = now
+        self.is_live = is_live
+        self.long_vod_hint = not is_live and type(duration_ms) is int and duration_ms >= LONG_VOD_HINT_MS
         self.targets = {}
+        self.compact_playlists = {}
+        self.playlist_locks = {}
         self.budget = budget if budget is not None else TargetBudget()
         self.target_bytes = 0
         self.closed = False
@@ -439,22 +590,24 @@ class Session:
     def root_url(self):
         return f"{PREFIX}/session/{self.key}/master.m3u8"
 
-    def handle(self, base, uri, playlist):
+    def target_for(self, base, uri, playlist):
         if not uri or "{$" in uri:
             raise upstream_error("invalid_manifest_uri")
         url = urljoin(base, uri)
         checked_url(url)
         expiry = signed_expiry(url)
         target = Target(url, playlist)
-        suffix = "m3u8" if playlist else urlsplit(url).path.rsplit(".", 1)[-1].lower()
-        if not playlist and suffix not in MEDIA_SUFFIXES:
-            suffix = "bin"
+        suffix = "m3u8" if playlist else media_suffix(urlsplit(url))
         # Stable within a session without maintaining a second reverse map of
         # every signed URL. The per-session key also isolates distinct sessions.
         digest = hmac.new(
             self.handle_key, (("playlist:" if playlist else "media:") + url).encode(), hashlib.sha256
         ).hexdigest()[:32]
         child = f"{digest}.{suffix}"
+        return child, target, expiry
+
+    def handle(self, base, uri, playlist):
+        child, target, expiry = self.target_for(base, uri, playlist)
         with self.lock:
             if self.closed:
                 raise ServiceError(410, "session_expired")
@@ -464,11 +617,13 @@ class Session:
             if known is None:
                 if len(self.targets) >= TARGET_LIMIT:
                     raise upstream_error("too_many_media_targets")
-                cost = len(url) + TARGET_OVERHEAD
+                cost = len(target.url) + TARGET_OVERHEAD
                 if self.target_bytes + cost > SESSION_TARGET_BYTES:
                     raise upstream_error("media_target_budget")
                 self.budget.reserve(cost)
                 self.targets[child] = target
+                if playlist:
+                    self.playlist_locks[child] = threading.Lock()
                 self.target_bytes += cost
             elif known != target:
                 raise upstream_error("media_target_collision")
@@ -484,10 +639,56 @@ class Session:
                 raise ServiceError(410, "session_expired")
             return self.master
 
+    def segment_tag(self, stem, index, suffix):
+        payload = f"segment:{stem}:{index}:{suffix}".encode("ascii")
+        return hmac.new(self.handle_key, payload, hashlib.sha256).hexdigest()[:24]
+
+    def playlist_lock(self, child):
+        with self.lock:
+            if self.closed:
+                raise ServiceError(410, "session_expired")
+            return self.playlist_locks.get(child)
+
+    def compact(self, child):
+        with self.lock:
+            if self.closed:
+                raise ServiceError(410, "session_expired")
+            return self.compact_playlists.get(child)
+
+    def install_compact(self, child, table):
+        with self.lock:
+            if self.closed:
+                raise ServiceError(410, "session_expired")
+            existing = self.compact_playlists.get(child)
+            if existing is not None:
+                return existing
+            new_targets = []
+            cost = table.accounted_bytes
+            for target_key, target in table.auxiliary_targets:
+                known = self.targets.get(target_key)
+                if known is None:
+                    new_targets.append((target_key, target))
+                    cost += len(target.url) + TARGET_OVERHEAD
+                elif known != target:
+                    raise upstream_error("media_target_collision")
+            if len(self.targets) + len(new_targets) > TARGET_LIMIT or self.target_bytes + cost > SESSION_TARGET_BYTES:
+                raise upstream_error("media_target_budget")
+            self.budget.reserve(cost)
+            self.target_bytes += cost
+            for target_key, target in new_targets:
+                self.targets[target_key] = target
+                if target.playlist:
+                    self.playlist_locks[target_key] = threading.Lock()
+            self.expires_at = min(self.expires_at, table.expires_at)
+            self.compact_playlists[child] = table
+            return table
+
     def close(self):
         with self.lock:
             self.closed = True
             self.targets.clear()
+            self.compact_playlists.clear()
+            self.playlist_locks.clear()
             self.master = b""
             self.budget.release(self.target_bytes)
             self.target_bytes = 0
@@ -604,17 +805,17 @@ def build_master(body, source, session):
     return ("\n".join(header) + "\n").encode()
 
 
-def rewrite_media(body, source, session):
+def rewrite_media_lines(lines, source, session, segment_handle):
     output = []
     uri_tags = {
         "#EXT-X-MAP": False, "#EXT-X-PART": False,
         "#EXT-X-PRELOAD-HINT": False, "#EXT-X-RENDITION-REPORT": True,
     }
-    for line in manifest_lines(body, MEDIA_MANIFEST_LIMIT, MEDIA_LINE_LIMIT):
+    for line in lines:
         if not line:
             continue
         if not line.startswith("#"):
-            output.append(session.handle(source, line.strip(), False))
+            output.append(segment_handle(source, line.strip()))
             continue
         tag = line.partition(":")[0]
         if tag in ("#EXT-X-DEFINE", "#EXT-X-SESSION-KEY", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA"):
@@ -637,6 +838,21 @@ def rewrite_media(body, source, session):
     if len(rewritten) > MEDIA_MANIFEST_LIMIT:
         raise upstream_error("manifest_too_large")
     return rewritten
+
+
+def rewrite_media(body, source, session):
+    lines = manifest_lines(body, MEDIA_MANIFEST_LIMIT, MEDIA_LINE_LIMIT)
+    return rewrite_media_lines(lines, source, session, lambda base, uri: session.handle(base, uri, False))
+
+
+def rewrite_compact_media(body, source, session, child, deadline=None):
+    if re.search(rb"(?m)^#EXT-X-ENDLIST\r?$", body) is None:
+        raise upstream_error("unsupported_manifest")
+    builder = CompactBuilder(session, child)
+    rewritten = rewrite_media_lines(long_manifest_lines(body, deadline), source, builder, builder.add)
+    if builder.count == 0:
+        raise upstream_error("invalid_manifest")
+    return builder.finish(rewritten)
 
 
 def resolve_video(video_id, timeout=40):
@@ -719,6 +935,7 @@ class MediaService:
         self.lock = threading.Lock()
         self.resolvers = threading.BoundedSemaphore(2)
         self.segment_requests = threading.BoundedSemaphore(4)
+        self.playlist_requests = threading.BoundedSemaphore(2)
 
     def prune(self, now):
         for key, session in list(self.sessions.items()):
@@ -755,7 +972,10 @@ class MediaService:
                 try:
                     checked_url(source)
                     upstream = self.fetcher(source, MASTER_MANIFEST_LIMIT, deadline=deadline)
-                    candidate = Session(video_id, owner, source, self.clock(), self.target_budget)
+                    candidate = Session(
+                        video_id, owner, source, self.clock(), self.target_budget,
+                        duration_ms=info.get("durationMs"), is_live=info.get("isLive") is True,
+                    )
                     candidate.master = build_master(upstream.body, source, candidate)
                     if candidate.expires_at <= self.clock() + 5:
                         raise upstream_error("media_expired")
@@ -799,7 +1019,7 @@ class MediaService:
                 session.close()
                 del self.sessions[key]
 
-    def media(self, key, child, cookie, byte_range=None):
+    def session_for(self, key, cookie):
         with self.lock:
             now = self.clock()
             self.prune(now)
@@ -809,19 +1029,94 @@ class MediaService:
             if not cookie or not secrets.compare_digest(session.cookie, cookie):
                 raise ServiceError(403, "media_access_denied")
             session.last_used = now
+            return session
+
+    def media(self, key, child, cookie, byte_range=None):
+        session = self.session_for(key, cookie)
         if child == "master.m3u8":
             return Upstream(200, MIME_HLS, session.get_master())
         target = session.get(child)
         if target is None:
             raise ServiceError(404, "unknown_media")
         if target.playlist:
-            upstream = self.fetcher(target.url, MEDIA_MANIFEST_LIMIT)
-            return Upstream(200, MIME_HLS, rewrite_media(upstream.body, target.url, session))
-        upstream = self.fetcher(target.url, MEDIA_LIMIT, byte_range=validate_range(byte_range))
+            return self.playlist(session, child, target)
+        return self.segment_response(target.url, child.rsplit(".", 1)[-1], byte_range)
+
+    def playlist(self, session, child, target):
+        deadline = time.monotonic() + PLAYLIST_SECONDS
+        cached = session.compact(child)
+        if cached is not None:
+            return Upstream(200, MIME_HLS, cached.body)
+        lock = session.playlist_lock(child)
+        if lock is None or not lock.acquire(timeout=25):
+            raise ServiceError(503, "playlist_busy")
+        try:
+            cached = session.compact(child)
+            if cached is not None:
+                return Upstream(200, MIME_HLS, cached.body)
+            if session.long_vod_hint:
+                return self.long_playlist(session, child, target, deadline)
+            try:
+                upstream = self.fetcher(target.url, MEDIA_MANIFEST_LIMIT, deadline=deadline)
+                if len(upstream.body) > MEDIA_MANIFEST_LIMIT:
+                    raise upstream_error("response_too_large")
+            except ServiceError as error:
+                if session.is_live or error.code != "response_too_large":
+                    raise
+                # Unknown and unexpectedly large VODs may escalate only
+                # through the separate long-playlist concurrency budget.
+                return self.long_playlist(session, child, target, deadline)
+            if not session.is_live and compact_eligible(upstream.body):
+                return self.long_playlist(session, child, target, deadline, upstream.body)
+            body = rewrite_media(upstream.body, target.url, session)
+            if time.monotonic() >= deadline:
+                raise ServiceError(504, "playlist_timeout")
+            return Upstream(200, MIME_HLS, body)
+        finally:
+            lock.release()
+
+    def long_playlist(self, session, child, target, deadline, body=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ServiceError(504, "playlist_timeout")
+        if not self.playlist_requests.acquire(timeout=min(2, remaining)):
+            raise ServiceError(503, "playlist_busy")
+        try:
+            # At most two large responses can be held and rewritten at once.
+            # Short or live playlists use their independent eight-MiB path.
+            if body is None:
+                body = self.fetcher(target.url, LONG_VOD_MANIFEST_LIMIT, deadline=deadline).body
+            if compact_eligible(body):
+                table = rewrite_compact_media(body, target.url, session, child, deadline)
+                if time.monotonic() >= deadline:
+                    raise ServiceError(504, "playlist_timeout")
+                return Upstream(200, MIME_HLS, session.install_compact(child, table).body)
+            rewritten = rewrite_media(body, target.url, session)
+            if time.monotonic() >= deadline:
+                raise ServiceError(504, "playlist_timeout")
+            return Upstream(200, MIME_HLS, rewritten)
+        finally:
+            self.playlist_requests.release()
+
+    def compact_segment(self, key, stem, index_text, tag, suffix, cookie, byte_range=None):
+        session = self.session_for(key, cookie)
+        index = int(index_text)
+        if str(index) != index_text or not secrets.compare_digest(session.segment_tag(stem, index, suffix), tag):
+            raise ServiceError(404, "unknown_media")
+        table = session.compact(stem + ".m3u8")
+        if table is None:
+            raise ServiceError(404, "unknown_media")
+        url = table.lookup(index)
+        if media_suffix(checked_url(url)) != suffix:
+            raise ServiceError(404, "unknown_media")
+        return self.segment_response(url, suffix, byte_range)
+
+    def segment_response(self, url, suffix, byte_range):
+        upstream = self.fetcher(url, MEDIA_LIMIT, byte_range=validate_range(byte_range))
         if not upstream.body or upstream.content_type not in MEDIA_TYPES:
             raise upstream_error("unsupported_media_type")
         if upstream.content_type in ("application/octet-stream", "binary/octet-stream"):
-            content_type = MEDIA_SUFFIXES.get(child.rsplit(".", 1)[-1], upstream.content_type)
+            content_type = MEDIA_SUFFIXES.get(suffix, upstream.content_type)
             return Upstream(upstream.status, content_type, upstream.body, upstream.content_range)
         return upstream
 
@@ -973,10 +1268,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == PREFIX + "/healthz":
             self.reply_json(200, {"ready": True})
             return
+        cookie = media_cookie(self.headers.get_all("Cookie", []))
+        compact = COMPACT_SEGMENT_PATH.fullmatch(self.path)
+        if compact is not None:
+            self.reply(self.server.service.compact_segment(*compact.groups(), cookie, self.headers.get("Range")))
+            return
         path = SESSION_PATH.fullmatch(self.path)
         if path is None:
             raise ServiceError(404, "not_found")
-        cookie = media_cookie(self.headers.get_all("Cookie", []))
         self.reply(self.server.service.media(*path.groups(), cookie, self.headers.get("Range")))
 
     def dispatch(self, action):

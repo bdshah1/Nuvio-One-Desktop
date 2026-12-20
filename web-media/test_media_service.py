@@ -5,12 +5,13 @@ import socket
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.parse import urljoin
 
 from media_service import (
-    BoundedServer, Handler, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
+    BoundedServer, COMPACT_SEGMENT_PATH, Handler, LONG_VOD_MANIFEST_LIMIT, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
     MEDIA_LINE_LIMIT, MIME_HLS, PREFIX, PROFILE_SESSION_LIMIT, SESSION_TTL,
     MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master, checked_url, configured_bind, fetch,
-    media_cookie, parse_segments, resolve_public, resolve_video, rewrite_media, validate_content_range,
+    media_cookie, parse_segments, resolve_public, resolve_video, rewrite_compact_media, rewrite_media, validate_content_range,
     validate_profile, validate_range,
 )
 
@@ -419,6 +420,174 @@ class MediaTests(unittest.TestCase):
             self.fail("SponsorBlock unexpectedly invoked the media resolver")
         service = MediaService(forbidden_resolver, lambda *args, **kwargs: Upstream(404, "", b""))
         self.assertEqual(service.segments(VIDEO), [])
+
+
+class CompactVodTests(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.source_playlist = MEDIA
+        self.service = MediaService(resolver, self.fetch)
+        self.payload, self.session = self.service.open(VIDEO, OWNER)
+
+    def fetch(self, url, limit, **kwargs):
+        if url == MASTER_URL:
+            return Upstream(200, MIME_HLS, MASTER)
+        self.calls.append((url, kwargs.get("byte_range"), limit))
+        if url.endswith("index.m3u8"):
+            return Upstream(200, MIME_HLS, self.source_playlist)
+        if kwargs.get("byte_range") == "bytes=2-3":
+            return Upstream(206, "video/mp4", b"23", "bytes 2-3/10")
+        return Upstream(200, "video/mp4", b"0123456789")
+
+    def path_groups(self, child, relative):
+        base = f"{PREFIX}/session/{self.session.key}/{child}"
+        return COMPACT_SEGMENT_PATH.fullmatch(urljoin(base, relative)).groups()
+
+    def test_44_hour_vod_three_renditions_uses_compact_exact_tables(self):
+        # Approximately 44 hours at seven seconds per segment, with signed
+        # URLs longer than 1,200 characters as observed in a public long VOD.
+        count = 22664
+        sig = "x" * 1200
+        self.source_playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:6\n"
+            + "".join(f"#EXTINF:7,\nsegment-{index}.ts?signature={sig}\n" for index in range(count))
+            + "#EXT-X-ENDLIST\n"
+        ).encode()
+        self.assertGreater(len(self.source_playlist), MEDIA_MANIFEST_LIMIT)
+        self.service.close(self.session.key, VIDEO, OWNER)
+        self.service.resolver = lambda video, timeout: {"masters": [MASTER_URL], "durationMs": 158645000}
+        _, self.session = self.service.open(VIDEO, OWNER)
+        self.assertTrue(self.session.long_vod_hint)
+        roots = list(self.session.targets.items())
+        for child, target in roots:
+            reply = self.service.media(self.session.key, child, self.session.cookie)
+            self.assertEqual(self.calls[-1][2], LONG_VOD_MANIFEST_LIMIT)
+            table = self.session.compact(child)
+            self.assertEqual(table.count, count)
+            self.assertLess(len(reply.body), MEDIA_MANIFEST_LIMIT)
+            self.assertNotIn(b"signature", reply.body)
+            expected = urljoin(target.url, f"segment-{count // 2}.ts?signature={sig}")
+            self.assertEqual(table.lookup(count // 2), expected)
+            paths = [line for line in reply.body.decode().splitlines() if line and not line.startswith("#")]
+            for index in (0, count // 2, count - 1):
+                before = len(self.calls)
+                result = self.service.compact_segment(*self.path_groups(child, paths[index]), self.session.cookie, "bytes=2-3")
+                self.assertEqual((result.status, result.body, result.content_range), (206, b"23", "bytes 2-3/10"))
+                self.assertEqual(self.calls[before][0], table.lookup(index))
+            before = len(self.calls)
+            self.assertEqual(self.service.media(self.session.key, child, self.session.cookie).body, reply.body)
+            self.assertEqual(len(self.calls), before)
+        self.assertEqual(len(self.session.targets), len(roots))
+        self.assertGreater(sum(table.count for table in self.session.compact_playlists.values()), 65536)
+        self.assertLess(self.service.target_budget.used, 16 * 1024 * 1024)
+        self.service.close(self.session.key, VIDEO, OWNER)
+        self.assertEqual(self.service.target_budget.used, 0)
+
+    def test_compact_cache_immutable_handles_cookie_and_revision(self):
+        child = next(iter(self.session.targets))
+        with patch("media_service.COMPACT_THRESHOLD_BYTES", 1):
+            first = self.service.media(self.session.key, child, self.session.cookie)
+            first_path = next(line for line in first.body.decode().splitlines() if line.startswith("segment/"))
+            groups = self.path_groups(child, first_path)
+            old_url = self.session.compact(child).lookup(0)
+            self.source_playlist = MEDIA.replace(b"one.m4s", b"changed.m4s")
+            self.assertEqual(self.service.media(self.session.key, child, self.session.cookie).body, first.body)
+            self.assertEqual(self.session.compact(child).lookup(0), old_url)
+            with self.assertRaises(ServiceError) as error:
+                self.service.compact_segment(*groups, "fake")
+            self.assertEqual(error.exception.status, 403)
+            with self.assertRaises(ServiceError) as error:
+                self.service.compact_segment(*groups[:3], "0" * 24, groups[4], self.session.cookie)
+            self.assertEqual(error.exception.status, 404)
+            other = self.service.open(VIDEO, OTHER)[1]
+            other_child = next(iter(other.targets))
+            self.service.media(other.key, other_child, other.cookie)
+            self.assertNotEqual(other.compact(other_child).lookup(0), old_url)
+            with self.assertRaises(ServiceError) as error:
+                self.service.compact_segment(other.key, *groups[1:], other.cookie)
+            self.assertEqual(error.exception.status, 404)
+
+    def test_compact_byte_range_and_uri_attributes(self):
+        child, target = next(iter(self.session.targets.items()))
+        fixture = b"""#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:5,
+#EXT-X-BYTERANGE:4@0
+whole.mp4
+#EXTINF:5,
+#EXT-X-BYTERANGE:4
+whole.mp4
+#EXT-X-ENDLIST
+"""
+        table = rewrite_compact_media(fixture, target.url, self.session, child)
+        paths = [line for line in table.body.decode().splitlines() if line and not line.startswith("#")]
+        self.assertEqual(paths[0], paths[1])
+        self.assertEqual(table.count, 1)
+        self.assertIn(b"#EXT-X-BYTERANGE:4\n", table.body)
+        self.assertIn(b'#EXT-X-MAP:URI="' + PREFIX.encode(), table.body)
+        initial = self.service.target_budget.used
+        self.assertEqual(len(self.session.targets), 3)
+        self.session.install_compact(child, table)
+        self.assertEqual(len(self.session.targets), 4)
+        self.assertGreater(self.service.target_budget.used, initial)
+
+    def test_compact_rejects_overlimit_live_and_untrusted_urls(self):
+        child, target = next(iter(self.session.targets.items()))
+        self.source_playlist = b"#EXTM3U\n" + b"#" * MEDIA_MANIFEST_LIMIT
+        with self.assertRaises(ServiceError):
+            self.service.media(self.session.key, child, self.session.cookie)
+        self.assertIsNone(self.session.compact(child))
+        initial = self.service.target_budget.used
+        for fixture in [
+            b"#EXTM3U\n#EXTINF:5,\nhttps://127.0.0.1/private\n#EXT-X-ENDLIST\n",
+            b"#EXTM3U\n#EXTINF:5,\nseg.ts\n",
+        ]:
+            with self.assertRaises(ServiceError):
+                rewrite_compact_media(fixture, target.url, self.session, child)
+        with patch("media_service.COMPACT_URL_LIMIT", 1):
+            with self.assertRaises(ServiceError):
+                rewrite_compact_media(MEDIA, target.url, self.session, child)
+        with patch("media_service.COMPACT_BYTES_LIMIT", 100):
+            with self.assertRaises(ServiceError):
+                rewrite_compact_media(MEDIA, target.url, self.session, child)
+        self.assertEqual(self.service.target_budget.used, initial)
+        self.assertEqual(len(self.session.targets), 3)
+
+    def test_short_and_live_playlists_bypass_long_semaphore_and_keep_eight_mib_limit(self):
+        self.assertTrue(self.service.playlist_requests.acquire(blocking=False))
+        self.assertTrue(self.service.playlist_requests.acquire(blocking=False))
+        try:
+            child = next(iter(self.session.targets))
+            self.assertEqual(self.service.media(self.session.key, child, self.session.cookie).status, 200)
+            self.assertEqual(self.calls[-1][2], MEDIA_MANIFEST_LIMIT)
+            self.service.resolver = lambda video, timeout: {
+                "masters": [MASTER_URL], "durationMs": 158645000, "isLive": True,
+            }
+            _, live = self.service.open(VIDEO, OTHER)
+            self.assertFalse(live.long_vod_hint)
+            child = next(iter(live.targets))
+            self.assertEqual(self.service.media(live.key, child, live.cookie).status, 200)
+            self.assertEqual(self.calls[-1][2], MEDIA_MANIFEST_LIMIT)
+        finally:
+            self.service.playlist_requests.release()
+            self.service.playlist_requests.release()
+
+    def test_unknown_duration_can_escalate_ordinary_overflow_under_long_limit(self):
+        limits = []
+        def fixture(url, limit, **kwargs):
+            if url == MASTER_URL:
+                return Upstream(200, MIME_HLS, MASTER)
+            limits.append(limit)
+            if limit == MEDIA_MANIFEST_LIMIT:
+                raise ServiceError(502, "response_too_large")
+            return Upstream(200, MIME_HLS, MEDIA)
+        service = MediaService(lambda video, timeout: {"masters": [MASTER_URL]}, fixture)
+        _, session = service.open(VIDEO, OWNER)
+        child = next(iter(session.targets))
+        with patch("media_service.COMPACT_THRESHOLD_BYTES", 1):
+            self.assertEqual(service.media(session.key, child, session.cookie).status, 200)
+        self.assertEqual(limits, [MEDIA_MANIFEST_LIMIT, LONG_VOD_MANIFEST_LIMIT])
+        self.assertIsNotNone(session.compact(child))
 
 
 class HttpTests(unittest.TestCase):

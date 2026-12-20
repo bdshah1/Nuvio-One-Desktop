@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 
-from media_service import BoundedServer, Handler, MediaService, ServiceError, Upstream
+from media_service import BoundedServer, Handler, MediaService, ServiceError, Upstream, VIDEO_ID
 from test_media_service import OWNER, PROFILE_ID, VIDEO
 
 
@@ -19,14 +19,20 @@ def fixture_owner(bearer, key, slot, profile_uuid):
 
 def main():
     hls_js = Path(os.environ["ONETUBE_HLS_JS"]).read_bytes()
+    video_id = os.environ.get("ONETUBE_LIVE_VIDEO_ID", VIDEO)
+    if not VIDEO_ID.fullmatch(video_id):
+        raise ValueError("Invalid public video ID")
+    quality = os.environ.get("ONETUBE_LIVE_QUALITY", "720")
+    if quality != "auto" and not quality.isdecimal():
+        raise ValueError("Invalid probe quality")
     fixture = json.dumps({
-        "videoId": VIDEO, "guest": "probe", "profile": 1, "profileUuid": PROFILE_ID,
+        "videoId": video_id, "guest": "probe", "profile": 1, "profileUuid": PROFILE_ID,
     })
     page = f"""<!doctype html><meta charset="utf-8">
       <video muted playsinline controls style="width:90vw"></video>
       <script src="/hls.js"></script><script>
       const v=document.querySelector('video');
-      window.stats={{fatal:[],recoverable:[],audioTracks:0,levels:0}};
+      window.stats={{fatal:[],recoverable:[],audioTracks:0,levels:0,levelHeight:0}};
       let hls, source;
       async function start(resume=0) {{
         const response=await fetch('/onetube/web/media/open',{{
@@ -38,7 +44,8 @@ def main():
         const previous=source;
         source=await response.json();
         if(hls) hls.destroy();
-        hls=new Hls({{enableWorker:true,lowLatencyMode:false,startLevel:0}});
+        const quality={json.dumps(quality)};
+        hls=new Hls({{enableWorker:true,lowLatencyMode:false,startLevel:quality==='auto'?-1:0}});
         hls.on(Hls.Events.ERROR,(_,d)=>{{
           const errors=d.fatal?stats.fatal:stats.recoverable;
           if(errors.length<32)errors.push(d.type+':'+d.details);
@@ -46,12 +53,15 @@ def main():
         hls.on(Hls.Events.MANIFEST_PARSED,(_,d)=>{{
           stats.levels=d.levels.length;
           stats.audioTracks=hls.audioTracks.length;
-          const level=d.levels.findIndex(l=>l.height===720);
-          if(level>=0)hls.currentLevel=level;
+          if(quality!=='auto') {{
+            const level=d.levels.findIndex(l=>l.height===Number(quality));
+            if(level>=0)hls.currentLevel=level;
+          }}
           if(resume>0) v.currentTime=resume;
           v.play().catch(()=>{{}});
         }});
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED,(_,d)=>{{stats.audioTracks=d.audioTracks.length}});
+        hls.on(Hls.Events.LEVEL_SWITCHED,(_,d)=>{{stats.levelHeight=hls.levels[d.level]?.height||0}});
         hls.loadSource(source.url);hls.attachMedia(v);
         if(previous) {{
           const body={fixture};
@@ -82,7 +92,9 @@ def main():
             try:
                 super().dispatch(action)
             finally:
-                kind = "media" if "/session/" in self.path else "setup"
+                kind = (
+                    "playlist" if self.path.endswith(".m3u8") else "media"
+                ) if "/session/" in self.path else "setup"
                 key = f"{kind}_{self.status_seen or 'aborted'}"
                 elapsed = round((time.monotonic() - start) * 1000)
                 with metrics_lock:
@@ -109,8 +121,11 @@ def main():
             renew = os.environ.get("ONETUBE_LIVE_RENEW", "0")
             browsers = os.environ.get("ONETUBE_LIVE_BROWSERS", "Edge,Firefox")
             recover = os.environ.get("ONETUBE_LIVE_RECOVER", "0")
+            targets = os.environ.get("ONETUBE_LIVE_SEEK_TARGETS", "")
+            if targets:
+                seeks = len(targets.split(","))
             result = subprocess.run(
-                ["node", str(script), str(server.server_port), str(hold), str(seeks), renew, browsers, recover],
+                ["node", str(script), str(server.server_port), str(hold), str(seeks), renew, browsers, recover, targets],
                 timeout=hold + 80 * seeks + 190, check=False,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

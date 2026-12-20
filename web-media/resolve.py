@@ -56,6 +56,11 @@ def main(video_id):
         if not masters:
             return 1
         result = {"masters": masters}
+        live = info.get("is_live")
+        if isinstance(live, bool):
+            result["isLive"] = live
+        elif info.get("live_status") in ("is_live", "was_live", "not_live", "post_live"):
+            result["isLive"] = info.get("live_status") == "is_live"
         duration = info.get("duration")
         if isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0:
             result["durationMs"] = int(duration * 1000)

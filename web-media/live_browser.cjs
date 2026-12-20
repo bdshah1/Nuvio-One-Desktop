@@ -6,6 +6,7 @@ const seekCount = Number(process.argv[4]);
 const renew = process.argv[5] === "1";
 const browsers = process.argv[6].split(",");
 const recover = process.argv[7] === "1";
+const explicitTargets = process.argv[8] ? process.argv[8].split(",").map(Number) : [];
 
 async function test(name, browserType, options) {
   let browser;
@@ -17,6 +18,7 @@ async function test(name, browserType, options) {
     browser = await browserType.launch({ headless: true, ...options });
     page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     stage = "startup";
+    const started = Date.now();
     await page.goto(origin);
     await page.waitForFunction(() => {
       const video = document.querySelector("video");
@@ -27,9 +29,10 @@ async function test(name, browserType, options) {
       const video = document.querySelector("video");
       return {
         width: video.videoWidth, height: video.videoHeight, duration: video.duration,
-        audioTracks: stats.audioTracks, levels: stats.levels,
+        audioTracks: stats.audioTracks, levels: stats.levels, levelHeight: stats.levelHeight,
       };
     });
+    initial.startupMs = Date.now() - started;
     stage = "hold";
     await page.waitForFunction(seconds => {
       if (stats.fatal.length) throw Error("fatal playback");
@@ -38,7 +41,7 @@ async function test(name, browserType, options) {
     heldPosition = await page.evaluate(() => document.querySelector("video").currentTime);
     for (let index = 0; index < seekCount; index++) {
       stage = "seek " + (index + 1);
-      const target = index % 2 === 0
+      const target = explicitTargets.length > index ? explicitTargets[index] : index % 2 === 0
         ? Math.min(initial.duration - 10, Math.max(152, hold + 32) + index * 3)
         : 6 + index;
       await page.evaluate(seconds => {
@@ -77,7 +80,7 @@ async function test(name, browserType, options) {
       }, before, { timeout: 65000 });
       renewalRestored = true;
     }
-    const final = await page.evaluate(() => ({ fatalCount: stats.fatal.length }));
+    const final = await page.evaluate(() => ({ fatalCount: stats.fatal.length, levelHeight: stats.levelHeight }));
     const passed = final.fatalCount === 0;
     console.log(JSON.stringify({ browser: name, initial, heldPosition, completedSeeks, seekResumes, seekRenewals, renewalRestored, ...final, passed }));
     return passed;
