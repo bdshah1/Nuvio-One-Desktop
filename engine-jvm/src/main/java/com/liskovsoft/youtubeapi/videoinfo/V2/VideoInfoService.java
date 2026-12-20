@@ -18,6 +18,8 @@ import com.liskovsoft.youtubeapi.videoinfo.models.TranslationLanguage;
 import com.liskovsoft.youtubeapi.videoinfo.models.VideoInfo;
 import com.liskovsoft.youtubeapi.videoinfo.models.VideoInfoHls;
 import com.liskovsoft.youtubeapi.videoinfo.models.VideoInfoReel;
+import com.liskovsoft.youtubeapi.service.data.YouTubeMediaItemFormatInfo;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
 
 import java.util.List;
 import java.util.ArrayList;
@@ -98,6 +100,27 @@ public class VideoInfoService extends VideoInfoServiceBase {
         mIsUnplayable = result.isUnplayable();
 
         return result;
+    }
+
+    /** Headless signed-out playback: one request with the existing preferred client. */
+    public MediaItemFormatInfo getPublicFormatInfoOnce(String videoId, long deadlineNanos) {
+        return RetrofitHelper.withPublicPlaybackDeadline(deadlineNanos, () -> {
+            boolean previousAuth = mUseAuth;
+            mUseAuth = false;
+            try {
+                AppService.instance().resetClientPlaybackNonce();
+                VideoInfo result = getVideoInfo(CLIENT_LIST[0], videoId, null);
+                if (result == null) return null;
+                if (result.isAgeRestricted() || result.isVisibilityRestricted() || result.isUnknownRestricted()) {
+                    throw new RetrofitHelper.PublicPlaybackException(403);
+                }
+                // Live native playback uses an existing HLS manifest; avoid acquiring live DASH segments.
+                if (!result.isLive()) transformFormats(result);
+                return YouTubeMediaItemFormatInfo.from(result);
+            } finally {
+                mUseAuth = previousAuth;
+            }
+        });
     }
 
     public VideoInfo getAuthVideoInfo(String videoId, String clickTrackingParams) {

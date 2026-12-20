@@ -31,6 +31,7 @@ import java.lang.annotation.Annotation;
 import java.net.ConnectException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 import okhttp3.Headers;
 import okhttp3.ResponseBody;
@@ -43,6 +44,28 @@ public class RetrofitHelper {
     private static final String TAG = RetrofitHelper.class.getSimpleName();
     // Ignored when specified url is absolute
     private static final String DEFAULT_BASE_URL = "https://www.youtube.com";
+    private static final ThreadLocal<Long> PUBLIC_PLAYBACK_DEADLINE = new ThreadLocal<>();
+
+    public static final class PublicPlaybackException extends RuntimeException {
+        public final int status;
+
+        public PublicPlaybackException(int status) {
+            super("Public playback request unavailable");
+            this.status = status;
+        }
+    }
+
+    /** Keep every synchronous request within the headless resolution budget. */
+    public static <T> T withPublicPlaybackDeadline(long deadlineNanos, Supplier<T> operation) {
+        Long previous = PUBLIC_PLAYBACK_DEADLINE.get();
+        PUBLIC_PLAYBACK_DEADLINE.set(previous == null ? deadlineNanos : Math.min(previous, deadlineNanos));
+        try {
+            return operation.get();
+        } finally {
+            if (previous == null) PUBLIC_PLAYBACK_DEADLINE.remove();
+            else PUBLIC_PLAYBACK_DEADLINE.set(previous);
+        }
+    }
 
     private static <T> T withGson(Class<T> clazz) {
         return buildRetrofit(GsonConverterFactory.create()).create(clazz);
@@ -114,6 +137,23 @@ public class RetrofitHelper {
     }
 
     public static <T> Response<T> getResponse(Call<T> wrapper) {
+        Long deadline = PUBLIC_PLAYBACK_DEADLINE.get();
+        if (deadline != null) {
+            if (System.nanoTime() >= deadline) throw new PublicPlaybackException(0);
+            if (!wrapper.timeout().hasDeadline() || wrapper.timeout().deadlineNanoTime() > deadline) {
+                wrapper.timeout().deadlineNanoTime(deadline);
+            }
+            try {
+                Response<T> response = wrapper.execute();
+                if (!response.isSuccessful()) {
+                    if (response.errorBody() != null) response.errorBody().close();
+                    throw new PublicPlaybackException(response.code());
+                }
+                return response;
+            } catch (IOException e) {
+                throw new PublicPlaybackException(0);
+            }
+        }
         try {
             return wrapper.execute();
         } catch (ConnectException e) {

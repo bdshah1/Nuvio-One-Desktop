@@ -76,6 +76,11 @@ fun main() {
     val engine = OneTubeEngine(Path.of(System.getenv("ONETUBE_STATE_DIR") ?: "onetube-state"))
     val bind = System.getenv("ONETUBE_BIND") ?: "127.0.0.1"
     val port = (System.getenv("ONETUBE_PORT") ?: "8099").toInt()
+    resolverSlot.acquire()
+    resolver.execute {
+        try { engine.warmPlayback() }
+        finally { resolverSlot.release() }
+    }
     HttpServer.create(InetSocketAddress(bind, port), 16).apply {
         executor = Executors.newFixedThreadPool(8)
         createContext("/health") { h -> reply(h, 200, mapOf("status" to "ready")); h.close() }
@@ -115,7 +120,7 @@ fun main() {
                 }
                 reply(h, 200, value)
             } catch (e: EngineException) {
-                reply(h, e.status, mapOf("error" to "OneTube request unavailable"))
+                reply(h, e.status, mapOf("error" to e.reason))
             } catch (_: Exception) {
                 // Never log provider URLs, query strings, authorization headers or cookies.
                 reply(h, 502, mapOf("error" to "OneTube provider unavailable"))

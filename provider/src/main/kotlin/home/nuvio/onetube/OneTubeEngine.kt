@@ -10,11 +10,14 @@ import com.liskovsoft.sharedutils.prefs.GlobalPreferences
 import com.liskovsoft.youtubeapi.innertube.utils.selectedCaptionFormat
 import com.liskovsoft.youtubeapi.service.YouTubeServiceManager
 import com.liskovsoft.youtubeapi.videoinfo.models.CaptionTrack.CaptionFormat
+import com.liskovsoft.youtubeapi.videoinfo.V2.VideoInfoService
+import com.liskovsoft.googlecommon.common.helpers.RetrofitHelper.PublicPlaybackException
+import com.liskovsoft.googlecommon.common.helpers.RetrofitHelper
+import com.liskovsoft.youtubeapi.app.AppService
 import java.nio.file.Path
-import java.time.Duration
 import java.util.UUID
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 // Adapted from the One M YtItem and One Desktop YouTubeEngine at the reviewed engine tree.
 data class VideoCard(
@@ -41,15 +44,16 @@ data class Playback(
     val captions: List<Caption>,
     val height: Int?,
     val qualityHeights: List<Int>,
+    val expiresAtEpochMs: Long? = null,
 )
 
-class EngineException(val status: Int) : RuntimeException()
+class EngineException(val status: Int, val reason: String = "unavailable") : RuntimeException(reason)
 
 class OneTubeEngine(stateDir: Path) {
     private data class Continuation(val owner: String, val group: MediaGroup, val expires: Long)
     private val pageTokens = LinkedHashMap<String, Continuation>()
     private val manager: ServiceManager
-    private val mediaProbe = OkHttpClient.Builder().followRedirects(false).callTimeout(Duration.ofSeconds(8)).build()
+    private val mediaProbe = MediaProbe()
 
     init {
         EnginePlatform.configure(stateDir.resolve("files"), stateDir.resolve("cache"))
@@ -63,6 +67,21 @@ class OneTubeEngine(stateDir: Path) {
     fun playlist(owner: String, id: String) = page(owner, listOfNotNull(manager.contentService.getPlaylist(id)))
     fun related(owner: String, id: String) = page(owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty())
     fun suggestions(query: String): List<String> = manager.contentService.getSearchTags(query).orEmpty().take(12)
+
+    /** Preload the existing player's public metadata, as Desktop does, on the serialized worker. */
+    fun warmPlayback() {
+        val started = System.nanoTime()
+        try {
+            RetrofitHelper.withPublicPlaybackDeadline(started + TimeUnit.SECONDS.toNanos(15)) {
+                AppService.instance().getSignatureTimestamp(VideoInfoService.instance().client)
+            }
+            println("OneTube player warm-up completed in ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)}ms")
+        } catch (e: PublicPlaybackException) {
+            println("OneTube player warm-up unavailable status=${e.status} elapsedMs=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)}")
+        } catch (_: Exception) {
+            println("OneTube player warm-up unavailable elapsedMs=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)}")
+        }
+    }
 
     fun more(owner: String, token: String): Page {
         val entry = pageTokens[token]?.takeIf { it.owner == owner && it.expires > System.currentTimeMillis() }
@@ -95,8 +114,21 @@ class OneTubeEngine(stateDir: Path) {
     }
 
     fun resolve(id: String, maxHeight: Int): Playback {
-        val info = manager.mediaItemService.getFormatInfo(id) ?: throw EngineException(503)
-        if (info.isUnplayable) throw EngineException(422)
+        val started = System.nanoTime()
+        val deadline = started + TimeUnit.SECONDS.toNanos(22)
+        val info = try {
+            VideoInfoService.instance().getPublicFormatInfoOnce(id, deadline)
+        } catch (e: PublicPlaybackException) {
+            println("OneTube native resolution unavailable status=${e.status} elapsedMs=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)}")
+            throw when (e.status) {
+                401, 403 -> EngineException(422, "upstream_denied")
+                404, 410 -> EngineException(422, "upstream_unavailable")
+                429 -> EngineException(429, "upstream_rate_limited")
+                0 -> EngineException(503, if (System.nanoTime() >= deadline) "resolve_timeout" else "resolve_transport_failed")
+                else -> EngineException(503, "resolve_failed")
+            }
+        } ?: throw EngineException(503, "resolve_empty")
+        if (info.isUnplayable || info.videoId != id) throw EngineException(422, "video_unavailable")
         val headers = mapOf(
             "User-Agent" to (info.clientInfo?.userAgent ?: "Mozilla/5.0"),
             "Referer" to "https://www.youtube.com/",
@@ -105,44 +137,51 @@ class OneTubeEngine(stateDir: Path) {
         val videos = formats.filter { it.mimeType.orEmpty().startsWith("video/") }
         val audios = formats.filter { it.mimeType.orEmpty().startsWith("audio/") }
         val preferredVideos = videos.filter { it.height in 1..maxHeight }.sortedWith(
-            compareByDescending<MediaFormat> { it.mimeType.orEmpty().contains("avc1") }.thenByDescending { it.height }
-        )
+            compareByDescending<MediaFormat> { it.height }.thenByDescending { it.mimeType.orEmpty().contains("avc1") }
+        ).distinctBy { it.height }.take(2)
         val preferredAudios = audios.sortedWith(
-            compareByDescending<MediaFormat> { it.mimeType.orEmpty().contains("mp4a") }.thenByDescending { it.bitrate?.toLongOrNull() ?: 0 }
-        )
+            compareByDescending<MediaFormat> { isOriginalAudio(it) }
+                .thenByDescending { it.mimeType.orEmpty().contains("mp4a") }
+                .thenByDescending { it.bitrate?.toLongOrNull() ?: 0 }
+        ).take(2)
         val captions = info.subtitles.orEmpty().mapNotNull { subtitle ->
             subtitle.baseUrl?.takeIf(::isCaptionUrl)?.let { Caption(it, subtitle.languageCode ?: "und", subtitle.name) }
         }.take(40)
-        if (info.isLive && isMediaUrl(info.hlsManifestUrl) && probe(info.hlsManifestUrl, headers, manifest = true)) {
-            return Playback(id, info.hlsManifestUrl, null, headers, captions, null, emptyList())
+        fun playback(video: String, audio: String?, height: Int?): Playback {
+            val expires = listOfNotNull(mediaExpiryMs(video), audio?.let(::mediaExpiryMs)).minOrNull()
+            if (expires != null && expires <= System.currentTimeMillis() + 60_000L) throw EngineException(422, "media_expired")
+            println("OneTube native resolution succeeded in ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)}ms; split=${audio != null}; height=${height ?: 0}")
+            return Playback(id, video, audio, headers, captions, height, listOfNotNull(height), expires)
         }
-        // Prefer compatible tracks and verify ordinary media delivery before handing signed URLs to the player.
-        // Bound probes to a small number and return a clear unavailable response on upstream denial.
-        val preferredVideo = preferredVideos.distinctBy { it.mimeType.orEmpty().substringBefore(';') }
-            .take(2).firstOrNull { probe(it.url, headers) }
-        val preferredAudio = if (preferredVideo != null) preferredAudios.distinctBy { it.mimeType.orEmpty().substringBefore(';') }
-            .take(2).firstOrNull { probe(it.url, headers) } else null
-        if (preferredVideo != null && preferredAudio != null) {
-            return Playback(id, preferredVideo.url, preferredAudio.url, headers, captions, preferredVideo.height,
-                videos.map(MediaFormat::getHeight).filter { it in 1..2160 }.distinct().sortedDescending())
+        fun vod(format: MediaFormat): String? {
+            if (mediaExpiryMs(format.url)?.let { it <= System.currentTimeMillis() + 60_000L } == true) return null
+            return mediaProbe.verifyVod(format.url, headers, deadline)
         }
-        val combined = info.urlFormats.orEmpty().filter { isMediaUrl(it.url) && it.height in 1..maxHeight }
-            .maxByOrNull { it.height }
-        if (combined != null && probe(combined.url, headers)) return Playback(id, combined.url, null, headers, captions, combined.height, emptyList())
-        if (isMediaUrl(info.hlsManifestUrl) && probe(info.hlsManifestUrl, headers, manifest = true)) return Playback(id, info.hlsManifestUrl, null, headers, captions, null, emptyList())
-        throw EngineException(503)
+        val hls = info.hlsManifestUrl?.takeIf(::isMediaUrl)
+        if (info.isLive) {
+            val manifest = hls?.let { mediaProbe.verifyManifest(it, headers, deadline) }
+            return manifest?.let { playback(it, null, null) } ?: throw EngineException(422, "live_hls_unavailable")
+        }
+        // A high-enough combined track reduces decoder load and avoids split-track seek races.
+        val combined = info.urlFormats.orEmpty().filter { isMediaUrl(it.url) && it.mimeType.orEmpty().startsWith("video/") && it.height in 1..maxHeight && !it.isOtf }
+            .maxWithOrNull(compareBy<MediaFormat> { it.height }.thenBy { it.mimeType.orEmpty().contains("avc1") })
+        if (combined != null && combined.height >= minOf(720, maxHeight)) {
+            vod(combined)?.let { return playback(it, null, combined.height) }
+        }
+        for (video in preferredVideos) {
+            val videoUrl = vod(video) ?: continue
+            for (audio in preferredAudios) {
+                val audioUrl = vod(audio) ?: continue
+                return playback(videoUrl, audioUrl, video.height)
+            }
+            break
+        }
+        if (combined != null && combined.height < minOf(720, maxHeight)) {
+            vod(combined)?.let { return playback(it, null, combined.height) }
+        }
+        hls?.let { mediaProbe.verifyManifest(it, headers, deadline) }?.let { return playback(it, null, null) }
+        throw EngineException(422, "media_unverified")
     }
-
-    private fun probe(url: String, headers: Map<String, String>, manifest: Boolean = false): Boolean = runCatching {
-        val request = Request.Builder().url(url).apply {
-            headers.forEach { (key, value) -> header(key, value) }
-            if (!manifest) header("Range", "bytes=0-65535")
-        }.build()
-        mediaProbe.newCall(request).execute().use { response ->
-            if (manifest) response.isSuccessful && response.body?.byteStream()?.readNBytes(8)?.decodeToString()?.startsWith("#EXTM3U") == true
-            else response.code == 206 && response.body?.byteStream()?.readNBytes(1024)?.size == 1024
-        }
-    }.getOrDefault(false)
 
     fun segments(id: String): List<Segment> = manager.mediaItemService.getSponsorSegments(id).orEmpty()
         .filter { it.action == "skip" && it.startMs >= 0 && it.endMs > it.startMs }
@@ -155,5 +194,21 @@ private fun strictHttpsHost(value: String?, allowed: (String) -> Boolean): Boole
         uri.host?.lowercase()?.let(allowed) == true
 }.getOrDefault(false)
 
-private fun isMediaUrl(value: String?) = strictHttpsHost(value) { it == "googlevideo.com" || it.endsWith(".googlevideo.com") }
+internal fun isMediaUrl(value: String?) = strictHttpsHost(value) { it == "googlevideo.com" || it.endsWith(".googlevideo.com") }
 private fun isCaptionUrl(value: String?) = strictHttpsHost(value) { it == "www.youtube.com" || it == "youtube.com" }
+
+internal fun mediaExpiryMs(value: String?): Long? {
+    val url = value?.toHttpUrlOrNull() ?: return null
+    val expiry = url.queryParameter("expire") ?: url.pathSegments.let { parts ->
+        val index = parts.indexOf("expire")
+        if (index >= 0) parts.getOrNull(index + 1) else null
+    }
+    return expiry?.toLongOrNull()?.takeIf { it > 0L && it <= Long.MAX_VALUE / 1_000L }?.times(1_000L)
+}
+
+private fun isOriginalAudio(format: MediaFormat): Boolean {
+    val track = format.audioTrackId
+    if (!track.isNullOrBlank()) return track.endsWith(".4")
+    val language = format.language
+    return language.isNullOrBlank() || language.contains("(original)", ignoreCase = true)
+}

@@ -11,8 +11,9 @@ fun main(args: Array<String>) {
     val engine = OneTubeEngine(Files.createTempDirectory("onetube-probe"))
     val search = engine.search("probe/1", "Big Buck Bunny Blender")
     println("search cards=${search.items.size} continuation=${search.continuation != null}")
+    engine.warmPlayback()
     val playback = try { engine.resolve(args[0], 1080) } catch (e: EngineException) {
-        println("resolve status=${e.status}"); throw e
+        println("resolve status=${e.status} reason=${e.reason}"); throw e
     }
     println("resolved height=${playback.height} audio=${playback.audioUrl != null} captions=${playback.captions.size}")
     val http = OkHttpClient.Builder().followRedirects(false).callTimeout(Duration.ofSeconds(15)).build()
