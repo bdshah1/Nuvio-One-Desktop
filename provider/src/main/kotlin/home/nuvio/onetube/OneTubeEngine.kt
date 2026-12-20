@@ -31,6 +31,7 @@ data class VideoCard(
     val badge: String?,
     val isLive: Boolean,
     val isShorts: Boolean,
+    val isUpcoming: Boolean = false,
 )
 
 data class FeedRow(val title: String, val items: List<VideoCard>, val continuation: String? = null)
@@ -147,7 +148,7 @@ class OneTubeEngine(stateDir: Path) {
             else -> return null
         }
         return VideoCard(kind, item.videoId, item.playlistId, item.channelId, item.title.orEmpty(),
-            item.author, item.cardImageUrl, item.badgeText, item.isLive, item.isShorts)
+            item.author, item.cardImageUrl, item.badgeText, item.isLive, item.isShorts, item.isUpcoming)
     }
 
     fun resolve(id: String, maxHeight: Int): Playback {
