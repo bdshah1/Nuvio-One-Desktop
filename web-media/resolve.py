@@ -1,0 +1,70 @@
+"""Bounded-output subprocess for resolving public YouTube HLS presentations."""
+
+import json
+import math
+import os
+import re
+import sys
+
+# Disable local third-party extractor/postprocessor plugins even when this
+# subprocess is invoked directly, outside the service's sanitized environment.
+os.environ["YTDLP_NO_PLUGINS"] = "1"
+import yt_dlp
+
+
+class QuietLogger:
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        pass
+
+    def error(self, message):
+        pass
+
+
+def main(video_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return 2
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "cachedir": False,
+        "proxy": "",
+        "socket_timeout": 12,
+        "extractor_retries": 0,
+        "retries": 0,
+        "logger": QuietLogger(),
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as resolver:
+            info = resolver.extract_info(
+                "https://www.youtube.com/watch?v=" + video_id, download=False
+            )
+        if not info or info.get("id") != video_id:
+            return 1
+        masters = []
+        for fmt in info.get("formats") or []:
+            if (fmt.get("protocol") or "").startswith("m3u8"):
+                url = fmt.get("manifest_url")
+                if isinstance(url, str) and len(url) <= 8192 and url not in masters:
+                    masters.append(url)
+                    if len(masters) == 4:
+                        break
+        if not masters:
+            return 1
+        result = {"masters": masters}
+        duration = info.get("duration")
+        if isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0:
+            result["durationMs"] = int(duration * 1000)
+        print(json.dumps(result, separators=(",", ":")))
+        return 0
+    except Exception:
+        # Extractor exceptions may contain signed URLs and must stay in this process.
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]) if len(sys.argv) == 2 else 2)

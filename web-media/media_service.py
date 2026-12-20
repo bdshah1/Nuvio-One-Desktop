@@ -1,0 +1,1042 @@
+"""Loopback public OneTube HLS resolver and SponsorBlock adapter."""
+
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+import hashlib
+import hmac
+import http.client
+import http.server
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+import uuid
+
+
+PREFIX = "/onetube/web/media"
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+GUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+SESSION_PATH = re.compile(
+    PREFIX + r"/session/([a-f0-9]{32})/(master\.m3u8|[a-f0-9]{32}\.[a-z0-9]{1,5})"
+)
+BYTE_RANGE = re.compile(r"bytes=(\d{1,18})?-(\d{1,18})?")
+CONTENT_RANGE = re.compile(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)")
+JSON_LIMIT = 1024 * 1024
+MASTER_MANIFEST_LIMIT = 1024 * 1024
+MEDIA_MANIFEST_LIMIT = 8 * 1024 * 1024
+MASTER_LINE_LIMIT = 2048
+MEDIA_LINE_LIMIT = 65536
+MEDIA_LIMIT = 24 * 1024 * 1024
+SESSION_TTL = 7200
+SESSION_IDLE = 300
+SESSION_LIMIT = 32
+PROFILE_SESSION_LIMIT = 8
+TARGET_LIMIT = 65536
+SESSION_TARGET_BYTES = 96 * 1024 * 1024
+GLOBAL_TARGET_BYTES = 256 * 1024 * 1024
+TARGET_OVERHEAD = 512
+OPEN_SECONDS = 65
+USER_AGENT = "Mozilla/5.0"
+MIME_HLS = "application/vnd.apple.mpegurl"
+MEDIA_TYPES = frozenset({
+    "application/octet-stream", "binary/octet-stream", "video/mp2t",
+    "video/mp4", "audio/mp4", "audio/mpeg", "audio/aac",
+    "audio/mp2t", "audio/webm", "video/webm", "text/vtt",
+})
+MEDIA_SUFFIXES = {
+    "ts": "video/mp2t", "m4s": "video/mp4", "mp4": "video/mp4",
+    "aac": "audio/aac", "m4a": "audio/mp4", "mp3": "audio/mpeg",
+    "vtt": "text/vtt", "webm": "video/webm",
+}
+SPONSOR_CATEGORIES = frozenset({
+    "sponsor", "selfpromo", "interaction", "intro", "outro",
+    "preview", "music_offtopic", "filler",
+})
+TLS = ssl.create_default_context()
+HOME_ACCOUNT_HOST = "home-account.example.invalid"
+COOKIE_NAME = "onetube_media"
+
+
+class ServiceError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def upstream_error(code="media_unavailable"):
+    return ServiceError(502, code)
+
+
+def media_cookie(headers):
+    """Read only our cookie, ignoring malformed unrelated cookie fields."""
+    values = []
+    for header in headers:
+        for field in header.split(";"):
+            name, separator, value = field.strip().partition("=")
+            if name.strip() == COOKIE_NAME:
+                values.append(value.strip() if separator else "")
+    if len(values) == 1 and re.fullmatch(r"[a-f0-9]{64}", values[0]):
+        return values[0]
+    return None
+
+
+def checked_url(url, sponsor=False):
+    if (
+        not isinstance(url, str) or len(url) > 8192
+        or any(ord(char) < 33 or ord(char) > 126 for char in url)
+        or "\\" in url
+    ):
+        raise upstream_error("unapproved_destination")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        valid_host = host == "sponsor.ajay.app" if sponsor else (
+            host == "googlevideo.com" or host.endswith(".googlevideo.com")
+        )
+        if (
+            not valid_host or not re.fullmatch(r"[a-z0-9.-]+", host)
+            or ".." in host or parsed.scheme != "https" or parsed.port not in (None, 443)
+            or parsed.username is not None or parsed.password is not None or parsed.fragment
+            or parsed.netloc.lower() not in (host, host + ":443")
+            or not parsed.path.startswith("/")
+        ):
+            raise ValueError()
+    except ValueError:
+        raise upstream_error("unapproved_destination") from None
+    return parsed
+
+
+def canonical_uuid(value):
+    try:
+        if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+            raise ValueError()
+        return value
+    except (ValueError, TypeError, AttributeError):
+        raise ServiceError(403, "profile_unverified") from None
+
+
+def home_json(path, bearer, key, post=False, deadline=None):
+    # Exact trusted home endpoint. Do not follow redirects, use proxies, or
+    # send the session headers to any of the media or extractor hosts.
+    deadline = min(time.monotonic() + 20, deadline if deadline is not None else math.inf)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise upstream_error("profile_service_unavailable")
+    conn = http.client.HTTPSConnection(HOME_ACCOUNT_HOST, timeout=min(12, remaining), context=TLS)
+    headers = {"Authorization": bearer, "apikey": key, "Accept": "application/json"}
+    if post:
+        headers["Content-Type"] = "application/json"
+    try:
+        conn.request("POST" if post else "GET", path, "{}" if post else None, headers)
+        with conn.getresponse() as response:
+            if response.status in (401, 403):
+                raise ServiceError(401, "sign_in_required")
+            if response.status != 200:
+                raise upstream_error("profile_service_unavailable")
+            body = bytearray()
+            while True:
+                if time.monotonic() > deadline:
+                    raise upstream_error("profile_service_unavailable")
+                chunk = response.read1(min(65536, JSON_LIMIT + 1 - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > JSON_LIMIT:
+                    raise upstream_error("profile_service_unavailable")
+            if time.monotonic() > deadline:
+                raise upstream_error("profile_service_unavailable")
+            return json.loads(body)
+    except ServiceError:
+        raise
+    except (OSError, ValueError, http.client.HTTPException):
+        raise upstream_error("profile_service_unavailable") from None
+    finally:
+        conn.close()
+
+
+def matching_aliases(row, aliases, expected):
+    values = [row[name] for name in aliases if name in row]
+    return bool(values) and all(type(value) is type(expected) and value == expected for value in values)
+
+
+def validate_profile(user_row, profiles, profile, profile_uuid):
+    if not isinstance(user_row, dict) or not isinstance(profiles, list):
+        raise upstream_error("profile_service_unavailable")
+    try:
+        account_owner = canonical_uuid(user_row.get("id"))
+    except ServiceError:
+        raise ServiceError(401, "sign_in_required") from None
+    if not 1 <= profile <= 6:
+        raise ServiceError(403, "profile_unverified")
+    matches = [
+        row for row in profiles if isinstance(row, dict)
+        and matching_aliases(row, ("profile_index", "profileIndex"), profile)
+    ]
+    if len(matches) != 1:
+        raise ServiceError(403, "profile_unverified")
+    row = matches[0]
+    if (
+        canonical_uuid(row.get("id")) != profile_uuid
+        or not matching_aliases(row, ("user_id", "userId"), account_owner)
+        or not matching_aliases(row, ("pin_enabled", "pinEnabled"), False)
+    ):
+        raise ServiceError(403, "profile_unverified")
+    return account_owner, profile_uuid
+
+
+def verify_home_owner(bearer, api_key, profile, profile_uuid):
+    if not (
+        isinstance(bearer, str) and bearer.startswith("Bearer ") and 7 < len(bearer) <= 8192
+        and isinstance(api_key, str) and 0 < len(api_key) <= 8192
+        and all(32 <= ord(char) < 127 for char in bearer)
+        and all(33 <= ord(char) < 127 for char in api_key)
+    ):
+        raise ServiceError(401, "sign_in_required")
+    deadline = time.monotonic() + 20
+    return validate_profile(
+        home_json("/auth/v1/user", bearer, api_key, deadline=deadline),
+        home_json("/rest/v1/rpc/sync_pull_profiles", bearer, api_key, post=True, deadline=deadline),
+        profile, profile_uuid,
+    )
+
+
+def public_address(address):
+    ip = ipaddress.ip_address(address)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def resolve_public(host):
+    records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not records or any(not public_address(record[4][0]) for record in records):
+        raise upstream_error("unapproved_address")
+    # Connect to exactly one of the addresses we validated, never re-resolve it.
+    return list(dict.fromkeys(record[4][0] for record in records))
+
+
+class PinnedHttps(http.client.HTTPSConnection):
+    def connect(self):
+        addresses = resolve_public(self.host)
+        last_error = None
+        deadline = time.monotonic() + self.timeout
+        for address in addresses:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                sock = socket.create_connection((address, 443), min(remaining, 5))
+            except OSError as error:
+                last_error = error
+                continue
+            try:
+                sock.settimeout(max(0.1, deadline - time.monotonic()))
+                self.sock = TLS.wrap_socket(sock, server_hostname=self.host)
+                self.sock.settimeout(self.timeout)
+                return
+            except (OSError, ssl.SSLError) as error:
+                sock.close()
+                last_error = error
+        raise OSError("upstream_connect_failed") from last_error
+
+
+@dataclass(frozen=True)
+class Upstream:
+    status: int
+    content_type: str
+    body: bytes
+    content_range: str | None = None
+
+
+def validate_range(value):
+    if value is None:
+        return None
+    match = BYTE_RANGE.fullmatch(value)
+    if not match or not any(match.groups()):
+        raise ServiceError(416, "invalid_range")
+    first, last = (int(part) if part else None for part in match.groups())
+    if first is None and (last == 0 or last > MEDIA_LIMIT):
+        raise ServiceError(416, "invalid_range")
+    if first is not None and last is not None:
+        if last < first or last - first + 1 > MEDIA_LIMIT:
+            raise ServiceError(416, "invalid_range")
+    return value
+
+
+def validate_content_range(value, size, requested=None):
+    match = CONTENT_RANGE.fullmatch(value or "")
+    if not match:
+        raise upstream_error("invalid_upstream_range")
+    first, last = map(int, match.groups()[:2])
+    total = match.group(3)
+    if last < first or last - first + 1 != size or (total != "*" and int(total) <= last):
+        raise upstream_error("invalid_upstream_range")
+    if requested:
+        requested_first, requested_last = BYTE_RANGE.fullmatch(requested).groups()
+        if requested_first is not None and (
+            int(requested_first) != first
+            or (requested_last is not None and last > int(requested_last))
+        ):
+            raise upstream_error("invalid_upstream_range")
+        if requested_first is None and (
+            size > int(requested_last)
+            or (total != "*" and (last != int(total) - 1 or first != max(0, int(total) - int(requested_last))))
+        ):
+            raise upstream_error("invalid_upstream_range")
+    return value
+
+
+def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None):
+    """One HTTPS request with bounded response size and no redirect or proxy."""
+    parsed = checked_url(url, sponsor)
+    deadline = min(time.monotonic() + 25, deadline if deadline is not None else math.inf)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise upstream_error("upstream_timeout")
+    conn = PinnedHttps(parsed.hostname, timeout=min(12, remaining))
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    if byte_range:
+        headers["Range"] = byte_range
+    if sponsor:
+        headers["User-Agent"] = "Nuvio-OneTube-Web/0.1"
+        headers["Accept"] = "application/json"
+    try:
+        target = parsed.path + ("?" + parsed.query if parsed.query else "")
+        conn.request("GET", target, headers=headers)
+        with conn.getresponse() as response:
+            # We deliberately never follow even an otherwise allowed redirect.
+            if sponsor and response.status == 404:
+                return Upstream(404, "", b"")
+            if response.status == 416 and byte_range:
+                raise ServiceError(416, "range_unavailable")
+            if response.status not in (200, 206):
+                raise upstream_error("sponsorblock_unavailable" if sponsor else "media_unavailable")
+            if response.status == 206 and not byte_range:
+                raise upstream_error("unexpected_upstream_range")
+            length = response.getheader("Content-Length")
+            if length is not None and (
+                not length.isdecimal() or len(length) > 12 or int(length) > limit
+            ):
+                raise upstream_error("response_too_large")
+            if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                raise upstream_error("unsupported_encoding")
+            chunks = bytearray()
+            while True:
+                if time.monotonic() > deadline:
+                    raise upstream_error("upstream_timeout")
+                chunk = response.read1(min(65536, limit + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    raise upstream_error("response_too_large")
+            if time.monotonic() > deadline:
+                raise upstream_error("upstream_timeout")
+            if length is not None and len(chunks) != int(length):
+                raise upstream_error("incomplete_upstream_response")
+            content_range = None
+            if response.status == 206:
+                content_range = validate_content_range(
+                    response.getheader("Content-Range"), len(chunks), byte_range
+                )
+            mime = response.getheader("Content-Type", "application/octet-stream").split(";")[0].lower().strip()
+            return Upstream(response.status, mime, bytes(chunks), content_range)
+    except ServiceError:
+        raise
+    except (OSError, ValueError, http.client.HTTPException):
+        raise upstream_error("sponsorblock_unavailable" if sponsor else "media_unavailable") from None
+    finally:
+        conn.close()
+
+
+def signed_expiry(url):
+    parsed = checked_url(url)
+    values = parse_qs(parsed.query).get("expire", [])
+    path_match = re.search(r"/expire/(\d{1,12})(?:/|$)", parsed.path)
+    if path_match:
+        values.append(path_match.group(1))
+    expiries = [int(value) for value in values if re.fullmatch(r"\d{1,12}", value)]
+    return min(expiries) if expiries else None
+
+
+# Attribute lists can contain commas inside quoted CODECS and NAME values.
+ATTR = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"\r\n]*"|[^,\r\n]*)')
+URI_ATTR = re.compile(r'(?<=[:,])URI="([^"\r\n]+)"')
+
+
+def attributes(line):
+    return {key: value.strip('"') for key, value in ATTR.findall(line.partition(":")[2])}
+
+
+def manifest_lines(body, limit, line_limit):
+    if len(body) > limit or body.count(b"\n") > line_limit:
+        raise upstream_error("manifest_too_large")
+    try:
+        lines = body.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise upstream_error("invalid_manifest") from None
+    if not lines or lines[0] != "#EXTM3U":
+        raise upstream_error("invalid_manifest")
+    if len(lines) > line_limit or any(len(line) > 16384 for line in lines):
+        raise upstream_error("manifest_too_large")
+    return lines
+
+
+@dataclass(frozen=True)
+class Target:
+    url: str
+    playlist: bool
+
+
+class TargetBudget:
+    """Aggregate limit on retained upstream URLs and handle overhead."""
+
+    def __init__(self, limit=GLOBAL_TARGET_BYTES):
+        self.limit = limit
+        self.used = 0
+        self.lock = threading.Lock()
+
+    def reserve(self, cost):
+        with self.lock:
+            if self.used + cost > self.limit:
+                raise ServiceError(429, "media_target_budget")
+            self.used += cost
+
+    def release(self, cost):
+        with self.lock:
+            self.used -= cost
+
+
+class Session:
+    def __init__(self, video_id, owner, root, now, budget=None):
+        self.key = secrets.token_hex(16)
+        self.cookie = secrets.token_hex(32)
+        self.handle_key = secrets.token_bytes(32)
+        self.video_id = video_id
+        self.owner = owner
+        self.expires_at = min(now + SESSION_TTL, signed_expiry(root) or math.inf)
+        self.last_used = now
+        self.targets = {}
+        self.budget = budget if budget is not None else TargetBudget()
+        self.target_bytes = 0
+        self.closed = False
+        self.master = b""
+        self.lock = threading.Lock()
+
+    @property
+    def root_url(self):
+        return f"{PREFIX}/session/{self.key}/master.m3u8"
+
+    def handle(self, base, uri, playlist):
+        if not uri or "{$" in uri:
+            raise upstream_error("invalid_manifest_uri")
+        url = urljoin(base, uri)
+        checked_url(url)
+        expiry = signed_expiry(url)
+        target = Target(url, playlist)
+        suffix = "m3u8" if playlist else urlsplit(url).path.rsplit(".", 1)[-1].lower()
+        if not playlist and suffix not in MEDIA_SUFFIXES:
+            suffix = "bin"
+        # Stable within a session without maintaining a second reverse map of
+        # every signed URL. The per-session key also isolates distinct sessions.
+        digest = hmac.new(
+            self.handle_key, (("playlist:" if playlist else "media:") + url).encode(), hashlib.sha256
+        ).hexdigest()[:32]
+        child = f"{digest}.{suffix}"
+        with self.lock:
+            if self.closed:
+                raise ServiceError(410, "session_expired")
+            if expiry is not None:
+                self.expires_at = min(self.expires_at, expiry)
+            known = self.targets.get(child)
+            if known is None:
+                if len(self.targets) >= TARGET_LIMIT:
+                    raise upstream_error("too_many_media_targets")
+                cost = len(url) + TARGET_OVERHEAD
+                if self.target_bytes + cost > SESSION_TARGET_BYTES:
+                    raise upstream_error("media_target_budget")
+                self.budget.reserve(cost)
+                self.targets[child] = target
+                self.target_bytes += cost
+            elif known != target:
+                raise upstream_error("media_target_collision")
+        return f"{PREFIX}/session/{self.key}/{child}"
+
+    def get(self, child):
+        with self.lock:
+            return self.targets.get(child)
+
+    def get_master(self):
+        with self.lock:
+            if self.closed:
+                raise ServiceError(410, "session_expired")
+            return self.master
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.targets.clear()
+            self.master = b""
+            self.budget.release(self.target_bytes)
+            self.target_bytes = 0
+
+
+def rewrite_uri_tag(line, base, session, playlist):
+    uri_attributes = re.findall(r"(?:^|[:,])([A-Z0-9-]*URI)=", line)
+    if len(URI_ATTR.findall(line)) != 1 or uri_attributes != ["URI"] or "URI" not in attributes(line):
+        raise upstream_error("invalid_manifest_uri")
+    result = URI_ATTR.sub(
+        lambda match: 'URI="' + session.handle(base, match.group(1), playlist) + '"', line
+    )
+    ensure_no_external_links(result)
+    return result
+
+
+def ensure_no_external_links(line):
+    if re.search(r"(?:https?://|//[^/\s]|\{\$)", line, re.IGNORECASE):
+        raise upstream_error("unsupported_manifest_link")
+
+
+def validate_no_uri_attribute(line):
+    if "URI=" in line.upper():
+        raise upstream_error("unsupported_manifest_link")
+    ensure_no_external_links(line)
+
+
+def allowed_manifest_uri(base, uri):
+    try:
+        checked_url(urljoin(base, uri))
+        return bool(uri) and "{$" not in uri
+    except (ServiceError, ValueError, TypeError):
+        return False
+
+
+def remove_attribute(line, name):
+    prefix, _, values = line.partition(":")
+    kept = [f"{key}={value}" for key, value in ATTR.findall(values) if key != name]
+    return prefix + ":" + ",".join(kept)
+
+
+def build_master(body, source, session):
+    lines = manifest_lines(body, MASTER_MANIFEST_LIMIT, MASTER_LINE_LIMIT)
+    if any(line.startswith(("#EXT-X-DEFINE", "#EXT-X-SESSION-KEY")) for line in lines):
+        raise upstream_error("unsupported_manifest")
+    media = []
+    variants = []
+    header = ["#EXTM3U"]
+    for index, line in enumerate(lines):
+        if line.startswith(("#EXT-X-VERSION:", "#EXT-X-INDEPENDENT-SEGMENTS")):
+            validate_no_uri_attribute(line)
+            header.append(line)
+        elif line.startswith("#EXT-X-MEDIA:"):
+            attrs = attributes(line)
+            if "URI" not in attrs or allowed_manifest_uri(source, attrs["URI"]):
+                media.append((line, attrs))
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            if index + 1 == len(lines) or lines[index + 1].startswith("#"):
+                raise upstream_error("invalid_manifest")
+            attrs = attributes(line)
+            codecs = attrs.get("CODECS", "")
+            resolution = re.fullmatch(r"\d+x(\d+)", attrs.get("RESOLUTION", ""))
+            if ("avc1" in codecs or "avc3" in codecs) and resolution:
+                # Keep the ordinary browser-compatible variants, with an AAC
+                # rendition or a combined audio/video stream.
+                if "mp4a" in codecs or "AUDIO" in attrs:
+                    variants.append((line, lines[index + 1], attrs))
+    if not variants or len(variants) > 32:
+        raise upstream_error("no_browser_hls")
+    supported_groups = {
+        (attrs.get("TYPE"), attrs.get("GROUP-ID"))
+        for _, attrs in media if attrs.get("URI")
+    }
+    selected = []
+    used_groups = set()
+    for line, uri, attrs in variants:
+        if not allowed_manifest_uri(source, uri.strip()):
+            continue
+        audio = attrs.get("AUDIO")
+        if audio and ("AUDIO", audio) not in supported_groups:
+            # An in-band group has no URI, and the video includes AAC.
+            if not any(
+                entry.get("TYPE") == "AUDIO" and entry.get("GROUP-ID") == audio
+                and "URI" not in entry for _, entry in media
+            ) or "mp4a" not in attrs.get("CODECS", ""):
+                continue
+        subtitle = attrs.get("SUBTITLES")
+        if subtitle and ("SUBTITLES", subtitle) not in supported_groups:
+            # A caption service outside the media allowlist cannot be proxied,
+            # but its absence must not prevent compatible video and audio.
+            line = remove_attribute(line, "SUBTITLES")
+            subtitle = None
+        if audio:
+            used_groups.add(("AUDIO", audio))
+        if subtitle:
+            used_groups.add(("SUBTITLES", subtitle))
+        closed_captions = attrs.get("CLOSED-CAPTIONS")
+        if closed_captions and closed_captions != "NONE":
+            used_groups.add(("CLOSED-CAPTIONS", closed_captions))
+        validate_no_uri_attribute(line)
+        selected.append((line, session.handle(source, uri.strip(), True)))
+    if not selected:
+        raise upstream_error("no_browser_hls")
+    for line, attrs in media:
+        if (attrs.get("TYPE"), attrs.get("GROUP-ID")) not in used_groups:
+            continue
+        if "URI" in attrs:
+            header.append(rewrite_uri_tag(line, source, session, True))
+        else:
+            validate_no_uri_attribute(line)
+            header.append(line)
+    for line, uri in selected:
+        header.extend((line, uri))
+    return ("\n".join(header) + "\n").encode()
+
+
+def rewrite_media(body, source, session):
+    output = []
+    uri_tags = {
+        "#EXT-X-MAP": False, "#EXT-X-PART": False,
+        "#EXT-X-PRELOAD-HINT": False, "#EXT-X-RENDITION-REPORT": True,
+    }
+    for line in manifest_lines(body, MEDIA_MANIFEST_LIMIT, MEDIA_LINE_LIMIT):
+        if not line:
+            continue
+        if not line.startswith("#"):
+            output.append(session.handle(source, line.strip(), False))
+            continue
+        tag = line.partition(":")[0]
+        if tag in ("#EXT-X-DEFINE", "#EXT-X-SESSION-KEY", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA"):
+            raise upstream_error("unsupported_manifest")
+        if tag == "#EXT-X-KEY" and attributes(line).get("METHOD") != "NONE":
+            raise upstream_error("unsupported_encrypted_media")
+        if tag in uri_tags:
+            output.append(rewrite_uri_tag(line, source, session, uri_tags[tag]))
+        elif tag == "#EXTINF":
+            # Segment titles are unused and could contain upstream URLs.
+            duration = line.partition(",")[0]
+            if not re.fullmatch(r"#EXTINF:\d+(?:\.\d+)?", duration):
+                raise upstream_error("invalid_manifest")
+            output.append(duration + ",")
+        elif line.startswith("#EXT"):
+            validate_no_uri_attribute(line)
+            output.append(line)
+        # Ordinary comments are not needed and can contain signed URLs.
+    rewritten = ("\n".join(output) + "\n").encode()
+    if len(rewritten) > MEDIA_MANIFEST_LIMIT:
+        raise upstream_error("manifest_too_large")
+    return rewritten
+
+
+def resolve_video(video_id, timeout=40):
+    script = Path(__file__).with_name("resolve.py")
+    safe_environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() in {
+            "PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR",
+            "LANG", "LC_ALL", "LC_CTYPE", "PATHEXT", "COMSPEC",
+            "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "PROGRAMFILES",
+        }
+    }
+    safe_environment["YTDLP_NO_PLUGINS"] = "1"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(script), video_id],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(40, timeout),
+            env=safe_environment, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode or len(result.stdout) > 40000:
+            raise upstream_error("no_browser_hls")
+        data = json.loads(result.stdout)
+        if not isinstance(data.get("masters"), list) or not 1 <= len(data["masters"]) <= 4:
+            raise upstream_error("no_browser_hls")
+        return data
+    except subprocess.TimeoutExpired:
+        raise ServiceError(504, "resolver_timeout") from None
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise upstream_error("no_browser_hls") from None
+
+
+def parse_segments(data, video_id):
+    if not isinstance(data, list):
+        raise upstream_error("invalid_sponsorblock_response")
+    result = []
+    for entry in data:
+        if not isinstance(entry, dict) or entry.get("videoID") != video_id:
+            continue
+        records = entry.get("segments", [])
+        if not isinstance(records, list):
+            raise upstream_error("invalid_sponsorblock_response")
+        for record in records:
+            if not isinstance(record, dict) or record.get("actionType") != "skip":
+                continue
+            category, times = record.get("category"), record.get("segment")
+            if not isinstance(category, str) or category not in SPONSOR_CATEGORIES:
+                continue
+            if not isinstance(times, list) or len(times) != 2 or not all(
+                isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                and 0 <= value <= 7 * 24 * 3600 for value in times
+            ):
+                continue
+            start, end = (round(value * 1000) for value in times)
+            if end <= start:
+                continue
+            duration = record.get("videoDuration")
+            segment = {"startMs": start, "endMs": end, "category": category}
+            if isinstance(duration, (float, int)) and not isinstance(duration, bool) and 0 < duration <= 7 * 24 * 3600:
+                segment["videoDurationMs"] = round(duration * 1000)
+            result.append(segment)
+            if len(result) >= 512:
+                break
+        if len(result) >= 512:
+            break
+    return sorted(result, key=lambda segment: (segment["startMs"], segment["endMs"]))
+
+
+class MediaService:
+    def __init__(self, resolver=resolve_video, fetcher=fetch, clock=time.time, owner_verifier=verify_home_owner):
+        self.resolver = resolver
+        self.fetcher = fetcher
+        self.clock = clock
+        self.owner_verifier = owner_verifier
+        self.sessions = {}
+        self.segment_cache = OrderedDict()
+        self.resolver_attempts = deque()
+        self.segment_attempts = deque()
+        self.target_budget = TargetBudget()
+        self.lock = threading.Lock()
+        self.resolvers = threading.BoundedSemaphore(2)
+        self.segment_requests = threading.BoundedSemaphore(4)
+
+    def prune(self, now):
+        for key, session in list(self.sessions.items()):
+            if session.expires_at <= now or session.last_used + SESSION_IDLE <= now:
+                session.close()
+                del self.sessions[key]
+
+    def open(self, video_id, owner, deadline=None):
+        if not self.resolvers.acquire(blocking=False):
+            raise ServiceError(429, "resolver_busy")
+        try:
+            deadline = min(time.monotonic() + OPEN_SECONDS, deadline if deadline is not None else math.inf)
+            now = self.clock()
+            with self.lock:
+                self.prune(now)
+                if len(self.sessions) >= SESSION_LIMIT or sum(
+                    session.owner == owner for session in self.sessions.values()
+                ) >= PROFILE_SESSION_LIMIT:
+                    raise ServiceError(429, "session_limit")
+                while self.resolver_attempts and self.resolver_attempts[0] <= now - 60:
+                    self.resolver_attempts.popleft()
+                if len(self.resolver_attempts) >= 16:
+                    raise ServiceError(429, "resolver_rate_limit")
+                self.resolver_attempts.append(now)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ServiceError(504, "resolver_timeout")
+            info = self.resolver(video_id, timeout=min(40, remaining))
+            session = None
+            for source in info["masters"]:
+                if time.monotonic() >= deadline:
+                    raise ServiceError(504, "resolver_timeout")
+                candidate = None
+                try:
+                    checked_url(source)
+                    upstream = self.fetcher(source, MASTER_MANIFEST_LIMIT, deadline=deadline)
+                    candidate = Session(video_id, owner, source, self.clock(), self.target_budget)
+                    candidate.master = build_master(upstream.body, source, candidate)
+                    if candidate.expires_at <= self.clock() + 5:
+                        raise upstream_error("media_expired")
+                    if time.monotonic() >= deadline:
+                        raise ServiceError(504, "resolver_timeout")
+                    session = candidate
+                    break
+                except ServiceError as error:
+                    if candidate is not None:
+                        candidate.close()
+                    if error.status in (429, 504):
+                        raise
+                    continue
+            if session is None:
+                if time.monotonic() >= deadline:
+                    raise ServiceError(504, "resolver_timeout")
+                raise upstream_error("no_browser_hls")
+            response = {"url": session.root_url, "expiresAt": int(session.expires_at * 1000)}
+            duration = info.get("durationMs")
+            if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
+                response["durationMs"] = duration
+            with self.lock:
+                now = self.clock()
+                self.prune(now)
+                if len(self.sessions) >= SESSION_LIMIT or sum(
+                    other.owner == owner for other in self.sessions.values()
+                ) >= PROFILE_SESSION_LIMIT:
+                    session.close()
+                    raise ServiceError(429, "session_limit")
+                self.sessions[session.key] = session
+            return response, session
+        finally:
+            self.resolvers.release()
+
+    def close(self, key, video_id, owner):
+        with self.lock:
+            session = self.sessions.get(key)
+            if session is not None:
+                if session.owner != owner or session.video_id != video_id:
+                    raise ServiceError(403, "profile_unverified")
+                session.close()
+                del self.sessions[key]
+
+    def media(self, key, child, cookie, byte_range=None):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if session is None:
+                raise ServiceError(410, "session_expired")
+            if not cookie or not secrets.compare_digest(session.cookie, cookie):
+                raise ServiceError(403, "media_access_denied")
+            session.last_used = now
+        if child == "master.m3u8":
+            return Upstream(200, MIME_HLS, session.get_master())
+        target = session.get(child)
+        if target is None:
+            raise ServiceError(404, "unknown_media")
+        if target.playlist:
+            upstream = self.fetcher(target.url, MEDIA_MANIFEST_LIMIT)
+            return Upstream(200, MIME_HLS, rewrite_media(upstream.body, target.url, session))
+        upstream = self.fetcher(target.url, MEDIA_LIMIT, byte_range=validate_range(byte_range))
+        if not upstream.body or upstream.content_type not in MEDIA_TYPES:
+            raise upstream_error("unsupported_media_type")
+        if upstream.content_type in ("application/octet-stream", "binary/octet-stream"):
+            content_type = MEDIA_SUFFIXES.get(child.rsplit(".", 1)[-1], upstream.content_type)
+            return Upstream(upstream.status, content_type, upstream.body, upstream.content_range)
+        return upstream
+
+    def segments(self, video_id):
+        with self.lock:
+            now = self.clock()
+            entry = self.segment_cache.get(video_id)
+            if entry and entry[0] > now:
+                self.segment_cache.move_to_end(video_id)
+                return entry[1]
+            while self.segment_attempts and self.segment_attempts[0] <= now - 60:
+                self.segment_attempts.popleft()
+            if len(self.segment_attempts) >= 120:
+                raise ServiceError(429, "sponsorblock_rate_limit")
+            if not self.segment_requests.acquire(blocking=False):
+                raise ServiceError(429, "sponsorblock_busy")
+            self.segment_attempts.append(now)
+        try:
+            prefix = hashlib.sha256(video_id.encode()).hexdigest()[:4]
+            query = urlencode({"categories": json.dumps(sorted(SPONSOR_CATEGORIES)), "actionType": "skip"})
+            response = self.fetcher(
+                "https://sponsor.ajay.app/api/skipSegments/" + prefix + "?" + query,
+                JSON_LIMIT, sponsor=True,
+            )
+            try:
+                segments = [] if response.status == 404 else parse_segments(json.loads(response.body), video_id)
+            except (ValueError, TypeError, OverflowError):
+                raise upstream_error("invalid_sponsorblock_response") from None
+            with self.lock:
+                self.segment_cache[video_id] = (self.clock() + 300, segments)
+                self.segment_cache.move_to_end(video_id)
+                while len(self.segment_cache) > 256:
+                    self.segment_cache.popitem(last=False)
+            return segments
+        finally:
+            self.segment_requests.release()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        # Neither access lines (capabilities) nor error text contain useful
+        # diagnostics for this private service.
+        pass
+
+    def reply(self, response, cookie=None):
+        self.send_response(response.status)
+        self.send_header("Content-Type", response.content_type)
+        self.send_header("Content-Length", str(len(response.body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if response.status in (429, 503):
+            self.send_header("Retry-After", "5")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        if response.content_range:
+            self.send_header("Content-Range", response.content_range)
+        self.end_headers()
+        deadline = time.monotonic() + 15
+        timeout = self.connection.gettimeout()
+        try:
+            body = memoryview(response.body)
+            for offset in range(0, len(body), 65536):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                self.connection.settimeout(min(remaining, timeout or remaining))
+                self.wfile.write(body[offset:offset + 65536])
+        finally:
+            self.connection.settimeout(timeout)
+
+    def reply_json(self, status, data, cookie=None):
+        self.reply(Upstream(status, "application/json", json.dumps(data).encode()), cookie)
+
+    def input(self):
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise ServiceError(403, "cross_site_request")
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(lengths) != 1 or not lengths[0].isdecimal() or len(lengths[0]) > 5
+            or self.headers.get("Transfer-Encoding")
+            or self.headers.get_content_type() != "application/json"
+        ):
+            raise ServiceError(400, "invalid_body")
+        size = int(lengths[0])
+        if not 1 <= size <= 4096:
+            raise ServiceError(413, "body_too_large")
+        try:
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError()
+            data = json.loads(body)
+            video, guest = data["videoId"], data["guest"]
+            profile, profile_uuid = data["profile"], data["profileUuid"]
+            if (
+                not isinstance(video, str) or not VIDEO_ID.fullmatch(video)
+                or not isinstance(guest, str) or not GUEST_ID.fullmatch(guest)
+                or type(profile) is not int or not 1 <= profile <= 6
+            ):
+                raise ValueError()
+            return video, profile, canonical_uuid(profile_uuid), data.get("sessionId")
+        except (ValueError, KeyError, TypeError):
+            raise ServiceError(400, "invalid_video_or_guest") from None
+
+    def do_POST(self):
+        self.dispatch(self.post)
+
+    def post(self):
+        if self.path not in (PREFIX + "/open", PREFIX + "/segments", PREFIX + "/close"):
+            raise ServiceError(404, "not_found")
+        deadline = time.monotonic() + OPEN_SECONDS
+        video_id, profile, profile_uuid, session_id = self.input()
+        owner = self.server.service.owner_verifier(
+            self.headers.get("Authorization"), self.headers.get("apikey"), profile, profile_uuid
+        )
+        if self.path.endswith("/open"):
+            secure = (
+                self.headers.get("X-Forwarded-Proto") == "https"
+                or os.environ.get("ONETUBE_MEDIA_SECURE_COOKIE") == "1"
+            )
+            origin = self.headers.get("Origin")
+            if origin and not secure:
+                parsed = urlsplit(origin)
+                if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+                    raise ServiceError(403, "https_required")
+            response, session = self.server.service.open(video_id, owner, deadline=deadline)
+            max_age = max(1, int(session.expires_at - self.server.service.clock()))
+            cookie = (
+                f"{COOKIE_NAME}={session.cookie}; Path={PREFIX}/session/{session.key}/; "
+                f"Max-Age={max_age}; HttpOnly; SameSite=Strict"
+                + ("; Secure" if secure else "")
+            )
+            self.reply_json(200, response, cookie)
+        elif self.path.endswith("/close"):
+            if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
+                raise ServiceError(400, "invalid_session")
+            self.server.service.close(session_id, video_id, owner)
+            self.reply_json(
+                200, {"closed": True},
+                f"{COOKIE_NAME}=; Path={PREFIX}/session/{session_id}/; Max-Age=0; HttpOnly; SameSite=Strict",
+            )
+        else:
+            self.reply_json(200, {"segments": self.server.service.segments(video_id)})
+
+    def do_GET(self):
+        self.dispatch(self.get_media)
+
+    def get_media(self):
+        if self.path == PREFIX + "/healthz":
+            self.reply_json(200, {"ready": True})
+            return
+        path = SESSION_PATH.fullmatch(self.path)
+        if path is None:
+            raise ServiceError(404, "not_found")
+        cookie = media_cookie(self.headers.get_all("Cookie", []))
+        self.reply(self.server.service.media(*path.groups(), cookie, self.headers.get("Range")))
+
+    def dispatch(self, action):
+        try:
+            action()
+        except OSError:
+            pass
+        except ServiceError as error:
+            try:
+                self.reply_json(error.status, {"error": error.code})
+            except OSError:
+                pass
+        except Exception:
+            try:
+                self.reply_json(502, {"error": "service_unavailable"})
+            except OSError:
+                pass
+
+
+class BoundedServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 16
+
+    def __init__(self, address, service):
+        self.service = service
+        self.connections = threading.BoundedSemaphore(16)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        request.settimeout(12)
+        if not self.connections.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
+
+    def handle_error(self, request, client_address):
+        # The default traceback can expose an upstream URL.
+        pass
+
+
+def main():
+    port = int(os.environ.get("ONETUBE_MEDIA_PORT", "8101"))
+    with BoundedServer(("127.0.0.1", port), MediaService()) as server:
+        print(f"OneTube media ready on 127.0.0.1:{server.server_port}", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

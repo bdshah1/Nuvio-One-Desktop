@@ -1,0 +1,493 @@
+import hashlib
+import http.client
+import json
+import socket
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+
+from media_service import (
+    BoundedServer, Handler, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
+    MEDIA_LINE_LIMIT, MIME_HLS, PREFIX, PROFILE_SESSION_LIMIT, SESSION_TTL,
+    MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master, checked_url, fetch,
+    media_cookie, parse_segments, resolve_public, resolve_video, rewrite_media, validate_content_range,
+    validate_profile, validate_range,
+)
+
+
+VIDEO = "aqz-KE-bpKQ"
+OWNER_ID = "4323eed7-4b2c-46bf-be4f-ce52a705d8c3"
+PROFILE_ID = "d4aec8da-746c-41cc-8d4c-a2990571c656"
+OWNER = (OWNER_ID, PROFILE_ID)
+OTHER = ("c40433c4-0ac0-4cbc-a13e-e73b43ee87fd", PROFILE_ID)
+MASTER_URL = "https://r1.googlevideo.com/hls/master.m3u8"
+MASTER = b"""#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="English, original",DEFAULT=YES,URI="audio/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS="avc1.64001f,mp4a.40.2",RESOLUTION=854x480,AUDIO="a1"
+v480/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,AUDIO="a1"
+https://r2.googlevideo.com/video/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="vp09.00.10.08,opus",RESOLUTION=1920x1080
+vp9/index.m3u8
+"""
+MEDIA = b"""#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:5.0,unused upstream description
+one.m4s
+#EXTINF:5.0,
+https://r3.googlevideo.com/two.m4s
+#EXT-X-ENDLIST
+"""
+
+
+def resolver(video, timeout=40):
+    assert video == VIDEO
+    return {"masters": [MASTER_URL], "durationMs": 10000}
+
+
+def fetcher(url, limit, **kwargs):
+    if kwargs.get("sponsor"):
+        prefix = hashlib.sha256(VIDEO.encode()).hexdigest()[:4]
+        assert f"/{prefix}?" in url and VIDEO not in url
+        return Upstream(200, "application/json", json.dumps([
+            {"videoID": "01234567890", "segments": [{"category": "sponsor", "segment": [0, 100], "actionType": "skip"}]},
+            {"videoID": VIDEO, "segments": [
+                {"category": "sponsor", "segment": [2.5, 4.0], "actionType": "skip"},
+                {"category": "intro", "segment": [2, 1], "actionType": "skip"},
+                {"category": "sponsor", "segment": [0, 5], "actionType": "mute"},
+            ]},
+        ]).encode())
+    if url == MASTER_URL:
+        return Upstream(200, MIME_HLS, MASTER)
+    if url.endswith("index.m3u8"):
+        return Upstream(200, MIME_HLS, MEDIA)
+    if kwargs.get("byte_range") == "bytes=2-3":
+        return Upstream(206, "video/mp4", b"23", "bytes 2-3/10")
+    return Upstream(200, "video/mp4", b"0123456789")
+
+
+class SecurityTests(unittest.TestCase):
+    def test_allowlist_and_authority(self):
+        checked_url("https://r1.googlevideo.com/path?signature=opaque")
+        checked_url("https://sponsor.ajay.app/api/skipSegments/abcd", sponsor=True)
+        for url in [
+            "http://r1.googlevideo.com/foo",
+            "https://googlevideo.com.evil.example/foo",
+            "https://evilgooglevideo.com/foo",
+            "https://googlevideo.com:444/foo",
+            "https://test@googlevideo.com/foo",
+            "https://googlevideo.com@127.0.0.1/foo",
+            "https://googlevideo.com\\@evil.example/foo",
+            "https://googlevideo.com/foo#fragment",
+            "https://googlevideo.com/foo\n",
+            "https://127.0.0.1/foo",
+        ]:
+            with self.subTest(url=url), self.assertRaises(ServiceError):
+                checked_url(url)
+
+    def test_reject_mixed_dns_responses(self):
+        good = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
+        for address in ["127.0.0.1", "10.54.8.13", "169.254.169.254", "224.0.0.1", "100.64.0.1"]:
+            bad = (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443))
+            with self.subTest(address=address), patch("socket.getaddrinfo", return_value=[good, bad]):
+                with self.assertRaises(ServiceError):
+                    resolve_public("r1.googlevideo.com")
+        with patch("socket.getaddrinfo", return_value=[good]):
+            self.assertEqual(resolve_public("r1.googlevideo.com"), ["8.8.8.8"])
+        mapped = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))
+        with patch("socket.getaddrinfo", return_value=[mapped]), self.assertRaises(ServiceError):
+            resolve_public("r1.googlevideo.com")
+
+    def test_tls_connect_pins_address_and_checks_original_hostname(self):
+        raw_socket, wrapped_socket = MagicMock(), MagicMock()
+        with patch("media_service.resolve_public", return_value=["8.8.8.8"]), \
+             patch("socket.create_connection", return_value=raw_socket) as connect, \
+             patch("media_service.TLS") as tls:
+            tls.wrap_socket.return_value = wrapped_socket
+            client = PinnedHttps("r1.googlevideo.com", timeout=5)
+            client.connect()
+            self.assertEqual(connect.call_args.args[0], ("8.8.8.8", 443))
+            tls.wrap_socket.assert_called_once_with(raw_socket, server_hostname="r1.googlevideo.com")
+            self.assertIs(client.sock, wrapped_socket)
+            client.close()
+
+    def test_upstream_redirect_is_not_followed(self):
+        with patch("media_service.PinnedHttps") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.getheader.return_value = "https://127.0.0.1/private"
+            with self.assertRaises(ServiceError):
+                fetch("https://r1.googlevideo.com/path", 1024)
+            connection.assert_called_once_with("r1.googlevideo.com", timeout=12)
+            connection.return_value.request.assert_called_once()
+
+    def test_cookie_parser_ignores_unrelated_malformed_fields(self):
+        token = "a" * 64
+        cookie = "onetube_media=" + token
+        self.assertEqual(media_cookie(["broken; theme=; " + cookie + "; valueless"]), token)
+        self.assertEqual(media_cookie(["other=1", cookie]), token)
+        for headers in [[cookie, cookie], ["onetube_media; " + cookie], ["onetube_media=bogus"]]:
+            self.assertIsNone(media_cookie(headers))
+
+    def test_resolver_subprocess_disables_plugins_and_caps_timeout(self):
+        with patch("media_service.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps({"masters": [MASTER_URL]}).encode()
+            self.assertEqual(resolve_video(VIDEO, timeout=80), {"masters": [MASTER_URL]})
+            options = run.call_args.kwargs
+            self.assertEqual(options["env"]["YTDLP_NO_PLUGINS"], "1")
+            self.assertEqual(options["timeout"], 40)
+            self.assertEqual(run.call_args.args[0][-1], VIDEO)
+
+    def test_range_validation(self):
+        for value in ["bytes=1-", "bytes=1-2", "bytes=-4"]:
+            self.assertEqual(validate_range(value), value)
+        for value in ["bytes=-", "bytes=-0", "bytes=3-2", "bytes=0-2,5-8", f"bytes=0-{MEDIA_LIMIT}", "bytes=1-2\n"]:
+            with self.subTest(value=value), self.assertRaises(ServiceError):
+                validate_range(value)
+        self.assertEqual(validate_content_range("bytes 2-3/10", 2), "bytes 2-3/10")
+        self.assertEqual(validate_content_range("bytes 8-9/10", 2, "bytes=-2"), "bytes 8-9/10")
+        with self.assertRaises(ServiceError):
+            validate_content_range("bytes 2-3/10", 2, "bytes=3-4")
+        with self.assertRaises(ServiceError):
+            validate_content_range("bytes 2-3/10", 2, "bytes=-2")
+        for value in ["bytes 3-2/10", "bytes 2-3/3", "bytes 2-8/10", None]:
+            with self.assertRaises(ServiceError):
+                validate_content_range(value, 2)
+
+    def test_profile_verification_and_pin(self):
+        user = {"id": OWNER_ID}
+        row = {"id": PROFILE_ID, "user_id": OWNER_ID, "profile_index": 1, "pin_enabled": False}
+        self.assertEqual(validate_profile(user, [row], 1, PROFILE_ID), OWNER)
+        for update in [
+            {"id": OTHER[0]}, {"user_id": OTHER[0]}, {"profile_index": 2},
+            {"pin_enabled": True}, {"pin_enabled": 0}, {"pinEnabled": True},
+            {"profileIndex": 2},
+        ]:
+            with self.subTest(update=update), self.assertRaises(ServiceError):
+                validate_profile(user, [row | update], 1, PROFILE_ID)
+        with self.assertRaises(ServiceError):
+            validate_profile(user, [row, row], 1, PROFILE_ID)
+        with self.assertRaises(ServiceError):
+            validate_profile(user, [{key: value for key, value in row.items() if key != "pin_enabled"}], 1, PROFILE_ID)
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.session = Session(VIDEO, OWNER, MASTER_URL, 1000)
+
+    def test_master_preserves_audio_and_filters_unsupported_codecs(self):
+        playlist = build_master(MASTER, MASTER_URL, self.session)
+        self.assertEqual(playlist.count(b"#EXT-X-STREAM-INF:"), 2)
+        self.assertIn(b'NAME="English, original"', playlist)
+        self.assertIn(b'AUDIO="a1"', playlist)
+        self.assertNotIn(b"googlevideo.com", playlist)
+        self.assertNotIn(b"vp9", playlist)
+        self.assertEqual(len(self.session.targets), 3)
+        self.assertIn("https://r1.googlevideo.com/hls/audio/index.m3u8", [target.url for target in self.session.targets.values()])
+
+    def test_master_drops_unapproved_optional_captions_but_preserves_playback(self):
+        captions = b'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s1",NAME="English",URI="https://example.invalid/captions"\n'
+        with_captions = MASTER.replace(b"#EXT-X-VERSION:6\n", b"#EXT-X-VERSION:6\n" + captions)
+        with_captions = with_captions.replace(b'AUDIO="a1"\n', b'AUDIO="a1",SUBTITLES="s1"\n')
+        result = build_master(with_captions, MASTER_URL, self.session)
+        self.assertEqual(result.count(b"#EXT-X-STREAM-INF:"), 2)
+        self.assertNotIn(b"SUBTITLES", result)
+        self.assertNotIn(b"example.invalid", result)
+
+    def test_manifest_rewrite_stable_and_session_scoped(self):
+        first = rewrite_media(MEDIA, MASTER_URL, self.session)
+        second = rewrite_media(MEDIA, MASTER_URL, self.session)
+        self.assertEqual(first, second)
+        self.assertEqual(first.count(self.session.key.encode()), 3)
+        self.assertIn(b".m4s", first)
+        self.assertIn(b".mp4", first)
+        self.assertNotIn(b"googlevideo.com", first)
+        self.assertNotIn(b"upstream description", first)
+        other = Session(VIDEO, OWNER, MASTER_URL, 1000)
+        different = rewrite_media(MEDIA, MASTER_URL, other)
+        self.assertNotEqual(first, different)
+        self.assertTrue(set(self.session.targets).isdisjoint(other.targets))
+
+    def test_reject_external_or_unsupported_manifest_links(self):
+        for line in [
+            b"https://evil.example/segment",
+            b"//127.0.0.1/path",
+            b'#EXT-X-MAP:URI="https://127.0.0.1/secret"',
+            b'#EXT-X-MAP:URI="init",URI=/rest/v1',
+            b'#EXT-X-MAP:URI="init",X-ASSET-URI="/rest/v1"',
+            b'#EXT-X-KEY:METHOD=AES-128,URI="key"',
+            b'#EXT-X-DATERANGE:ID="test",X-ASSET-URI="https://evil.example/asset"',
+            b'#EXT-X-DEFINE:NAME="a",VALUE="https://evil.example/"',
+            b"#EXTINF:https://r1.googlevideo.com/signed,",
+            b"{$secret}/segment.ts",
+        ]:
+            with self.subTest(line=line), self.assertRaises(ServiceError):
+                rewrite_media(b"#EXTM3U\n" + line, MASTER_URL, self.session)
+
+    def test_expiry_uses_signed_root_and_children(self):
+        session = Session(VIDEO, OWNER, MASTER_URL + "?expire=2200", 1000)
+        self.assertEqual(session.expires_at, 2200)
+        session.handle(MASTER_URL, "https://r1.googlevideo.com/expire/1900/test", True)
+        self.assertEqual(session.expires_at, 1900)
+
+    def test_long_vod_across_nine_renditions_keeps_stable_handles(self):
+        # 2,520 five-second segments = 3.5 hours. Long signed URLs produce
+        # media playlists larger than the previous one-MiB limit.
+        count = 2520
+        signature = "x" * 500
+        playlist = (
+            "#EXTM3U\n#EXT-X-VERSION:6\n"
+            + "".join(f"#EXTINF:5,\nsegment-{index}.ts?signature={signature}\n" for index in range(count))
+            + "#EXT-X-ENDLIST\n"
+        ).encode()
+        self.assertGreater(len(playlist), MASTER_MANIFEST_LIMIT)
+        budget = TargetBudget()
+        session = Session(VIDEO, OWNER, MASTER_URL, 1000, budget)
+        first = None
+        for index in range(9):
+            rewritten = rewrite_media(playlist, f"https://r1.googlevideo.com/rendition-{index}/index.m3u8", session)
+            self.assertEqual(rewritten.count(b"#EXTINF:"), count)
+            self.assertNotIn(b"signature", rewritten)
+            if index == 0:
+                first = rewritten
+        self.assertEqual(len(session.targets), 9 * count)
+        self.assertEqual(budget.used, session.target_bytes)
+        self.assertEqual(
+            rewrite_media(playlist, "https://r1.googlevideo.com/rendition-0/index.m3u8", session), first
+        )
+        self.assertEqual(len(session.targets), 9 * count)
+        session.close()
+        self.assertEqual(budget.used, 0)
+
+    def test_manifest_limits_distinguish_master_and_media(self):
+        with self.assertRaises(ServiceError):
+            build_master(b"#EXTM3U\n" + b"#" * MASTER_MANIFEST_LIMIT, MASTER_URL, self.session)
+        with self.assertRaises(ServiceError):
+            rewrite_media(b"#EXTM3U\n" + b"#" * MEDIA_MANIFEST_LIMIT, MASTER_URL, self.session)
+        with self.assertRaises(ServiceError):
+            rewrite_media(b"#EXTM3U\n" + b"#x\n" * MEDIA_LINE_LIMIT, MASTER_URL, self.session)
+        self.assertEqual(len(self.session.targets), 0)
+
+    def test_target_count_and_memory_limits_and_global_release(self):
+        with patch("media_service.TARGET_LIMIT", 1):
+            self.session.handle(MASTER_URL, "one.ts", False)
+            with self.assertRaises(ServiceError):
+                self.session.handle(MASTER_URL, "two.ts", False)
+        self.session.close()
+        with patch("media_service.SESSION_TARGET_BYTES", 700):
+            session = Session(VIDEO, OWNER, MASTER_URL, 1000)
+            session.handle(MASTER_URL, "one.ts", False)
+            with self.assertRaises(ServiceError):
+                session.handle(MASTER_URL, "two.ts", False)
+        budget = TargetBudget(limit=700)
+        first = Session(VIDEO, OWNER, MASTER_URL, 1000, budget)
+        second = Session(VIDEO, OTHER, MASTER_URL, 1000, budget)
+        first.handle(MASTER_URL, "one.ts", False)
+        with self.assertRaises(ServiceError) as error:
+            second.handle(MASTER_URL, "two.ts", False)
+        self.assertEqual(error.exception.status, 429)
+        first.close()
+        second.handle(MASTER_URL, "two.ts", False)
+        second.close()
+        second.close()
+        self.assertEqual(budget.used, 0)
+
+
+class MediaTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.service = MediaService(resolver, fetcher, lambda: self.now)
+        self.payload, self.session = self.service.open(VIDEO, OWNER)
+
+    def test_media_cookie_range_and_cross_session(self):
+        root = self.service.media(self.session.key, "master.m3u8", self.session.cookie)
+        self.assertTrue(root.body.startswith(b"#EXTM3U"))
+        for cookie in (None, "fake"):
+            with self.assertRaises(ServiceError) as error:
+                self.service.media(self.session.key, "master.m3u8", cookie)
+            self.assertEqual(error.exception.status, 403)
+        other = self.service.open(VIDEO, OTHER)[1]
+        playlist_child = next(iter(self.session.targets))
+        with self.assertRaises(ServiceError) as error:
+            self.service.media(other.key, playlist_child, other.cookie)
+        self.assertEqual(error.exception.status, 404)
+        self.service.media(self.session.key, playlist_child, self.session.cookie)
+        media_child = next(key for key, target in self.session.targets.items() if not target.playlist)
+        fragment = self.service.media(self.session.key, media_child, self.session.cookie, "bytes=2-3")
+        self.assertEqual((fragment.status, fragment.body, fragment.content_range), (206, b"23", "bytes 2-3/10"))
+
+    def test_expired_session_and_owner_close(self):
+        self.assertEqual(self.payload["expiresAt"], (1000 + SESSION_TTL) * 1000)
+        with self.assertRaises(ServiceError):
+            self.service.close(self.session.key, VIDEO, OTHER)
+        self.service.close(self.session.key, VIDEO, OWNER)
+        self.assertEqual(self.service.target_budget.used, 0)
+        with self.assertRaises(ServiceError) as error:
+            self.service.media(self.session.key, "master.m3u8", self.session.cookie)
+        self.assertEqual(error.exception.status, 410)
+        _, session = self.service.open(VIDEO, OWNER)
+        self.now += SESSION_TTL + 1
+        with self.assertRaises(ServiceError) as error:
+            self.service.media(session.key, "master.m3u8", session.cookie)
+        self.assertEqual(error.exception.status, 410)
+        self.assertEqual(self.service.target_budget.used, 0)
+
+    def test_failed_new_resolver_keeps_previous_session(self):
+        def unavailable(video, timeout=40):
+            raise ServiceError(502, "no_browser_hls")
+        self.service.resolver = unavailable
+        with self.assertRaises(ServiceError):
+            self.service.open(VIDEO, OWNER)
+        root = self.service.media(self.session.key, "master.m3u8", self.session.cookie)
+        self.assertEqual(root.status, 200)
+
+    def test_session_quota_is_bound_to_verified_profile(self):
+        for _ in range(PROFILE_SESSION_LIMIT - 1):
+            self.service.open(VIDEO, OWNER)
+        with self.assertRaises(ServiceError) as error:
+            self.service.open(VIDEO, OWNER)
+        self.assertEqual(error.exception.status, 429)
+        self.assertEqual(self.service.open(VIDEO, OTHER)[1].owner, OTHER)
+
+    def test_open_deadline_prevents_extra_upstream_attempts(self):
+        monotonic = [0]
+        def slow_resolver(video, timeout):
+            self.assertEqual(timeout, 12)
+            monotonic[0] = 13
+            return {"masters": [MASTER_URL]}
+        service = MediaService(slow_resolver, lambda *args, **kwargs: self.fail("expired deadline fetched upstream"))
+        with patch("media_service.time.monotonic", side_effect=lambda: monotonic[0]):
+            with self.assertRaises(ServiceError) as error:
+                service.open(VIDEO, OWNER, deadline=12)
+        self.assertEqual(error.exception.status, 504)
+
+    def test_open_deadline_stops_retrying_masters(self):
+        monotonic = [0]
+        calls = []
+        def two_masters(video, timeout):
+            return {"masters": [MASTER_URL, "https://r2.googlevideo.com/master.m3u8"]}
+        def slow_fetch(url, limit, **kwargs):
+            calls.append(url)
+            self.assertEqual(kwargs["deadline"], 12)
+            monotonic[0] = 13
+            raise ServiceError(502, "upstream_timeout")
+        service = MediaService(two_masters, slow_fetch)
+        with patch("media_service.time.monotonic", side_effect=lambda: monotonic[0]):
+            with self.assertRaises(ServiceError) as error:
+                service.open(VIDEO, OWNER, deadline=12)
+        self.assertEqual(error.exception.status, 504)
+        self.assertEqual(calls, [MASTER_URL])
+
+    def test_rejected_root_releases_budget_before_trying_another(self):
+        malformed = MASTER.replace(b'URI="audio/index.m3u8"', b'URI="audio/index.m3u8",URI=bad')
+        second_url = "https://r2.googlevideo.com/another/master.m3u8"
+        def two_masters(video, timeout=40):
+            return {"masters": [MASTER_URL, second_url]}
+        def get_master(url, limit, **kwargs):
+            return Upstream(200, MIME_HLS, malformed if url == MASTER_URL else MASTER)
+        service = MediaService(two_masters, get_master)
+        _, session = service.open(VIDEO, OWNER)
+        self.assertEqual(service.target_budget.used, session.target_bytes)
+        service.close(session.key, VIDEO, OWNER)
+        self.assertEqual(service.target_budget.used, 0)
+
+    def test_sponsorblock_exact_match_and_cache(self):
+        expected = [{"startMs": 2500, "endMs": 4000, "category": "sponsor"}]
+        self.assertEqual(self.service.segments(VIDEO), expected)
+        self.service.fetcher = lambda *args, **kwargs: self.fail("cache miss")
+        self.assertEqual(self.service.segments(VIDEO), expected)
+        self.assertEqual(parse_segments([{"videoID": VIDEO, "segments": [
+            {"segment": [0, float("nan")], "category": "sponsor", "actionType": "skip"},
+            {"segment": [True, 2], "category": "sponsor", "actionType": "skip"},
+            {"segment": [0, 2], "category": "unknown", "actionType": "skip"},
+        ]}], VIDEO), [])
+
+    def test_sponsorblock_not_found_does_not_require_media_resolution(self):
+        def forbidden_resolver(video, timeout=40):
+            self.fail("SponsorBlock unexpectedly invoked the media resolver")
+        service = MediaService(forbidden_resolver, lambda *args, **kwargs: Upstream(404, "", b""))
+        self.assertEqual(service.segments(VIDEO), [])
+
+
+class HttpTests(unittest.TestCase):
+    def setUp(self):
+        def verify(bearer, api_key, slot, profile_uuid):
+            if (bearer, api_key, slot, profile_uuid) != ("Bearer fixture", "fixture", 1, PROFILE_ID):
+                raise ServiceError(401, "sign_in_required")
+            return OWNER
+        self.server = BoundedServer(("127.0.0.1", 0), MediaService(resolver, fetcher, owner_verifier=verify))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.headers = {"Content-Type": "application/json", "Authorization": "Bearer fixture", "apikey": "fixture"}
+        self.body = {"videoId": VIDEO, "guest": "guest1", "profile": 1, "profileUuid": PROFILE_ID}
+
+    def tearDown(self):
+        self.conn.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def request(self, path, data=None, headers=None):
+        self.conn.request("GET" if data is None else "POST", path,
+                          None if data is None else json.dumps(data), headers or {})
+        with self.conn.getresponse() as response:
+            return response.status, response.getheaders(), response.read()
+
+    def test_open_requires_auth_and_cookie(self):
+        status, _, _ = self.request(PREFIX + "/open", self.body, {"Content-Type": "application/json"})
+        self.assertEqual(status, 401)
+        status, headers, body = self.request(PREFIX + "/open", self.body, self.headers)
+        self.assertEqual(status, 200)
+        url = json.loads(body)["url"]
+        cookie = dict(headers)["Set-Cookie"]
+        self.assertIn("HttpOnly; SameSite=Strict", cookie)
+        self.assertIn("Path=" + url.removesuffix("master.m3u8"), cookie)
+        self.assertEqual(self.request(url)[0], 403)
+        cookie_pair = cookie.split(";")[0]
+        self.assertEqual(self.request(url, headers={"Cookie": "malformed; " + cookie_pair + "; another"})[0], 200)
+        self.assertEqual(self.request(url, headers={"Cookie": cookie_pair + "; " + cookie_pair})[0], 403)
+        self.assertEqual(self.request(PREFIX + "/segments", self.body, self.headers)[0], 200)
+        session_id = url.split("/")[-2]
+        close_body = self.body | {"sessionId": session_id}
+        self.assertEqual(self.request(PREFIX + "/close", close_body, self.headers)[0], 200)
+        self.assertEqual(self.request(url, headers={"Cookie": cookie.split(";")[0]})[0], 410)
+
+    def test_bad_requests_and_https_cookie(self):
+        for body in [
+            self.body | {"videoId": "https://evil.example/"},
+            self.body | {"profile": True},
+            self.body | {"profileUuid": "not-uuid"},
+        ]:
+            self.assertIn(self.request(PREFIX + "/open", body, self.headers)[0], (400, 403))
+        self.assertEqual(self.request(PREFIX + "/open", self.body,
+                                      self.headers | {"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.request(PREFIX + "/open", self.body,
+                                      self.headers | {"Origin": "http://lan.example"})[0], 403)
+        status, headers, _ = self.request(PREFIX + "/open", self.body,
+                                         self.headers | {"X-Forwarded-Proto": "https"})
+        self.assertEqual(status, 200)
+        self.assertTrue(dict(headers)["Set-Cookie"].endswith("; Secure"))
+
+
+class ResponseWriteTests(unittest.TestCase):
+    def test_chunked_response_has_total_write_deadline(self):
+        handler = Handler.__new__(Handler)
+        handler.connection = MagicMock()
+        handler.connection.gettimeout.return_value = 12
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        handler.wfile = MagicMock()
+        with patch("media_service.time.monotonic", side_effect=[0, 1, 16]):
+            with self.assertRaises(TimeoutError):
+                handler.reply(Upstream(200, "video/mp4", b"x" * 131073))
+        self.assertEqual(handler.wfile.write.call_count, 1)
+        self.assertEqual(handler.connection.settimeout.call_args.args, (12,))
+
+
+if __name__ == "__main__":
+    unittest.main()
