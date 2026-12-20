@@ -63,6 +63,21 @@ class OneTubeEngine(stateDir: Path) {
     }
 
     // The upstream engine is a singleton. All calls go through the server's single resolver slot.
+    fun home(owner: String) = page(owner, manager.contentService.homeObserve.blockingFirst(emptyList()))
+    fun feed(owner: String, section: String): Page {
+        val content = manager.contentService
+        val groups = when (section) {
+            "live" -> content.liveObserve.blockingFirst(emptyList())
+            "music" -> content.musicObserve.filter { rows -> rows.any { !it?.mediaItems.isNullOrEmpty() } }.blockingFirst(emptyList())
+            "gaming" -> content.gamingObserve.blockingFirst(emptyList())
+            "news" -> content.newsObserve.blockingFirst(emptyList())
+            "sports" -> content.sportsObserve.blockingFirst(emptyList())
+            "shorts" -> listOfNotNull(content.shortsObserve.blockingFirst())
+            else -> throw EngineException(400)
+        }
+        return page(owner, groups.filterNotNull())
+    }
+    fun channel(owner: String, id: String) = page(owner, manager.contentService.getChannelObserve(id).blockingFirst(emptyList()))
     fun search(owner: String, query: String) = page(owner, manager.contentService.getSearch(query).orEmpty())
     fun playlist(owner: String, id: String) = page(owner, listOfNotNull(manager.contentService.getPlaylist(id)))
     fun related(owner: String, id: String) = page(owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty())
@@ -107,6 +122,7 @@ class OneTubeEngine(stateDir: Path) {
         val kind = when {
             !item.videoId.isNullOrBlank() && item.type != MediaItem.TYPE_PLAYLIST -> "VIDEO"
             item.type == MediaItem.TYPE_PLAYLIST && !item.playlistId.isNullOrBlank() -> "PLAYLIST"
+            !item.channelId.isNullOrBlank() -> "CHANNEL"
             else -> return null
         }
         return VideoCard(kind, item.videoId, item.playlistId, item.channelId, item.title.orEmpty(),

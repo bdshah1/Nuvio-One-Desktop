@@ -58,6 +58,13 @@ internal fun verifiedOwner(userRow: JsonObject, profiles: com.google.gson.JsonAr
     return "$user/$profile"
 }
 
+internal fun verifiedGuestOwner(guest: String?, profile: Int, action: String): String {
+    if (profile !in 1..6) throw EngineException(400)
+    if (action !in setOf("home", "feed", "search", "channel", "playlist", "related", "more", "suggestions")) throw EngineException(403)
+    val id = guest?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,64}")) } ?: throw EngineException(400)
+    return "guest:$id/$profile"
+}
+
 private fun JsonObject.string(name: String, max: Int): String = get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
     ?.asString?.trim()?.takeIf { it.isNotEmpty() && it.length <= max } ?: throw EngineException(400)
 
@@ -76,10 +83,13 @@ fun main() {
     val engine = OneTubeEngine(Path.of(System.getenv("ONETUBE_STATE_DIR") ?: "onetube-state"))
     val bind = System.getenv("ONETUBE_BIND") ?: "127.0.0.1"
     val port = (System.getenv("ONETUBE_PORT") ?: "8099").toInt()
-    resolverSlot.acquire()
-    resolver.execute {
-        try { engine.warmPlayback() }
-        finally { resolverSlot.release() }
+    val nativeEnabled = System.getenv("ONETUBE_NATIVE_ENABLED") == "true"
+    if (nativeEnabled) {
+        resolverSlot.acquire()
+        resolver.execute {
+            try { engine.warmPlayback() }
+            finally { resolverSlot.release() }
+        }
     }
     HttpServer.create(InetSocketAddress(bind, port), 16).apply {
         executor = Executors.newFixedThreadPool(8)
@@ -92,19 +102,26 @@ fun main() {
                 if (bytes.size > 4096) throw EngineException(413)
                 val args = runCatching { JsonParser.parseString(bytes.decodeToString()).asJsonObject }.getOrElse { throw EngineException(400) }
                 val profile = runCatching { args.get("profile").asInt }.getOrElse { throw EngineException(400) }
-                val user = owner(h, profile)
-                if (!resolverSlot.tryAcquire()) throw EngineException(429)
                 val path = h.requestURI.path
+                val guest = path.startsWith("/onetube/v1/guest/")
+                val action = path.removePrefix(if (guest) "/onetube/v1/guest/" else "/onetube/v1/")
+                if (!nativeEnabled && action in setOf("resolve", "segments")) throw EngineException(403)
+                val user = if (guest) verifiedGuestOwner(h.requestHeaders.getFirst("X-OneTube-Guest"), profile, action)
+                    else owner(h, profile)
+                if (!resolverSlot.tryAcquire()) throw EngineException(429)
                 val resolution = CompletableFuture.supplyAsync({
                     try {
-                        when (path) {
-                            "/onetube/v1/search" -> engine.search(user, args.string("query", 120))
-                            "/onetube/v1/playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
-                            "/onetube/v1/related" -> engine.related(user, args.videoId())
-                            "/onetube/v1/more" -> engine.more(user, args.string("continuation", 40))
-                            "/onetube/v1/suggestions" -> engine.suggestions(args.string("query", 120))
-                            "/onetube/v1/resolve" -> engine.resolve(args.videoId(), args.get("maxHeight")?.asInt?.takeIf { it in 144..2160 } ?: 1080)
-                            "/onetube/v1/segments" -> engine.segments(args.videoId())
+                        when (action) {
+                            "home" -> engine.home(user)
+                            "feed" -> engine.feed(user, args.string("section", 16))
+                            "search" -> engine.search(user, args.string("query", 120))
+                            "channel" -> engine.channel(user, args.string("channelId", 24).takeIf { it.matches(Regex("UC[A-Za-z0-9_-]{22}")) } ?: throw EngineException(400))
+                            "playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
+                            "related" -> engine.related(user, args.videoId())
+                            "more" -> engine.more(user, args.string("continuation", 40))
+                            "suggestions" -> engine.suggestions(args.string("query", 120))
+                            "resolve" -> engine.resolve(args.videoId(), args.get("maxHeight")?.asInt?.takeIf { it in 144..2160 } ?: 1080)
+                            "segments" -> engine.segments(args.videoId())
                             else -> throw EngineException(404)
                         }
                     } finally { resolverSlot.release() }
