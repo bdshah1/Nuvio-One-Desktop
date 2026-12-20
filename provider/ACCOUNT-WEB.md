@@ -26,3 +26,37 @@ All requests are POSTs under `/onetube/v1/account/` and carry the normal Nuvio A
 An access-token rejection triggers a single refresh and read retry. Client configuration errors preserve the saved grant. Google explicitly rejecting a refresh grant as revoked removes it. A rotated token pair is kept privately if saving fails, and subsequent reads remain blocked until durable storage succeeds. Playlist mutations are never retried automatically, and the selected membership is read back even after ambiguous write failures.
 
 Fixture tests exercise activation pacing and expiry, verified account selection, profile/owner binding, cursor isolation, link conflicts, token rotation, encryption, exclusive writer locking, and upstream renderer projections. Live Google pairing and personalized payloads remain owner acceptance work. No real OAuth tokens are required for the tests.
+
+## Private container candidate
+
+Use the existing pinned JRE 21 Jammy base in `provider/Dockerfile`. The Dockerfile packages the already-tested distribution; it does not execute Gradle or fetch dependencies during image creation. Assemble a new staging context containing only `Dockerfile` and `lib/` from `provider/build/install/provider/`. The context must contain no grant data, secret files, local state, test artifacts, or working-tree credentials.
+
+For a Linux build from the isolated provider checkout, the following local example makes an independently hashable image context:
+
+```sh
+context=$(mktemp -d)
+cp provider/Dockerfile "$context/Dockerfile"
+cp -a provider/build/install/provider/lib "$context/lib"
+(cd "$context" && sha256sum Dockerfile lib/*)
+docker build -t onetube-web-candidate:local "$context"
+docker image inspect --format '{{.Id}}' onetube-web-candidate:local
+```
+
+If the build is from an exact committed revision, include its OCI revision label. If it includes reviewed but uncommitted changes, use the exact reviewed source and distribution/context hashes in the provenance record. The local image ID is a config digest. For a private registry deployment, record the registry manifest digest after pushing the exact reviewed image and select that immutable digest in the stack. The Dockerfile's pinned base digest is retained from the existing browse service.
+
+This image listens on port 8099 as UID/GID 65534. The candidate deployment must set a read-only root filesystem, drop all capabilities, supply a bounded writable tmpfs at `/tmp`, and retain the existing direct-egress placement. Its only durable writable volume is an isolated `/data/grants` directory owned by UID/GID 65534 with mode 0700. Mount the separately managed 32-byte Docker secret at `/run/secrets/onetube_account_store_key`, readable by that service identity (UID/GID 65534, mode 0400). Keep a single replica with stop-first replacement because the encrypted grant store takes an exclusive file lock. Keep the existing guest provider, installed clients and their production routing independent.
+
+For the private Web candidate, explicitly set:
+
+```yaml
+ONETUBE_ACCOUNT_ENABLED: "true"
+ONETUBE_TV_CONFIG_SOURCE: "public-tv"
+ONETUBE_ACCOUNT_STORE_ENABLED: "true"
+ONETUBE_ACCOUNT_STORE_DIR: "/data/grants"
+ONETUBE_ACCOUNT_STORE_KEY_FILE: "/run/secrets/onetube_account_store_key"
+ONETUBE_ACCOUNT_LINK_SYNC_ENABLED: "true"
+ONETUBE_ACCOUNT_WRITES_ENABLED: "false"
+ONETUBE_NATIVE_ENABLED: "false"
+```
+
+These flags keep account linkage on the already-deployed atomic sync RPC and leave actual YouTube mutations disabled until the separately reviewed live test. The runtime resolves the TV client application configuration lazily only when the user selects Connect Google. Do not publish the provider port or route account APIs through an anonymous public browse hostname. The private candidate's authenticated Web service should reverse-proxy the bounded guest and account routes over its internal service network. Disable request/access logging on the account path. `/health` verifies listener availability, while an authenticated `/onetube/v1/account/status` request for a proven profile verifies that the configured account adapter is available.

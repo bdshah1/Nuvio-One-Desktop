@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!requirements.txt
+!resolve.py
+!media_service.py
+!test_media_service.py

@@ -1031,10 +1031,18 @@ class BoundedServer(http.server.ThreadingHTTPServer):
         pass
 
 
+def configured_bind():
+    bind = os.environ.get("ONETUBE_MEDIA_BIND", "127.0.0.1")
+    if bind not in ("127.0.0.1", "0.0.0.0"):
+        raise ValueError("ONETUBE_MEDIA_BIND must be 127.0.0.1 or 0.0.0.0")
+    return bind
+
+
 def main():
+    bind = configured_bind()
     port = int(os.environ.get("ONETUBE_MEDIA_PORT", "8101"))
-    with BoundedServer(("127.0.0.1", port), MediaService()) as server:
-        print(f"OneTube media ready on 127.0.0.1:{server.server_port}", flush=True)
+    with BoundedServer((bind, port), MediaService()) as server:
+        print(f"OneTube media ready on {bind}:{server.server_port}", flush=True)
         server.serve_forever()
 
 

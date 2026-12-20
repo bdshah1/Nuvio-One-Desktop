@@ -1,1 +1,1 @@
-yt-dlp==2026.12.12
+yt-dlp==2026.12.12 --hash=sha256:76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974

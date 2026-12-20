@@ -14,6 +14,33 @@ python -m unittest -v
 
 The server listens at `127.0.0.1:8101` by default. Set `ONETUBE_MEDIA_PORT` to change that port. Forward `Authorization` and `apikey` on the JSON POST requests, and forward the media cookie on the session GET requests. Keep the service routes and cookie path unchanged. Set the trusted proxy's `X-Forwarded-Proto` when HTTPS terminates there or set `ONETUBE_MEDIA_SECURE_COOKIE=1` for a TLS-only deployment. Unencrypted browser access is restricted to loopback origins. Suppress request URLs in reverse proxy access logs for the session paths.
 
+## Private overlay container
+
+From the provider worktree, build using `web-media` as the context:
+
+```sh
+docker build -t nuvio-onetube-web-media:local web-media
+```
+
+The Dockerfile pins the Python base by manifest digest and verifies the system CA bundle. The resolver installs from a hash-verified wheel. Deterministic service tests run during the image build, and the runtime executes as UID/GID 65532. The loopback health check uses the configured port. The image contains only the service, resolver and dependencies at runtime.
+
+Use `ONETUBE_MEDIA_BIND=0.0.0.0` only inside the private application overlay, with the Web proxy forwarding the exact OneTube routes and enforcing HTTPS. The default remains loopback. Set `ONETUBE_MEDIA_SECURE_COOKIE=1` behind HTTPS. Keep port 8101 unpublished on the host and restrict the service to the private overlay. The service needs outbound HTTPS for home account verification, public YouTube resolution, Googlevideo media and SponsorBlock.
+
+For an isolated local container on a private Docker network:
+
+```sh
+docker run --rm --name onetube-media --network PRIVATE_NETWORK \
+  --cpus 2 --memory 1536m --pids-limit 128 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+  -e ONETUBE_MEDIA_BIND=0.0.0.0 \
+  -e ONETUBE_MEDIA_PORT=8101 \
+  -e ONETUBE_MEDIA_SECURE_COOKIE=1 \
+  nuvio-onetube-web-media:local
+```
+
+For cluster scheduling, an initial reservation of 512 MiB and 0.5 CPU with a hard limit of 1.5 GiB and 2 CPUs accommodates the bounded target map, concurrent segment buffers and two resolver subprocesses. Adjust limits using concurrent playback measurements. Writable temporary storage of 64 MiB is sufficient for the resolver's transient files. Application credentials and media session state are held only in memory.
+
 The API uses POST `/onetube/web/media/open`, `/segments` and `/close` under the same prefix. Each request contains `videoId`, `guest`, `profile` and `profileUuid`. Open returns `url`, `expiresAt` (epoch milliseconds) and optional `durationMs`, plus the session-specific HttpOnly cookie. The manifests and media share the cookie's path. Close also accepts `sessionId` from the open URL and invalidates that session. To renew after expiry, request a new session and replace the old URL only after successful resolution. The player supplies its previous playback position. The guest value is a local UI marker and does not determine access or resource quota.
 
 Sessions expire after two hours or earlier signed-URL expiration, with a five-minute idle cutoff. The service limits sessions, resolver operations, simultaneous connections, ranges and response bodies. The resolver process excludes third-party plugins and has a maximum 40-second timeout inside the 65-second open deadline. Master manifests are bounded to one MiB, media manifests to eight MiB, and segments to 24 MiB. Stable session-specific handles and separate target-count and memory budgets support long videos across multiple renditions. The limits are 65,536 retained targets, 96 MiB of accounted target memory per session, and 256 MiB across all sessions. Closing or expiring sessions releases their mappings. The resolver prefers compatible AVC HLS presentations with audio. Media HTTPS requests use validated public addresses from the Googlevideo allowlist, certificate hostname verification and no redirects. Unsupported HLS presentations fail closed.

@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from media_service import (
     BoundedServer, Handler, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
     MEDIA_LINE_LIMIT, MIME_HLS, PREFIX, PROFILE_SESSION_LIMIT, SESSION_TTL,
-    MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master, checked_url, fetch,
+    MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master, checked_url, configured_bind, fetch,
     media_cookie, parse_segments, resolve_public, resolve_video, rewrite_media, validate_content_range,
     validate_profile, validate_range,
 )
@@ -69,6 +69,15 @@ def fetcher(url, limit, **kwargs):
 
 
 class SecurityTests(unittest.TestCase):
+    def test_bind_defaults_to_loopback_and_overlay_is_explicit(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(configured_bind(), "127.0.0.1")
+        with patch.dict("os.environ", {"ONETUBE_MEDIA_BIND": "0.0.0.0"}):
+            self.assertEqual(configured_bind(), "0.0.0.0")
+        with patch.dict("os.environ", {"ONETUBE_MEDIA_BIND": "unexpected"}):
+            with self.assertRaises(ValueError):
+                configured_bind()
+
     def test_allowlist_and_authority(self):
         checked_url("https://r1.googlevideo.com/path?signature=opaque")
         checked_url("https://sponsor.ajay.app/api/skipSegments/abcd", sponsor=True)
