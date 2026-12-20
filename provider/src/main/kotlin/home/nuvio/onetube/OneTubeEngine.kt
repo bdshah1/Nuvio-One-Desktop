@@ -33,7 +33,8 @@ data class VideoCard(
     val isShorts: Boolean,
 )
 
-data class Page(val items: List<VideoCard>, val continuation: String? = null)
+data class FeedRow(val title: String, val items: List<VideoCard>, val continuation: String? = null)
+data class Page(val items: List<VideoCard>, val continuation: String? = null, val rows: List<FeedRow> = emptyList())
 data class Caption(val url: String, val language: String, val name: String?)
 data class Segment(val startMs: Long, val endMs: Long, val category: String)
 data class Playback(
@@ -51,7 +52,9 @@ class EngineException(val status: Int, val reason: String = "unavailable") : Run
 
 class OneTubeEngine(stateDir: Path) {
     private data class Continuation(val owner: String, val group: MediaGroup, val expires: Long)
+    private data class CachedFeed(val groups: List<MediaGroup>, val expires: Long)
     private val pageTokens = LinkedHashMap<String, Continuation>()
+    private val publicFeeds = mutableMapOf<String, CachedFeed>()
     private val manager: ServiceManager
     private val mediaProbe = MediaProbe()
 
@@ -63,10 +66,10 @@ class OneTubeEngine(stateDir: Path) {
     }
 
     // The upstream engine is a singleton. All calls go through the server's single resolver slot.
-    fun home(owner: String) = page(owner, manager.contentService.homeObserve.blockingFirst(emptyList()))
+    fun home(owner: String) = page(owner, cachedFeed("home") { manager.contentService.homeObserve.blockingFirst(emptyList()) }, grouped = true)
     fun feed(owner: String, section: String): Page {
         val content = manager.contentService
-        val groups = when (section) {
+        val groups = cachedFeed(section) { when (section) {
             "live" -> content.liveObserve.blockingFirst(emptyList())
             "music" -> content.musicObserve.filter { rows -> rows.any { !it?.mediaItems.isNullOrEmpty() } }.blockingFirst(emptyList())
             "gaming" -> content.gamingObserve.blockingFirst(emptyList())
@@ -74,10 +77,18 @@ class OneTubeEngine(stateDir: Path) {
             "sports" -> content.sportsObserve.blockingFirst(emptyList())
             "shorts" -> listOfNotNull(content.shortsObserve.blockingFirst())
             else -> throw EngineException(400)
-        }
-        return page(owner, groups.filterNotNull())
+        }.filterNotNull() }
+        return page(owner, groups, grouped = section != "shorts")
     }
-    fun channel(owner: String, id: String) = page(owner, manager.contentService.getChannelObserve(id).blockingFirst(emptyList()))
+
+    // Only fixed signed-out feed categories are cached. Each caller receives its own
+    // continuation token, and Google account data is never held by this engine.
+    private fun cachedFeed(section: String, load: () -> List<MediaGroup>): List<MediaGroup> {
+        val now = System.currentTimeMillis()
+        publicFeeds[section]?.takeIf { it.expires > now }?.let { return it.groups }
+        return load().also { publicFeeds[section] = CachedFeed(it, System.currentTimeMillis() + 60_000L) }
+    }
+    fun channel(owner: String, id: String) = page(owner, manager.contentService.getChannelObserve(id).blockingFirst(emptyList()), grouped = true)
     fun search(owner: String, query: String) = page(owner, manager.contentService.getSearch(query).orEmpty())
     fun playlist(owner: String, id: String) = page(owner, listOfNotNull(manager.contentService.getPlaylist(id)))
     fun related(owner: String, id: String) = page(owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty())
@@ -106,16 +117,26 @@ class OneTubeEngine(stateDir: Path) {
         return next
     }
 
-    private fun page(owner: String, groups: List<MediaGroup>): Page {
-        val cards = groups.flatMap { it.mediaItems.orEmpty() }.mapNotNull(::toCard)
-            .distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(100)
+    private fun page(owner: String, groups: List<MediaGroup>, grouped: Boolean = false): Page {
         val now = System.currentTimeMillis()
         pageTokens.entries.removeIf { it.value.expires <= now }
-        val next = groups.firstOrNull { !it.nextPageKey.isNullOrBlank() }?.let { group ->
-            while (pageTokens.size >= 128) pageTokens.remove(pageTokens.keys.first())
-            UUID.randomUUID().toString().also { pageTokens[it] = Continuation(owner, group, now + 300_000) }
+        if (grouped) {
+            val rows = groups.take(20).mapNotNull { group ->
+                val cards = group.mediaItems.orEmpty().mapNotNull(::toCard).distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(40)
+                cards.takeIf { it.isNotEmpty() }?.let { FeedRow(group.title.orEmpty(), it, continuation(owner, group, now)) }
+            }
+            return Page(rows.flatMap { it.items }.distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(100), rows = rows)
         }
+        val cards = groups.flatMap { it.mediaItems.orEmpty() }.mapNotNull(::toCard)
+            .distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(100)
+        val next = groups.firstOrNull { !it.nextPageKey.isNullOrBlank() }?.let { continuation(owner, it, now) }
         return Page(cards, next)
+    }
+
+    private fun continuation(owner: String, group: MediaGroup, now: Long): String? {
+        if (group.nextPageKey.isNullOrBlank()) return null
+        while (pageTokens.size >= 128) pageTokens.remove(pageTokens.keys.first())
+        return UUID.randomUUID().toString().also { pageTokens[it] = Continuation(owner, group, now + 300_000) }
     }
 
     private fun toCard(item: MediaItem): VideoCard? {

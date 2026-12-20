@@ -108,7 +108,7 @@ fun main() {
                 if (!nativeEnabled && action in setOf("resolve", "segments")) throw EngineException(403)
                 val user = if (guest) verifiedGuestOwner(h.requestHeaders.getFirst("X-OneTube-Guest"), profile, action)
                     else owner(h, profile)
-                if (!resolverSlot.tryAcquire()) throw EngineException(429)
+                if (!resolverSlot.tryAcquire(2, TimeUnit.SECONDS)) throw EngineException(429)
                 val resolution = CompletableFuture.supplyAsync({
                     try {
                         when (action) {
