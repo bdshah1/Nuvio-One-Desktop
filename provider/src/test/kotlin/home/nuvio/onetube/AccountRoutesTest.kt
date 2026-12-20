@@ -59,6 +59,10 @@ class AccountRoutesTest {
             pin = true
             assertEquals(403, post("status", args).first)
             linkUnavailable = true
+            val (revocationCode, revocation) = post("history-consent", jsonObject("profile" to 1, "profileUuid" to profileId.toString(), "enabled" to false))
+            assertEquals(200, revocationCode)
+            assertEquals(false, revocation.get("historyConsent").asBoolean)
+            assertEquals(null, revocation.get("identity"))
             assertEquals(200, post("disconnect", args).first)
             assertEquals(403, post("disconnect", wrongProfile).first)
             pin = false

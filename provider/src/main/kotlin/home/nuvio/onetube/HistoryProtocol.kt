@@ -6,11 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import java.util.Locale
 
-/**
- * Offline, source-derived request/response recipe for a future qualified transport.
- * These helpers have no network client and the real TV account transport does not
- * invoke them. A valid HTTP response would still not establish Google history credit.
- */
+/** Source-derived parameters for the isolated TV account tracking transport. */
 internal object HistoryProtocol {
     const val AUTH_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player"
     const val DOWNGRADED_CLIENT_VERSION = "5.20260901"
@@ -29,18 +25,48 @@ internal object HistoryProtocol {
         val seconds = details.text("lengthSeconds")?.toLongOrNull() ?: details.number("lengthSeconds") ?: return null
         if (seconds !in 1..MAX_HISTORY_DURATION_MS / 1000L) return null
         val tracking = body.obj("playbackTracking") ?: return null
-        val playback = checkedTrackingUrl(tracking.obj("videostatsPlaybackUrl")?.text("baseUrl"), PLAYBACK_PATH, requestedVideo)
-            ?: return null
+        // One Desktop extracts tracking fields from the authenticated watchtime
+        // URL and constructs its own playback endpoint. If a playback URL is
+        // also supplied, validate it instead of trusting a mismatched context.
+        val playbackValue = tracking.obj("videostatsPlaybackUrl")?.text("baseUrl")
+        val playback = if (playbackValue != null) checkedTrackingUrl(playbackValue, PLAYBACK_PATH, requestedVideo) ?: return null else null
         val watchtime = checkedTrackingUrl(tracking.obj("videostatsWatchtimeUrl")?.text("baseUrl"), WATCHTIME_PATH, requestedVideo)
             ?: return null
         fun field(name: String): String? {
             val value = watchtime.queryParameterValues(name).singleOrNull()?.takeIf { printableToken(it, 4096) } ?: return null
-            val startValues = playback.queryParameterValues(name)
+            val startValues = playback?.queryParameterValues(name).orEmpty()
             if (startValues.isNotEmpty() && startValues.singleOrNull() != value) return null
             return value
         }
         return HistoryTrackingContext(requestedVideo, nonce, seconds * 1000L, field("ei") ?: return null,
             field("vm") ?: return null, field("of") ?: return null)
+    }
+
+    /** Metadata-only TV_DOWNGRADED request. Never fabricate STS or PO tokens. */
+    fun playerBody(videoId: String, nonce: String, visitorData: String?): JsonObject {
+        require(videoId.matches(Regex("[A-Za-z0-9_-]{11}")) && nonce.matches(Regex("[A-Za-z0-9_-]{16}")))
+        val client = mutableMapOf("clientName" to "TVHTML5", "clientVersion" to DOWNGRADED_CLIENT_VERSION,
+            "clientScreen" to "WATCH", "userAgent" to DOWNGRADED_USER_AGENT, "hl" to "en", "gl" to "US",
+            "acceptLanguage" to "en", "acceptRegion" to "US", "utcOffsetMinutes" to "0")
+        if (visitorData != null && printableToken(visitorData, 4096)) client["visitorData"] = visitorData
+        // No age/safety override. Only a playable, authorized metadata response
+        // qualifies; the public media resolver is independent.
+        return jsonObject("context" to mapOf("client" to client), "videoId" to videoId, "cpn" to nonce)
+    }
+
+    /** An explicit server denial suppresses further attempts for this grant. */
+    fun explicitDenial(body: JsonObject): String? {
+        val paused = listOf("watchHistoryPaused", "isWatchHistoryPaused", "historyDisabled").any { name ->
+            body.get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true
+        }
+        if (paused) return "history_paused"
+        val error = body.obj("error")
+        val status = error?.text("status") ?: body.text("status")
+        return when (status?.uppercase(Locale.ROOT)) {
+            "WATCH_HISTORY_PAUSED", "HISTORY_DISABLED" -> "history_paused"
+            "PERMISSION_DENIED", "ACCESS_DENIED", "UNAUTHENTICATED" -> "history_google_denied"
+            else -> null
+        }
     }
 
     /** A locally constructed start-record request, never a response-provided URL. */
@@ -62,6 +88,7 @@ internal object HistoryProtocol {
     private fun common(context: HistoryTrackingContext, path: String): HttpUrl.Builder =
         HttpUrl.Builder().scheme("https").host("www.youtube.com").encodedPath(path)
             .addQueryParameter("ns", "yt").addQueryParameter("ver", "2")
+            .addQueryParameter("prettyPrint", "false")
             .addQueryParameter("docid", context.videoId).addQueryParameter("len", seconds(context.durationMs))
             .addQueryParameter("cpn", context.nonce).addQueryParameter("ei", context.eventId)
             .addQueryParameter("vm", context.visitorMonitoring).addQueryParameter("of", context.ofParam)

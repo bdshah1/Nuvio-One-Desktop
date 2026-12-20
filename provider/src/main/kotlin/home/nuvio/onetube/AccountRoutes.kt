@@ -24,19 +24,24 @@ internal class AccountRoutes(
 ) {
     private val json = Gson()
     private val slots = Semaphore(4)
+    private val historySlots = Semaphore(2)
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).callTimeout(Duration.ofSeconds(8)).build()
 
     companion object {
         fun configured(): AccountRoutes {
+            val historyEnabled = System.getenv("ONETUBE_ACCOUNT_HISTORY_ENABLED") == "true"
+            val historyVerifier = if (historyEnabled) runCatching {
+                HttpHistoryMediaVerifier.fromKeyFile(Path.of(requireNotNull(System.getenv("ONETUBE_MEDIA_INTERNAL_KEY_FILE"))))
+            }.getOrNull() else null
             val transport = if (System.getenv("ONETUBE_ACCOUNT_ENABLED") == "true") {
                 val id = System.getenv("ONETUBE_TV_CLIENT_ID")
                 val secret = System.getenv("ONETUBE_TV_CLIENT_SECRET")
                 when {
                     id != null && secret != null && printableToken(id, 512) && printableToken(secret, 512) ->
-                        GoogleTVAccountTransport({ DeviceConfig(id, secret) })
+                        GoogleTVAccountTransport({ DeviceConfig(id, secret) }, historyEnabled = historyEnabled)
                     id == null && secret == null && System.getenv("ONETUBE_TV_CONFIG_SOURCE") == "public-tv" ->
-                        GoogleTVAccountTransport(PublicTVClientConfiguration()::fetch)
+                        GoogleTVAccountTransport(PublicTVClientConfiguration()::fetch, historyEnabled = historyEnabled)
                     else -> null
                 }
             } else null
@@ -51,25 +56,32 @@ internal class AccountRoutes(
             }.getOrNull()
             return AccountRoutes(AccountService(transport.takeIf { !storeEnabled || store != null }, store,
                 System.getenv("ONETUBE_ACCOUNT_WRITES_ENABLED") == "true",
-                historyEnabled = System.getenv("ONETUBE_ACCOUNT_HISTORY_ENABLED") == "true"),
+                historyEnabled = historyEnabled, historyVerifier = historyVerifier),
                 System.getenv("ONETUBE_ACCOUNT_LINK_SYNC_ENABLED") == "true")
         }
     }
 
     fun register(server: HttpServer) {
         server.createContext("/onetube/v1/account/") { exchange ->
+            val action = exchange.requestURI.path.removePrefix("/onetube/v1/account/")
+            val historyWork = action in setOf("history-start", "history-update")
+            if (historyWork && !historySlots.tryAcquire()) {
+                reply(exchange, 429, mapOf("error" to "history_busy"))
+                exchange.close()
+                return@createContext
+            }
             if (!slots.tryAcquire()) {
+                if (historyWork) historySlots.release()
                 reply(exchange, 429, mapOf("error" to "account_busy"))
                 exchange.close()
                 return@createContext
             }
             try {
                 if (exchange.requestMethod != "POST") throw EngineException(405, "method_not_allowed")
-                val action = exchange.requestURI.path.removePrefix("/onetube/v1/account/")
                 if (action !in setOf("status", "begin", "poll", "select", "cancel", "disconnect", "home",
                         "history", "subscriptions", "channels", "playlists", "playlist", "related", "more",
                         "playlist-membership", "playlist-add", "playlist-remove",
-                        "history-start", "history-update", "history-stop"))
+                        "history-start", "history-update", "history-stop", "history-consent"))
                     throw EngineException(404, "unsupported_account_action")
                 val bytes = exchange.requestBody.use { it.readNBytes(4097) }
                 if (bytes.size > 4096) throw EngineException(413, "request_too_large")
@@ -81,9 +93,10 @@ internal class AccountRoutes(
                 val user = home.user()
                 val userId = parseUuid(user.text("id")) ?: throw EngineException(401, "nuvio_authentication_required")
                 val ownerKey = AccountOwnerKey(userId, profile, profileId)
+                val proofOnly = action == "disconnect" || (action == "history-consent" && !historyConsentValue(body))
                 val result = service.dispatchVerified(ownerKey, action, body,
-                    { home.verify(user, profile, profileId, disconnect = action == "disconnect") },
-                    if (linkSync && action != "disconnect") home::publishLink else null)
+                    { home.verify(user, profile, profileId, disconnect = proofOnly) },
+                    if (linkSync && !proofOnly) home::publishLink else null)
                 reply(exchange, 200, result)
             } catch (e: EngineException) {
                 reply(exchange, e.status, mapOf("error" to e.reason))
@@ -92,6 +105,7 @@ internal class AccountRoutes(
             } finally {
                 exchange.close()
                 slots.release()
+                if (historyWork) historySlots.release()
             }
         }
     }
@@ -169,6 +183,10 @@ internal class AccountRoutes(
         }
     }
 }
+
+internal fun historyConsentValue(args: JsonObject): Boolean = args.get("enabled")
+    ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
+    ?: throw EngineException(400, "invalid_history_consent")
 
 internal fun parseUuid(value: String?): UUID? = value?.let { runCatching { UUID.fromString(it).takeIf { uuid -> uuid.toString().equals(it, ignoreCase = true) } }.getOrNull() }
 

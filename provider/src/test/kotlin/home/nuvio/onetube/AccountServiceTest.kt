@@ -11,6 +11,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -212,7 +213,8 @@ class AccountServiceTest {
     @Test fun historyCapabilityRequiresQualifiedTransportFlagVerifierAndSelectedGrant() {
         val mediaId = "a".repeat(32)
         val videoId = "11111111111"
-        val verifyMedia = HistoryMediaVerifier { key, id ->
+        val verifyMedia = HistoryMediaVerifier { key, id, expectedVideo ->
+            assertEquals(videoId, expectedVideo)
             HistoryMediaProof(key, id, videoId, 60_000, now + 60_000, now, true, false)
         }
         val disabled = AccountService(transport, historyEnabled = true, historyVerifier = verifyMedia) { now }
@@ -225,27 +227,97 @@ class AccountServiceTest {
         assertFalse(GoogleTVAccountTransport({ issuedConfiguration }).historyTrackingAvailable)
         val qualified = AccountService(transport, historyEnabled = true, historyVerifier = verifyMedia,
             historyMonotonic = { now }) { now }
-        fun authorize(account: AccountOwner, id: String) {
+        fun authorize(account: AccountOwner, id: String): String {
             val activation = qualified.dispatch(account, "begin", JsonObject()) as ActivationState
             now += 5000
             qualified.dispatch(account, "poll", jsonObject("handle" to activation.handle))
             val status = qualified.dispatch(account, "select", jsonObject("handle" to activation.handle, "identityId" to id)) as AccountStatus
             assertTrue(status.capabilities.history)
+            assertFalse(status.historyConsent)
+            return assertNotNull(status.historyBinding)
         }
-        authorize(owner, brand.id)
-        val start = qualified.dispatch(owner, "history-start", jsonObject("videoId" to videoId, "mediaSessionId" to mediaId,
-            "positionMs" to 0, "durationMs" to 60_000, "rate" to 1.0, "consent" to true)) as HistoryStartResult
+        val binding = authorize(owner, brand.id)
+        val startRequest = jsonObject("videoId" to videoId, "mediaSessionId" to mediaId,
+            "positionMs" to 0, "durationMs" to 60_000, "rate" to 1.0, "consent" to true, "historyBinding" to binding)
+        assertEquals("history_consent_required", assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history-start", startRequest)
+        }.reason)
+        assertEquals(409, assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to "stale"))
+        }.status)
+        assertTrue((qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to binding)) as HistoryConsentResult).historyConsent)
+        val start = qualified.dispatch(owner, "history-start", startRequest) as HistoryStartResult
         val handle = assertNotNull(start.handle)
         assertEquals(brand.id, transport.historyIdentity)
-        authorize(other, identity.id)
+        val otherBinding = authorize(other, identity.id)
+        qualified.dispatch(other, "history-consent", jsonObject("enabled" to true, "historyBinding" to otherBinding))
         val sample = jsonObject("handle" to handle, "sequence" to 1, "positionMs" to 5000, "rate" to 1.0,
             "state" to "playing", "consent" to true)
         assertEquals(404, assertFailsWith<EngineException> { qualified.dispatch(other, "history-update", sample) }.status)
         assertEquals("accepted", (qualified.dispatch(owner, "history-update", sample) as HistoryUpdateResult).status)
         assertEquals(brand.id, transport.historyIdentity)
         assertEquals(listOf(brand.id to (0L to 5000L)), transport.historyReports)
+        assertFalse((qualified.dispatch(owner, "history-consent", jsonObject("enabled" to false)) as HistoryConsentResult).historyConsent)
+        assertEquals(403, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
         qualified.dispatch(owner, "disconnect", JsonObject())
         assertEquals(401, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
+        val replacementBinding = authorize(owner, identity.id)
+        assertNotEquals(binding, replacementBinding)
+        qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to replacementBinding))
+        assertEquals("history_binding_mismatch", assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history-start", startRequest)
+        }.reason)
+    }
+
+    @Test fun historyConsentPersistsAcrossRefreshAndRestoreButBindingDoesNot(@TempDir dir: Path) {
+        transport.historySupport = true
+        val key = ByteArray(32) { it.toByte() }
+        val store = openStore(dir, key)
+        val verifier = HistoryMediaVerifier { ownerKey, mediaId, videoId ->
+            HistoryMediaProof(ownerKey, mediaId, videoId, 60_000, now + 60_000, now, true, false)
+        }
+        val original = AccountService(transport, store, historyEnabled = true, historyVerifier = verifier,
+            historyMonotonic = { now }) { now }
+        val activation = original.dispatch(owner, "begin", JsonObject()) as ActivationState
+        now += 5000
+        original.dispatch(owner, "poll", jsonObject("handle" to activation.handle))
+        val connected = original.dispatch(owner, "select", jsonObject("handle" to activation.handle, "identityId" to brand.id)) as AccountStatus
+        val binding = assertNotNull(connected.historyBinding)
+        original.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to binding))
+        assertTrue(store.load(owner.key)!!.historyConsent)
+        now += 100_000
+        original.dispatch(owner, "history", JsonObject())
+        assertTrue(store.load(owner.key)!!.historyConsent)
+        store.close()
+        val restoredStore = openStore(dir, key)
+        val restored = AccountService(transport, restoredStore, historyEnabled = true, historyVerifier = verifier) { now }
+        val status = restored.dispatch(owner, "status", JsonObject()) as AccountStatus
+        assertTrue(status.historyConsent)
+        assertNotEquals(binding, status.historyBinding)
+        restored.dispatch(owner, "history-consent", jsonObject("enabled" to false))
+        assertFalse(restoredStore.load(owner.key)!!.historyConsent)
+    }
+
+    @Test fun failedDurableOptOutBlocksFurtherGrantUseInCurrentProcess(@TempDir dir: Path) {
+        transport.historySupport = true
+        val store = openStore(dir, ByteArray(32))
+        val verifier = HistoryMediaVerifier { ownerKey, mediaId, videoId ->
+            HistoryMediaProof(ownerKey, mediaId, videoId, 60_000, now + 60_000, now, true, false)
+        }
+        val current = AccountService(transport, store, historyEnabled = true, historyVerifier = verifier) { now }
+        val attempt = current.dispatch(owner, "begin", JsonObject()) as ActivationState
+        now += 5000
+        current.dispatch(owner, "poll", jsonObject("handle" to attempt.handle))
+        val connected = current.dispatch(owner, "select", jsonObject("handle" to attempt.handle, "identityId" to brand.id)) as AccountStatus
+        current.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to connected.historyBinding))
+        store.close() // inject a durable write failure without real credential data
+        assertEquals("account_store_unavailable", assertFailsWith<EngineException> {
+            current.dispatch(owner, "history-consent", jsonObject("enabled" to false))
+        }.reason)
+        assertEquals("account_store_unavailable", assertFailsWith<EngineException> {
+            current.dispatch(owner, "status", JsonObject())
+        }.reason)
+        assertTrue(transport.historyReports.isEmpty())
     }
 
     @Test fun optionalLinkPublisherReturnsRevisionAndRejectsConcurrentUnlink() {
@@ -374,7 +446,7 @@ class AccountServiceTest {
             historyIdentity = identity.id
             return HistoryPermission.ALLOWED
         }
-        override fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String) =
+        override fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String, visitorData: String?) =
             HistoryTrackingContext(videoId, nonce, 60_000, "fixture-event", "fixture-visitor", "fixture-of")
         override fun beginHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long) {
             historyIdentity = identity.id

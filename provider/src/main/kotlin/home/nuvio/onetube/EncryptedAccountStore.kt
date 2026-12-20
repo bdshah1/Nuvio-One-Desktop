@@ -16,7 +16,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 internal data class StoredAccountGrant(val tokens: AccountTokens, val identity: AccountIdentity, val linkRevision: Long,
-                                      val linked: Boolean = false) {
+                                      val linked: Boolean = false, val historyConsent: Boolean = false) {
     override fun toString() = "StoredAccountGrant(redacted)"
 }
 

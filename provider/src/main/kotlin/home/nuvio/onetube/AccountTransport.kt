@@ -56,13 +56,9 @@ internal interface TVAccountTransport {
         throw EngineException(503, "playlist_management_unavailable")
     fun setPlaylistMembership(tokens: AccountTokens, identity: AccountIdentity, videoId: String, playlistId: String, selected: Boolean): Unit =
         throw EngineException(503, "playlist_management_unavailable")
-    // An actual implementation must first qualify account-bound tracking
-    // metadata, permission to use the undocumented service, and paused-history
-    // behavior. The bearer-only production transport intentionally has no
-    // history mutation path even when the local fixture flag is set.
     val historyTrackingAvailable: Boolean get() = false
     fun historyPermission(tokens: AccountTokens, identity: AccountIdentity): HistoryPermission = HistoryPermission.UNKNOWN
-    fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String): HistoryTrackingContext? = null
+    fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String, visitorData: String? = null): HistoryTrackingContext? = null
     fun beginHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long): Unit =
         throw EngineException(503, "history_tracking_unavailable")
     fun reportHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long, endMs: Long): Unit =
@@ -73,6 +69,8 @@ internal interface TVAccountTransport {
 internal class GoogleTVAccountTransport(
     private val configuration: () -> DeviceConfig,
     private val now: () -> Long = System::currentTimeMillis,
+    private val historyEnabled: Boolean = false,
+    historyClient: OkHttpClient? = null,
 ) : TVAccountTransport {
     companion object {
         private const val TV_NAME = "TVHTML5"
@@ -89,9 +87,86 @@ internal class GoogleTVAccountTransport(
 
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).callTimeout(Duration.ofSeconds(15)).build()
+    private val historyHttp = (historyClient ?: http).newBuilder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).callTimeout(Duration.ofSeconds(8)).build()
     private val config by lazy { configuration() }
 
     private data class HttpResult(val code: Int, val body: JsonObject)
+
+    override val historyTrackingAvailable: Boolean get() = historyEnabled
+
+    override fun historyPermission(tokens: AccountTokens, identity: AccountIdentity): HistoryPermission {
+        // One has no remote paused-history read. The explicit profile consent
+        // and media proof control whether this adapter may attempt actual
+        // playback reporting; Google retains control of its own history setting.
+        return if (historyEnabled) HistoryPermission.ALLOWED else HistoryPermission.UNKNOWN
+    }
+
+    override fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String,
+                                visitorData: String?): HistoryTrackingContext? {
+        val body = HistoryProtocol.playerBody(videoId, nonce, visitorData)
+        val request = historyRequest(HistoryProtocol.AUTH_PLAYER_URL + "?prettyPrint=false", tokens, identity, visitorData)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", HistoryProtocol.DOWNGRADED_CLIENT_VERSION)
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        val result = execute(request, historyHttp)
+        if (result.code == 401 || result.body.obj("error")?.text("status") == "UNAUTHENTICATED")
+            throw EngineException(401, "youtube_reauthorize") // metadata read only; one scoped refresh is safe
+        if (result.code == 403) throw EngineException(403, "history_google_denied")
+        HistoryProtocol.explicitDenial(result.body)?.let { throw EngineException(403, it) }
+        requireSuccess(result)
+        val context = HistoryProtocol.contextFromAuthenticatedPlayer(result.body, videoId, nonce) ?: return null
+        val confirmedVisitor = result.body.obj("responseContext")?.text("visitorData")?.takeIf { printableToken(it, 4096) }
+        return context.copy(identityId = identity.id, channelPageId = identity.channelPageId,
+            visitorData = confirmedVisitor ?: visitorData)
+    }
+
+    override fun beginHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long) =
+        sendHistory(HistoryProtocol.playback(context, startMs).toString(), tokens, identity, context)
+
+    override fun reportHistory(tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext, startMs: Long, endMs: Long) =
+        sendHistory(HistoryProtocol.watchtime(context, startMs, endMs).toString(), tokens, identity, context)
+
+    private fun historyRequest(url: String, tokens: AccountTokens, identity: AccountIdentity, visitorData: String?): Request.Builder {
+        if (!historyEnabled) throw EngineException(403, "history_reporting_disabled")
+        val target = URI(url)
+        if (target.scheme != "https" || target.host != "www.youtube.com" || target.port != -1 ||
+            target.userInfo != null || target.fragment != null ||
+            target.path !in setOf("/youtubei/v1/player", "/api/stats/playback", "/api/stats/watchtime"))
+            throw EngineException(502, "history_tracking_unavailable")
+        if (!printableToken(tokens.access, 16384)) throw EngineException(401, "youtube_reauthorize")
+        if (identity.channelPageId != null && (!validPageId(identity.channelPageId) || identity.id != "yt-page:${identity.channelPageId}"))
+            throw EngineException(403, "history_google_denied")
+        if (identity.channelPageId == null && identity.id != "yt-primary:subject_${tokens.subject}")
+            throw EngineException(403, "history_google_denied")
+        val builder = Request.Builder().url(url).header("Authorization", "Bearer ${tokens.access}")
+            .header("User-Agent", HistoryProtocol.DOWNGRADED_USER_AGENT)
+            .header("Referer", "https://www.youtube.com/tv")
+        identity.channelPageId?.let { builder.header("X-Goog-Pageid", it) }
+        visitorData?.takeIf { printableToken(it, 4096) }?.let { builder.header("X-Goog-Visitor-Id", it) }
+        return builder
+    }
+
+    private fun sendHistory(url: String, tokens: AccountTokens, identity: AccountIdentity, context: HistoryTrackingContext) {
+        if (context.identityId != identity.id || context.channelPageId != identity.channelPageId)
+            throw EngineException(403, "history_google_denied")
+        val request = historyRequest(url, tokens, identity, context.visitorData).get().build()
+        try {
+            historyHttp.newCall(request).execute().use { response ->
+                if (response.code == 401) throw EngineException(401, "youtube_reauthorize")
+                if (response.code == 403) throw EngineException(403, "history_google_denied")
+                val bytes = response.body?.byteStream()?.readNBytes(65_537) ?: byteArrayOf()
+                if (!HistoryProtocol.acknowledged(response.code, bytes.size))
+                    throw EngineException(502, "history_update_unverified")
+                // Stats normally returns an empty 2xx response. Only an
+                // explicit structured denial is interpreted, never a claim of credit.
+                if (bytes.isNotEmpty()) runCatching { JsonParser.parseString(bytes.decodeToString()).asJsonObject }.getOrNull()?.let { body ->
+                    HistoryProtocol.explicitDenial(body)?.let { throw EngineException(403, it) }
+                    if (body.obj("error") != null) throw EngineException(502, "history_update_unverified")
+                }
+            }
+        } catch (_: IOException) { throw EngineException(503, "history_update_unverified") }
+    }
 
     override fun begin(): DeviceChallenge {
         val result = form(DEVICE_ENDPOINT, mapOf("client_id" to config.clientId, "client_secret" to config.clientSecret, "scope" to SCOPE))
@@ -231,8 +306,8 @@ internal class GoogleTVAccountTransport(
         return execute(Request.Builder().url(url).post(body).build())
     }
 
-    private fun execute(request: Request): HttpResult = try {
-        http.newCall(request).execute().use { response ->
+    private fun execute(request: Request, client: OkHttpClient = http): HttpResult = try {
+        client.newCall(request).execute().use { response ->
             if (response.code in 300..399) unavailable()
             if (response.code == 429 || response.code in 500..599) return@use HttpResult(response.code, JsonObject())
             val bytes = response.body?.byteStream()?.readNBytes(MAX_BODY + 1) ?: unavailable()

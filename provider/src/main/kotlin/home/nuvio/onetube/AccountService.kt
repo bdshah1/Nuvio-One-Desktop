@@ -20,7 +20,10 @@ internal data class AccountStatus(
     val status: String,
     val identity: AccountIdentity? = null,
     val capabilities: AccountCapabilities,
+    val historyConsent: Boolean = false,
+    val historyBinding: String? = null,
 )
+internal data class HistoryConsentResult(val historyConsent: Boolean)
 internal data class ActivationState(val status: String, val handle: String, val userCode: String? = null,
                                     val verificationUrl: String? = null, val expiresAt: Long? = null,
                                     val pollIntervalMs: Long? = null, val identities: List<AccountIdentity>? = null)
@@ -47,7 +50,10 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         val identity: AccountIdentity,
         var linkedRevision: Long,
         var linked: Boolean,
+        var historyConsent: Boolean = false,
+        val historyBinding: String = UUID.randomUUID().toString(),
         var pendingRotation: AccountTokens? = null,
+        var forceRefreshPending: Boolean = false,
         var visitorData: String? = null,
         val cursors: LinkedHashMap<String, Cursor> = linkedMapOf(),
         var channelSlice: ChannelSlice? = null,
@@ -60,6 +66,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
 
     private val pending = ConcurrentHashMap<AccountOwnerKey, Pending>()
     private val grants = ConcurrentHashMap<AccountOwnerKey, Grant>()
+    private val pendingHistoryRevocations = ConcurrentHashMap.newKeySet<AccountOwnerKey>()
     private val pendingSlots = Semaphore(32)
     private val locks = Array(32) { ReentrantLock() }
     private val maxGrants = Semaphore(32)
@@ -86,6 +93,12 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
                 removeGrant(key, deletePersistent = true)
                 return@withLock status(key)
             }
+            // A profile-scoped revocation may not depend on Google, a PIN,
+            // or readable link metadata. The response exposes no grant details.
+            if (action == "history-consent" && !historyConsentValue(args)) return@withLock revokeHistoryConsent(key)
+            // If a durable opt-out previously failed, never restore or serve
+            // an older opted-in record. Retry the revocation before any use.
+            if (pendingHistoryRevocations.contains(key)) revokeHistoryConsent(key)
             if (transport != null) restore(owner)
             reconcile(owner)
             grants[key]?.let { grant ->
@@ -108,6 +121,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
                 "playlist-membership", "playlist-add", "playlist-remove" ->
                     playlistMembership(owner, action, args, transport)
                 "history-start", "history-update", "history-stop" -> history(owner, action, args, transport)
+                "history-consent" -> enableHistoryConsent(owner, args)
                 else -> throw EngineException(404, "unsupported_account_action")
             }
         }
@@ -146,7 +160,8 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             return
         }
         if (!maxGrants.tryAcquire()) throw EngineException(429, "account_session_busy")
-        grants[owner.key] = Grant(saved.tokens, saved.identity, saved.linkRevision, saved.linked, touched = now())
+        grants[owner.key] = Grant(saved.tokens, saved.identity, saved.linkRevision, saved.linked,
+            historyConsent = saved.historyConsent, touched = now())
     }
 
     private fun sweepExpired() {
@@ -166,7 +181,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     private fun status(key: AccountOwnerKey): AccountStatus {
         val grant = grants[key]
         return AccountStatus(if (transport == null) "disabled" else if (grant != null) "connected" else "disconnected",
-            grant?.identity, capabilities)
+            grant?.identity, capabilities, grant?.historyConsent == true, grant?.historyBinding)
     }
 
     private fun begin(owner: AccountOwner, transport: TVAccountTransport): ActivationState {
@@ -248,7 +263,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         if (!maxGrants.tryAcquire()) throw EngineException(429, "account_session_busy")
         val grant = Grant(tokens, identity, owner.linkRevision, owner.linkedId != null, touched = now())
         try {
-            store?.save(owner.key, StoredAccountGrant(tokens, identity, grant.linkedRevision, grant.linked))
+            store?.save(owner.key, StoredAccountGrant(tokens, identity, grant.linkedRevision, grant.linked, grant.historyConsent))
             grants[owner.key] = grant
         } catch (e: Exception) {
             maxGrants.release()
@@ -269,7 +284,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     private fun markLinked(key: AccountOwnerKey, grant: Grant, revision: Long) {
         if (revision < grant.linkedRevision) throw EngineException(409, "linked_identity_unverified")
         val tokens = grant.pendingRotation ?: grant.tokens
-        store?.save(key, StoredAccountGrant(tokens, grant.identity, revision, linked = true))
+        store?.save(key, StoredAccountGrant(tokens, grant.identity, revision, linked = true, historyConsent = grant.historyConsent))
         grant.tokens = tokens
         grant.pendingRotation = null
         grant.linkedRevision = revision
@@ -282,7 +297,10 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
 
     private fun removeGrant(key: AccountOwnerKey, deletePersistent: Boolean = false) {
         if (grants.remove(key) != null) maxGrants.release()
-        if (deletePersistent) store?.delete(key)
+        if (deletePersistent) {
+            store?.delete(key)
+            pendingHistoryRevocations.remove(key)
+        }
     }
 
     private fun ensureToken(owner: AccountOwner, grant: Grant, transport: TVAccountTransport, force: Boolean = false) {
@@ -290,7 +308,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             persistRotation(owner.key, grant, it)
             if (grant.tokens.expiresAt > now() + 60_000L) return
         }
-        if (!force && grant.tokens.expiresAt > now() + 60_000L) return
+        if (!force && !grant.forceRefreshPending && grant.tokens.expiresAt > now() + 60_000L) return
         try {
             val refresh = grant.tokens.refresh ?: throw EngineException(409, "youtube_grant_unverified")
             val tokens = transport.refresh(refresh, grant.tokens.configuration)
@@ -310,9 +328,10 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     }
 
     private fun persistRotation(owner: AccountOwnerKey, grant: Grant, tokens: AccountTokens) {
-        store?.save(owner, StoredAccountGrant(tokens, grant.identity, grant.linkedRevision, grant.linked))
+        store?.save(owner, StoredAccountGrant(tokens, grant.identity, grant.linkedRevision, grant.linked, grant.historyConsent))
         grant.tokens = tokens
         grant.pendingRotation = null
+        grant.forceRefreshPending = false
     }
 
     private fun <T> accountRead(owner: AccountOwner, grant: Grant, transport: TVAccountTransport, read: () -> T): T {
@@ -330,6 +349,9 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             throw EngineException(403, "history_reporting_disabled")
         val verifier = historyVerifier ?: throw EngineException(403, "history_reporting_disabled")
         val grant = grants[owner.key] ?: throw EngineException(401, "youtube_not_connected")
+        if (action != "history-stop" && !grant.historyConsent) throw EngineException(403, "history_consent_required")
+        if (action == "history-start" && args.requiredText("historyBinding", 36) != grant.historyBinding)
+            throw EngineException(409, "history_binding_mismatch")
         grant.touched = now()
         // This state belongs to the selected immutable grant and disappears
         // automatically when it is disconnected, replaced or revoked.
@@ -341,14 +363,63 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         val operations = object : HistoryOperations {
             override fun permission() = accountRead(owner, grant, transport) { transport.historyPermission(grant.tokens, grant.identity) }
             override fun prepare(videoId: String, nonce: String) = accountRead(owner, grant, transport) {
-                transport.prepareHistory(grant.tokens, grant.identity, videoId, nonce)
+                transport.prepareHistory(grant.tokens, grant.identity, videoId, nonce, grant.visitorData)
             }
-            override fun begin(context: HistoryTrackingContext, startMs: Long) =
+            override fun begin(context: HistoryTrackingContext, startMs: Long) = historyWrite(grant) {
                 transport.beginHistory(grant.tokens, grant.identity, context, startMs)
-            override fun report(context: HistoryTrackingContext, startMs: Long, endMs: Long) =
+            }
+            override fun report(context: HistoryTrackingContext, startMs: Long, endMs: Long) = historyWrite(grant) {
                 transport.reportHistory(grant.tokens, grant.identity, context, startMs, endMs)
+            }
         }
         return if (action == "history-start") tracker.start(args, operations) else tracker.update(args, operations)
+    }
+
+    private fun historyWrite(grant: Grant, write: () -> Unit) {
+        try { write() }
+        catch (e: EngineException) {
+            // Never replay an ambiguous mutation. A later authenticated read
+            // on a new actual playback can refresh a rejected access token.
+            if (e.reason == "youtube_reauthorize") grant.forceRefreshPending = true
+            throw e
+        }
+    }
+
+    private fun enableHistoryConsent(owner: AccountOwner, args: JsonObject): HistoryConsentResult {
+        if (!capabilities.history) throw EngineException(403, "history_reporting_disabled")
+        val grant = grants[owner.key] ?: throw EngineException(401, "youtube_not_connected")
+        if (args.requiredText("historyBinding", 36) != grant.historyBinding) throw EngineException(409, "history_binding_mismatch")
+        if (!grant.historyConsent) {
+            val tokens = grant.pendingRotation ?: grant.tokens
+            // Opt-in is acknowledged only after durable persistence. A new
+            // account grant never inherits an earlier identity's preference.
+            store?.save(owner.key, StoredAccountGrant(tokens, grant.identity, grant.linkedRevision, grant.linked, historyConsent = true))
+            grant.tokens = tokens
+            grant.pendingRotation = null
+            grant.historyConsent = true
+            grant.history = null
+        }
+        return HistoryConsentResult(true)
+    }
+
+    private fun revokeHistoryConsent(key: AccountOwnerKey): HistoryConsentResult {
+        pendingHistoryRevocations.add(key)
+        val grant = grants[key]
+        if (grant != null) {
+            // Revoke in this process before any potentially failing disk write.
+            // A failed persistence is reported to the caller, never as success.
+            grant.history = null
+            grant.historyConsent = false
+            val tokens = grant.pendingRotation ?: grant.tokens
+            store?.save(key, StoredAccountGrant(tokens, grant.identity, grant.linkedRevision, grant.linked, historyConsent = false))
+            grant.tokens = tokens
+            grant.pendingRotation = null
+        } else {
+            // Proof-only revocation may address a stored, not-yet-restored grant.
+            store?.load(key)?.let { saved -> if (saved.historyConsent) store.save(key, saved.copy(historyConsent = false)) }
+        }
+        pendingHistoryRevocations.remove(key)
+        return HistoryConsentResult(false)
     }
 
     private fun playlistMembership(owner: AccountOwner, action: String, args: JsonObject, transport: TVAccountTransport): Map<String, List<PlaylistMembership>> {

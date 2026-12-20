@@ -19,8 +19,9 @@ class AccountHistoryTrackerTest {
     private var proofOwner = owner
     private var proofVideo = video
     private var proofActive = true
-    private val verifier = HistoryMediaVerifier { _, sessionId ->
-        HistoryMediaProof(proofOwner, sessionId, proofVideo, duration, wall + 100_000L, wall, proofActive, false)
+    private var proofTtl = 100_000L
+    private val verifier = HistoryMediaVerifier { _, sessionId, _ ->
+        HistoryMediaProof(proofOwner, sessionId, proofVideo, duration, wall + proofTtl, wall, proofActive, false)
     }
     private val tracker = AccountHistoryTracker(owner, verifier, { wall }, { monotonic })
     private val operations = FixtureOperations()
@@ -88,7 +89,50 @@ class AccountHistoryTrackerTest {
         val third = assertNotNull(open(5000).handle)
         proofActive = false
         tick(5000)
-        assertEquals("history_media_unverified", update(third, 1, 10_000).reason)
+        // A fresh proof is mandatory for a new lease, but an existing
+        // valid lease permits browser-buffered playback without new downloads.
+        assertEquals("accepted", update(third, 1, 10_000).status)
+        tracker.stop(jsonObject("handle" to third))
+        assertEquals("history_media_unverified", assertFailsWith<EngineException> { open(10_000) }.reason)
+    }
+
+    @Test fun delayedMetadataAndBufferedLongSessionUseInitialReceiptAndMediaExpiry() {
+        proofTtl = 7_200_000L
+        operations.prepareDelay = 4000
+        val start = open(0)
+        val handle = assertNotNull(start.handle)
+        tick(1000)
+        assertEquals("accepted", update(handle, 1, 5000).status)
+        proofActive = false // no recent delivery after buffer fill
+        var sequence = 2L
+        // Maintain the authenticated session beyond the previous 90m cap
+        // without fabricating elapsed playback while paused.
+        repeat(92) {
+            tick(60_000)
+            assertEquals("ignored", update(handle, sequence++, 5000, "paused").status)
+        }
+        tick(1000)
+        assertEquals("ignored", update(handle, sequence++, 5000).status)
+        tick(5000)
+        assertEquals("accepted", update(handle, sequence, 10_000).status)
+        assertEquals(listOf(0L to 5000L, 5000L to 10_000L), operations.ranges)
+        assertEquals(7_200_000L + 1_000_000L, start.expiresAt)
+    }
+
+    @Test fun expiryDuringSlowPermissionOrPlaybackRecordDoesNotSendWatchtime() {
+        proofTtl = 6000
+        val handle = assertNotNull(open(0).handle)
+        tick(1000)
+        operations.permissionDelay = 6000
+        assertEquals("history_session_expired", update(handle, 1, 1000).reason)
+        assertTrue(operations.begins.isEmpty())
+        assertTrue(operations.ranges.isEmpty())
+        operations.permissionDelay = 0
+        val next = assertNotNull(open(0).handle)
+        tick(1000)
+        operations.beginDelay = 6000
+        assertEquals("history_session_expired", update(next, 1, 1000).reason)
+        assertEquals(1, operations.begins.size)
         assertTrue(operations.ranges.isEmpty())
     }
 
@@ -133,10 +177,18 @@ class AccountHistoryTrackerTest {
         val begins = mutableListOf<Pair<String, Long>>()
         val ranges = mutableListOf<Pair<Long, Long>>()
         var failWrite = false
-        override fun permission() = policy
-        override fun prepare(videoId: String, nonce: String) =
-            HistoryTrackingContext(videoId, nonce, duration, "event", "visitor", "of").also(prepared::add)
-        override fun begin(context: HistoryTrackingContext, startMs: Long) { begins += context.nonce to startMs }
+        var prepareDelay = 0L
+        var permissionDelay = 0L
+        var beginDelay = 0L
+        override fun permission(): HistoryPermission { tick(permissionDelay); return policy }
+        override fun prepare(videoId: String, nonce: String): HistoryTrackingContext {
+            tick(prepareDelay)
+            return HistoryTrackingContext(videoId, nonce, duration, "event", "visitor", "of").also(prepared::add)
+        }
+        override fun begin(context: HistoryTrackingContext, startMs: Long) {
+            begins += context.nonce to startMs
+            tick(beginDelay)
+        }
         override fun report(context: HistoryTrackingContext, startMs: Long, endMs: Long) {
             if (failWrite) throw EngineException(503, "fixture_ambiguous_write")
             ranges += startMs to endMs

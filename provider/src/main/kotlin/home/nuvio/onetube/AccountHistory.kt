@@ -7,6 +7,7 @@ import java.util.UUID
 import kotlin.math.abs
 
 internal const val MAX_HISTORY_DURATION_MS = 604_800_000L
+private const val MAX_MEDIA_SESSION_LEASE_MS = 7_200_000L // existing media service TTL
 
 /** Only a trusted media service may attest to this state. Never synthesize it from a browser body. */
 internal data class HistoryMediaProof(
@@ -21,7 +22,7 @@ internal data class HistoryMediaProof(
 )
 
 internal fun interface HistoryMediaVerifier {
-    fun verify(owner: AccountOwnerKey, mediaSessionId: String): HistoryMediaProof?
+    fun verify(owner: AccountOwnerKey, mediaSessionId: String, videoId: String): HistoryMediaProof?
 }
 
 internal enum class HistoryPermission { ALLOWED, PAUSED, UNKNOWN }
@@ -34,6 +35,9 @@ internal data class HistoryTrackingContext(
     val eventId: String,
     val visitorMonitoring: String,
     val ofParam: String,
+    val identityId: String? = null,
+    val channelPageId: String? = null,
+    val visitorData: String? = null,
 ) {
     override fun toString() = "HistoryTrackingContext(redacted)"
 }
@@ -78,10 +82,14 @@ internal class AccountHistoryTracker(
 
     private val random = SecureRandom()
     private val sessions = linkedMapOf<String, Session>()
+    private var deniedReason: String? = null
 
     fun start(args: JsonObject, operations: HistoryOperations): HistoryStartResult {
         prune()
+        val startReceipt = monotonic()
+        val startWall = wall()
         if (!consent(args)) throw EngineException(403, "history_consent_required")
+        deniedReason?.let { return HistoryStartResult(if (it == "history_paused") "paused" else "unavailable") }
         val video = args.requiredText("videoId", 11).takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
             ?: invalid()
         val media = args.requiredText("mediaSessionId", 32).takeIf { it.matches(Regex("[a-f0-9]{32}")) }
@@ -93,7 +101,7 @@ internal class AccountHistoryTracker(
         // The caller first observes actual HTML media advancement. The server
         // establishes its own baseline now, without crediting any prior watch.
         when (operations.permission()) {
-            HistoryPermission.PAUSED -> return HistoryStartResult("paused")
+            HistoryPermission.PAUSED -> { sessions.clear(); return HistoryStartResult("paused") }
             HistoryPermission.UNKNOWN -> return HistoryStartResult("unavailable")
             HistoryPermission.ALLOWED -> Unit
         }
@@ -103,14 +111,23 @@ internal class AccountHistoryTracker(
         }
         if (sessions.size >= 4) throw EngineException(429, "history_session_busy")
         val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(12).also(random::nextBytes))
-        val context = operations.prepare(video, nonce)?.takeIf {
+        val prepared = try { operations.prepare(video, nonce) }
+        catch (e: EngineException) {
+            if (e.reason in setOf("history_paused", "history_google_denied")) {
+                deniedReason = e.reason
+                sessions.clear()
+                return HistoryStartResult(if (e.reason == "history_paused") "paused" else "unavailable")
+            }
+            throw e
+        }
+        val context = prepared?.takeIf {
             it.videoId == video && it.nonce == nonce && abs(it.durationMs - proof.durationMs) <= 1000 &&
                 printableToken(it.eventId, 4096) && printableToken(it.visitorMonitoring, 4096) && printableToken(it.ofParam, 4096)
         } ?: return HistoryStartResult("unavailable")
-        val expiresAt = minOf(proof.expiresAt, wall() + 90 * 60_000L)
+        val expiresAt = minOf(proof.expiresAt, startWall + MAX_MEDIA_SESSION_LEASE_MS)
         if (expiresAt <= wall()) return HistoryStartResult("unavailable")
         val session = Session(UUID.randomUUID().toString(), media, context, minOf(duration, proof.durationMs),
-            expiresAt, monotonic(), minOf(position, proof.durationMs), rate, "playing")
+            expiresAt, startReceipt, minOf(position, proof.durationMs), rate, "playing")
         sessions[session.handle] = session
         return HistoryStartResult("ready", session.handle, expiresAt, session.nextSequence)
     }
@@ -147,26 +164,38 @@ internal class AccountHistoryTracker(
         if (!eligible) return if (state == "ended") close(session, null)
             else HistoryUpdateResult("ignored", session.nextSequence)
 
-        if (verifiedMedia(session.mediaSessionId, session.context.videoId, session.durationMs) == null)
-            return close(session, "history_media_unverified")
+        // Fresh delivery is required on the initial lease only. A browser can
+        // legitimately sustain playback from an already-buffered rendition.
+        // The grant generation, consent, session expiry and server-observed
+        // intervals still control every update; source replacement stops it.
         val permission = try { operations.permission() }
         catch (_: EngineException) { return close(session, "history_permission_unverified") }
         when (permission) {
-            HistoryPermission.PAUSED -> return close(session, "history_paused")
+            HistoryPermission.PAUSED -> {
+                sessions.clear()
+                return HistoryUpdateResult("closed", session.nextSequence, "history_paused")
+            }
             HistoryPermission.UNKNOWN -> return close(session, "history_permission_unverified")
             HistoryPermission.ALLOWED -> Unit
         }
+        if (wall() >= session.expiresAt) return close(session, "history_session_expired")
         try {
             if (!session.begun) {
                 operations.begin(session.context, start)
                 session.begun = true
             }
+            if (wall() >= session.expiresAt) return close(session, "history_session_expired")
             // Exact observed forward interval only. No near-end/full-watch
             // shortcut and no credit for seek, buffer or sponsor-skipped media.
             operations.report(session.context, start, end)
-        } catch (_: EngineException) {
+        } catch (e: EngineException) {
             // A tracking write can have committed despite an ambiguous HTTP
             // response. Close rather than replay or fabricate a successful credit.
+            if (e.reason in setOf("history_paused", "history_google_denied")) {
+                deniedReason = e.reason
+                sessions.clear()
+                return HistoryUpdateResult("closed", session.nextSequence, e.reason)
+            }
             return close(session, "history_update_unverified")
         }
         return if (state == "ended") close(session, null) else HistoryUpdateResult("accepted", session.nextSequence)
@@ -180,7 +209,7 @@ internal class AccountHistoryTracker(
     }
 
     private fun verifiedMedia(media: String, video: String, duration: Long): HistoryMediaProof? {
-        val proof = verifier.verify(owner, media) ?: return null
+        val proof = verifier.verify(owner, media, video) ?: return null
         val now = wall()
         return proof.takeIf {
             it.owner == owner && it.mediaSessionId == media && it.videoId == video && it.active && !it.live &&
