@@ -14,6 +14,10 @@ internal class MediaGroupOptions private constructor(val removeShorts: Boolean =
     val clientTV by lazy { if (enableLegacyUI) AppClient.TV_LEGACY else AppClient.TV }
 
     companion object {
+        // Account browsing applies filtering in the profile-specific caller.
+        // Never consult the guest engine's process-wide MediaServiceData here.
+        fun forAccount(groupType: Int) = MediaGroupOptions(groupType = groupType)
+
         fun create(groupType: Int, channelId: String? = null): MediaGroupOptions {
             val data = MediaServiceData.instance()
             val removeShorts = (MediaGroup.TYPE_SUBSCRIPTIONS == groupType && data.isContentHidden(MediaServiceData.CONTENT_SHORTS_SUBSCRIPTIONS))

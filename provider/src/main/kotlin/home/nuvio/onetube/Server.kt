@@ -71,6 +71,12 @@ private fun JsonObject.string(name: String, max: Int): String = get(name)?.takeI
 private fun JsonObject.videoId() = string("videoId", 11).takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
     ?: throw EngineException(400)
 
+internal fun relatedGrouped(args: JsonObject): Boolean {
+    val value = args.get("grouped") ?: return false
+    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isBoolean) throw EngineException(400)
+    return value.asBoolean
+}
+
 private fun reply(h: HttpExchange, status: Int, body: Any) {
     h.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
     h.responseHeaders.set("Cache-Control", "no-store")
@@ -94,6 +100,7 @@ fun main() {
     HttpServer.create(InetSocketAddress(bind, port), 16).apply {
         executor = Executors.newFixedThreadPool(8)
         createContext("/health") { h -> reply(h, 200, mapOf("status" to "ready")); h.close() }
+        AccountRoutes.configured().register(this)
         createContext("/onetube/v1") { h ->
             if (!requestSlots.tryAcquire()) { reply(h, 429, mapOf("error" to "busy")); h.close(); return@createContext }
             try {
@@ -117,7 +124,7 @@ fun main() {
                             "search" -> engine.search(user, args.string("query", 120))
                             "channel" -> engine.channel(user, args.string("channelId", 24).takeIf { it.matches(Regex("UC[A-Za-z0-9_-]{22}")) } ?: throw EngineException(400))
                             "playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
-                            "related" -> engine.related(user, args.videoId())
+                            "related" -> engine.related(user, args.videoId(), grouped = guest && relatedGrouped(args))
                             "more" -> engine.more(user, args.string("continuation", 40))
                             "suggestions" -> engine.suggestions(args.string("query", 120))
                             "resolve" -> engine.resolve(args.videoId(), args.get("maxHeight")?.asInt?.takeIf { it in 144..2160 } ?: 1080)

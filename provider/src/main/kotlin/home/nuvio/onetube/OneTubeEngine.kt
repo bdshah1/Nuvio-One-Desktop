@@ -2,7 +2,6 @@ package home.nuvio.onetube
 
 import com.liskovsoft.mediaserviceinterfaces.data.MediaFormat
 import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup
-import com.liskovsoft.mediaserviceinterfaces.data.MediaItem
 import com.liskovsoft.mediaserviceinterfaces.ServiceManager
 import com.liskovsoft.sharedutils.platform.EngineContext
 import com.liskovsoft.sharedutils.platform.EnginePlatform
@@ -92,7 +91,10 @@ class OneTubeEngine(stateDir: Path) {
     fun channel(owner: String, id: String) = page(owner, manager.contentService.getChannelObserve(id).blockingFirst(emptyList()), grouped = true)
     fun search(owner: String, query: String) = page(owner, manager.contentService.getSearch(query).orEmpty())
     fun playlist(owner: String, id: String) = page(owner, listOfNotNull(manager.contentService.getPlaylist(id)))
-    fun related(owner: String, id: String) = page(owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty())
+    fun related(owner: String, id: String, grouped: Boolean = false) = page(
+        owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty().filterNotNull(),
+        grouped = grouped, unnamedTitle = "Suggestions",
+    )
     fun suggestions(query: String): List<String> = manager.contentService.getSearchTags(query).orEmpty().take(12)
 
     /** Preload the existing player's public metadata, as Desktop does, on the serialized worker. */
@@ -118,37 +120,16 @@ class OneTubeEngine(stateDir: Path) {
         return next
     }
 
-    private fun page(owner: String, groups: List<MediaGroup>, grouped: Boolean = false): Page {
+    private fun page(owner: String, groups: List<MediaGroup>, grouped: Boolean = false, unnamedTitle: String? = null): Page {
         val now = System.currentTimeMillis()
         pageTokens.entries.removeIf { it.value.expires <= now }
-        if (grouped) {
-            val rows = groups.take(20).mapNotNull { group ->
-                val cards = group.mediaItems.orEmpty().mapNotNull(::toCard).distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(40)
-                cards.takeIf { it.isNotEmpty() }?.let { FeedRow(group.title.orEmpty(), it, continuation(owner, group, now)) }
-            }
-            return Page(rows.flatMap { it.items }.distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(100), rows = rows)
-        }
-        val cards = groups.flatMap { it.mediaItems.orEmpty() }.mapNotNull(::toCard)
-            .distinctBy { it.videoId ?: it.playlistId ?: it.channelId }.take(100)
-        val next = groups.firstOrNull { !it.nextPageKey.isNullOrBlank() }?.let { continuation(owner, it, now) }
-        return Page(cards, next)
+        return projectBrowsePage(groups, grouped, unnamedTitle) { group -> continuation(owner, group, now) }
     }
 
     private fun continuation(owner: String, group: MediaGroup, now: Long): String? {
         if (group.nextPageKey.isNullOrBlank()) return null
         while (pageTokens.size >= 128) pageTokens.remove(pageTokens.keys.first())
         return UUID.randomUUID().toString().also { pageTokens[it] = Continuation(owner, group, now + 300_000) }
-    }
-
-    private fun toCard(item: MediaItem): VideoCard? {
-        val kind = when {
-            !item.videoId.isNullOrBlank() && item.type != MediaItem.TYPE_PLAYLIST -> "VIDEO"
-            item.type == MediaItem.TYPE_PLAYLIST && !item.playlistId.isNullOrBlank() -> "PLAYLIST"
-            !item.channelId.isNullOrBlank() -> "CHANNEL"
-            else -> return null
-        }
-        return VideoCard(kind, item.videoId, item.playlistId, item.channelId, item.title.orEmpty(),
-            item.author, item.cardImageUrl, item.badgeText, item.isLive, item.isShorts, item.isUpcoming)
     }
 
     fun resolve(id: String, maxHeight: Int): Playback {
