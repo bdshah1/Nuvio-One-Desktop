@@ -26,6 +26,10 @@ import zlib
 
 
 PREFIX = "/onetube/web/media"
+HISTORY_PROOF_PATH = "/internal/onetube/history-proof"
+HISTORY_PROOF_HEADER = "X-OneTube-Internal-Key"
+HISTORY_PROOF_FRESH_SECONDS = 120
+INTERNAL_KEY_PATTERN = re.compile(r"[\x21-\x7e]{32,128}")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 GUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 VISIBLE_ASCII_URL = re.compile(r"[\x21-\x7e]{1,8192}")
@@ -272,6 +276,7 @@ class Upstream:
     content_type: str
     body: bytes
     content_range: str | None = None
+    history_delivery: bool = False
 
 
 def validate_range(value):
@@ -444,6 +449,7 @@ def compact_eligible(body):
 class Target:
     url: str
     playlist: bool
+    history_delivery: bool = False
 
 
 class TargetBudget:
@@ -567,15 +573,18 @@ class CompactBuilder:
 
 
 class Session:
-    def __init__(self, video_id, owner, root, now, budget=None, duration_ms=None, is_live=False):
+    def __init__(self, video_id, owner, root, now, budget=None, duration_ms=None, is_live=None, profile=None):
         self.key = secrets.token_hex(16)
         self.cookie = secrets.token_hex(32)
         self.handle_key = secrets.token_bytes(32)
         self.video_id = video_id
         self.owner = owner
+        self.profile = profile
+        self.duration_ms = duration_ms if type(duration_ms) is int and duration_ms > 0 else None
         self.expires_at = min(now + SESSION_TTL, signed_expiry(root) or math.inf)
         self.last_used = now
-        self.is_live = is_live
+        self.last_media_delivery_at = None
+        self.is_live = is_live if type(is_live) is bool else None
         self.long_vod_hint = not is_live and type(duration_ms) is int and duration_ms >= LONG_VOD_HINT_MS
         self.targets = {}
         self.compact_playlists = {}
@@ -590,24 +599,23 @@ class Session:
     def root_url(self):
         return f"{PREFIX}/session/{self.key}/master.m3u8"
 
-    def target_for(self, base, uri, playlist):
+    def target_for(self, base, uri, playlist, history_delivery=False):
         if not uri or "{$" in uri:
             raise upstream_error("invalid_manifest_uri")
         url = urljoin(base, uri)
         checked_url(url)
         expiry = signed_expiry(url)
-        target = Target(url, playlist)
+        target = Target(url, playlist, history_delivery and not playlist)
         suffix = "m3u8" if playlist else media_suffix(urlsplit(url))
         # Stable within a session without maintaining a second reverse map of
         # every signed URL. The per-session key also isolates distinct sessions.
-        digest = hmac.new(
-            self.handle_key, (("playlist:" if playlist else "media:") + url).encode(), hashlib.sha256
-        ).hexdigest()[:32]
+        kind = "playlist:" if playlist else "segment:" if target.history_delivery else "media:"
+        digest = hmac.new(self.handle_key, (kind + url).encode(), hashlib.sha256).hexdigest()[:32]
         child = f"{digest}.{suffix}"
         return child, target, expiry
 
-    def handle(self, base, uri, playlist):
-        child, target, expiry = self.target_for(base, uri, playlist)
+    def handle(self, base, uri, playlist, history_delivery=False):
+        child, target, expiry = self.target_for(base, uri, playlist, history_delivery)
         with self.lock:
             if self.closed:
                 raise ServiceError(410, "session_expired")
@@ -638,6 +646,29 @@ class Session:
             if self.closed:
                 raise ServiceError(410, "session_expired")
             return self.master
+
+    def record_delivery(self, now):
+        with self.lock:
+            if not self.closed and self.expires_at > now:
+                self.last_media_delivery_at = now
+                self.last_used = now
+
+    def history_proof(self, owner, profile, video_id, now):
+        with self.lock:
+            delivered = self.last_media_delivery_at
+            if (
+                self.closed or self.expires_at <= now or self.last_used + SESSION_IDLE <= now
+                or self.owner != owner or self.profile != profile or self.video_id != video_id
+                or self.duration_ms is None or self.is_live is None
+                or delivered is None or delivered > now or delivered + HISTORY_PROOF_FRESH_SECONDS <= now
+            ):
+                raise ServiceError(404, "proof_unavailable")
+            return {
+                "userId": owner[0], "profile": profile, "profileUuid": owner[1],
+                "mediaSessionId": self.key, "videoId": self.video_id,
+                "durationMs": self.duration_ms, "expiresAt": int(self.expires_at * 1000),
+                "lastMediaDeliveryAt": int(delivered * 1000), "active": True, "live": self.is_live,
+            }
 
     def segment_tag(self, stem, index, suffix):
         payload = f"segment:{stem}:{index}:{suffix}".encode("ascii")
@@ -842,7 +873,9 @@ def rewrite_media_lines(lines, source, session, segment_handle):
 
 def rewrite_media(body, source, session):
     lines = manifest_lines(body, MEDIA_MANIFEST_LIMIT, MEDIA_LINE_LIMIT)
-    return rewrite_media_lines(lines, source, session, lambda base, uri: session.handle(base, uri, False))
+    return rewrite_media_lines(
+        lines, source, session, lambda base, uri: session.handle(base, uri, False, history_delivery=True)
+    )
 
 
 def rewrite_compact_media(body, source, session, child, deadline=None):
@@ -922,11 +955,15 @@ def parse_segments(data, video_id):
 
 
 class MediaService:
-    def __init__(self, resolver=resolve_video, fetcher=fetch, clock=time.time, owner_verifier=verify_home_owner):
+    def __init__(
+        self, resolver=resolve_video, fetcher=fetch, clock=time.time,
+        owner_verifier=verify_home_owner, internal_key=None,
+    ):
         self.resolver = resolver
         self.fetcher = fetcher
         self.clock = clock
         self.owner_verifier = owner_verifier
+        self.internal_key = internal_key
         self.sessions = {}
         self.segment_cache = OrderedDict()
         self.resolver_attempts = deque()
@@ -943,7 +980,7 @@ class MediaService:
                 session.close()
                 del self.sessions[key]
 
-    def open(self, video_id, owner, deadline=None):
+    def open(self, video_id, owner, deadline=None, profile=None):
         if not self.resolvers.acquire(blocking=False):
             raise ServiceError(429, "resolver_busy")
         try:
@@ -974,7 +1011,7 @@ class MediaService:
                     upstream = self.fetcher(source, MASTER_MANIFEST_LIMIT, deadline=deadline)
                     candidate = Session(
                         video_id, owner, source, self.clock(), self.target_budget,
-                        duration_ms=info.get("durationMs"), is_live=info.get("isLive") is True,
+                        duration_ms=info.get("durationMs"), is_live=info.get("isLive"), profile=profile,
                     )
                     candidate.master = build_master(upstream.body, source, candidate)
                     if candidate.expires_at <= self.clock() + 5:
@@ -994,9 +1031,8 @@ class MediaService:
                     raise ServiceError(504, "resolver_timeout")
                 raise upstream_error("no_browser_hls")
             response = {"url": session.root_url, "expiresAt": int(session.expires_at * 1000)}
-            duration = info.get("durationMs")
-            if isinstance(duration, int) and not isinstance(duration, bool) and duration > 0:
-                response["durationMs"] = duration
+            if session.duration_ms is not None:
+                response["durationMs"] = session.duration_ms
             with self.lock:
                 now = self.clock()
                 self.prune(now)
@@ -1031,6 +1067,23 @@ class MediaService:
             session.last_used = now
             return session
 
+    def record_media_delivery(self, key):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if session is not None:
+                session.record_delivery(now)
+
+    def history_proof(self, key, owner, profile, video_id):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if session is None:
+                raise ServiceError(404, "proof_unavailable")
+            return session.history_proof(owner, profile, video_id, now)
+
     def media(self, key, child, cookie, byte_range=None):
         session = self.session_for(key, cookie)
         if child == "master.m3u8":
@@ -1040,7 +1093,7 @@ class MediaService:
             raise ServiceError(404, "unknown_media")
         if target.playlist:
             return self.playlist(session, child, target)
-        return self.segment_response(target.url, child.rsplit(".", 1)[-1], byte_range)
+        return self.segment_response(target.url, child.rsplit(".", 1)[-1], byte_range, target.history_delivery)
 
     def playlist(self, session, child, target):
         deadline = time.monotonic() + PLAYLIST_SECONDS
@@ -1109,16 +1162,17 @@ class MediaService:
         url = table.lookup(index)
         if media_suffix(checked_url(url)) != suffix:
             raise ServiceError(404, "unknown_media")
-        return self.segment_response(url, suffix, byte_range)
+        return self.segment_response(url, suffix, byte_range, history_delivery=True)
 
-    def segment_response(self, url, suffix, byte_range):
+    def segment_response(self, url, suffix, byte_range, history_delivery=False):
         upstream = self.fetcher(url, MEDIA_LIMIT, byte_range=validate_range(byte_range))
         if not upstream.body or upstream.content_type not in MEDIA_TYPES:
             raise upstream_error("unsupported_media_type")
-        if upstream.content_type in ("application/octet-stream", "binary/octet-stream"):
-            content_type = MEDIA_SUFFIXES.get(suffix, upstream.content_type)
-            return Upstream(upstream.status, content_type, upstream.body, upstream.content_range)
-        return upstream
+        content_type = upstream.content_type
+        if content_type in ("application/octet-stream", "binary/octet-stream"):
+            content_type = MEDIA_SUFFIXES.get(suffix, content_type)
+        delivery = history_delivery and content_type.startswith(("audio/", "video/")) and upstream.status in (200, 206)
+        return Upstream(upstream.status, content_type, upstream.body, upstream.content_range, delivery)
 
     def segments(self, video_id):
         with self.lock:
@@ -1191,9 +1245,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def reply_json(self, status, data, cookie=None):
         self.reply(Upstream(status, "application/json", json.dumps(data).encode()), cookie)
 
-    def input(self):
-        if self.headers.get("Sec-Fetch-Site") == "cross-site":
-            raise ServiceError(403, "cross_site_request")
+    def json_body(self):
         lengths = self.headers.get_all("Content-Length", [])
         if (
             len(lengths) != 1 or not lengths[0].isdecimal() or len(lengths[0]) > 5
@@ -1209,6 +1261,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if len(body) != size:
                 raise ValueError()
             data = json.loads(body)
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except (ValueError, TypeError):
+            raise ServiceError(400, "invalid_body") from None
+
+    def input(self):
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise ServiceError(403, "cross_site_request")
+        data = self.json_body()
+        try:
             video, guest = data["videoId"], data["guest"]
             profile, profile_uuid = data["profile"], data["profileUuid"]
             if (
@@ -1225,6 +1288,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.dispatch(self.post)
 
     def post(self):
+        if self.path == HISTORY_PROOF_PATH:
+            self.history_proof_post()
+            return
         if self.path not in (PREFIX + "/open", PREFIX + "/segments", PREFIX + "/close"):
             raise ServiceError(404, "not_found")
         deadline = time.monotonic() + OPEN_SECONDS
@@ -1242,7 +1308,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 parsed = urlsplit(origin)
                 if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
                     raise ServiceError(403, "https_required")
-            response, session = self.server.service.open(video_id, owner, deadline=deadline)
+            response, session = self.server.service.open(video_id, owner, deadline=deadline, profile=profile)
             max_age = max(1, int(session.expires_at - self.server.service.clock()))
             cookie = (
                 f"{COOKIE_NAME}={session.cookie}; Path={PREFIX}/session/{session.key}/; "
@@ -1261,6 +1327,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.reply_json(200, {"segments": self.server.service.segments(video_id)})
 
+    def history_proof_post(self):
+        # This route sits outside the Web proxy's media prefix. An independent
+        # shared service secret authorizes it on the encrypted private overlay.
+        key = self.server.service.internal_key
+        supplied = self.headers.get_all(HISTORY_PROOF_HEADER, [])
+        if (
+            key is None or len(supplied) != 1 or not INTERNAL_KEY_PATTERN.fullmatch(supplied[0])
+            or not secrets.compare_digest(key, supplied[0])
+            or self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None
+        ):
+            raise ServiceError(404, "not_found")
+        data = self.json_body()
+        try:
+            owner = (canonical_uuid(data["userId"]), canonical_uuid(data["profileUuid"]))
+            profile = data["profile"]
+            session_id, video_id = data["mediaSessionId"], data["videoId"]
+            if (
+                type(profile) is not int or not 1 <= profile <= 6
+                or not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id)
+                or not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id)
+            ):
+                raise ValueError()
+        except (ValueError, KeyError, TypeError, ServiceError):
+            raise ServiceError(400, "invalid_proof_request") from None
+        self.reply_json(200, self.server.service.history_proof(session_id, owner, profile, video_id))
+
     def do_GET(self):
         self.dispatch(self.get_media)
 
@@ -1271,12 +1363,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cookie = media_cookie(self.headers.get_all("Cookie", []))
         compact = COMPACT_SEGMENT_PATH.fullmatch(self.path)
         if compact is not None:
-            self.reply(self.server.service.compact_segment(*compact.groups(), cookie, self.headers.get("Range")))
-            return
-        path = SESSION_PATH.fullmatch(self.path)
-        if path is None:
-            raise ServiceError(404, "not_found")
-        self.reply(self.server.service.media(*path.groups(), cookie, self.headers.get("Range")))
+            response = self.server.service.compact_segment(*compact.groups(), cookie, self.headers.get("Range"))
+            session_id = compact.group(1)
+        else:
+            path = SESSION_PATH.fullmatch(self.path)
+            if path is None:
+                raise ServiceError(404, "not_found")
+            response = self.server.service.media(*path.groups(), cookie, self.headers.get("Range"))
+            session_id = path.group(1)
+        self.reply(response)
+        # Upstream fetch success is insufficient. Commit delivery only after
+        # the complete downstream body (or requested range) was sent.
+        if response.history_delivery:
+            self.server.service.record_media_delivery(session_id)
 
     def dispatch(self, action):
         try:
@@ -1337,10 +1436,27 @@ def configured_bind():
     return bind
 
 
+def configured_internal_key():
+    path = os.environ.get("ONETUBE_MEDIA_INTERNAL_KEY_FILE")
+    if not path:
+        return None
+    try:
+        with Path(path).open("rb") as stream:
+            raw = stream.read(131)
+        if len(raw) > 130:
+            raise ValueError()
+        key = raw.removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
+        if not INTERNAL_KEY_PATTERN.fullmatch(key):
+            raise ValueError()
+        return key
+    except (OSError, ValueError):
+        raise ValueError("Invalid OneTube internal key configuration") from None
+
+
 def main():
     bind = configured_bind()
     port = int(os.environ.get("ONETUBE_MEDIA_PORT", "8101"))
-    with BoundedServer((bind, port), MediaService()) as server:
+    with BoundedServer((bind, port), MediaService(internal_key=configured_internal_key())) as server:
         print(f"OneTube media ready on {bind}:{server.server_port}", flush=True)
         server.serve_forever()
 

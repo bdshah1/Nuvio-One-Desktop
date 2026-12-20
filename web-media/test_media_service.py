@@ -1,5 +1,6 @@
 import hashlib
 import http.client
+import io
 import json
 import socket
 import threading
@@ -8,9 +9,11 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urljoin
 
 from media_service import (
-    BoundedServer, COMPACT_SEGMENT_PATH, Handler, LONG_VOD_MANIFEST_LIMIT, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
+    BoundedServer, COMPACT_SEGMENT_PATH, Handler, HISTORY_PROOF_HEADER, HISTORY_PROOF_PATH,
+    LONG_VOD_MANIFEST_LIMIT, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
     MEDIA_LINE_LIMIT, MIME_HLS, PREFIX, PROFILE_SESSION_LIMIT, SESSION_TTL,
-    MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master, checked_url, configured_bind, fetch,
+    MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master,
+    checked_url, configured_bind, configured_internal_key, fetch,
     media_cookie, parse_segments, resolve_public, resolve_video, rewrite_compact_media, rewrite_media, validate_content_range,
     validate_profile, validate_range,
 )
@@ -45,7 +48,7 @@ https://r3.googlevideo.com/two.m4s
 
 def resolver(video, timeout=40):
     assert video == VIDEO
-    return {"masters": [MASTER_URL], "durationMs": 10000}
+    return {"masters": [MASTER_URL], "durationMs": 10000, "isLive": False}
 
 
 def fetcher(url, limit, **kwargs):
@@ -78,6 +81,17 @@ class SecurityTests(unittest.TestCase):
         with patch.dict("os.environ", {"ONETUBE_MEDIA_BIND": "unexpected"}):
             with self.assertRaises(ValueError):
                 configured_bind()
+
+    def test_internal_key_file_is_optional_bounded_and_ascii(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(configured_internal_key())
+        with patch.dict("os.environ", {"ONETUBE_MEDIA_INTERNAL_KEY_FILE": "fixture"}):
+            with patch("media_service.Path.open", return_value=io.BytesIO(b"a" * 64 + b"\r\n")):
+                self.assertEqual(configured_internal_key(), "a" * 64)
+            for invalid in (b"short", b"x" * 131, b"\xff" * 40, b" " * 64):
+                with patch("media_service.Path.open", return_value=io.BytesIO(invalid)):
+                    with self.assertRaises(ValueError):
+                        configured_internal_key()
 
     def test_allowlist_and_authority(self):
         checked_url("https://r1.googlevideo.com/path?signature=opaque")
@@ -649,6 +663,179 @@ class HttpTests(unittest.TestCase):
                                          self.headers | {"X-Forwarded-Proto": "https"})
         self.assertEqual(status, 200)
         self.assertTrue(dict(headers)["Set-Cookie"].endswith("; Secure"))
+
+
+class HistoryProofTests(unittest.TestCase):
+    KEY = "fixture-history-proof-service-key-" + "x" * 32
+    FIXTURE = b"""#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:5,
+caption.vtt
+#EXTINF:5,
+one.m4s
+#EXTINF:5,
+two.m4s
+#EXT-X-ENDLIST
+"""
+
+    def setUp(self):
+        self.now = 1000
+        def verify(bearer, api_key, slot, profile_uuid):
+            if (bearer, api_key, slot, profile_uuid) != ("Bearer fixture", "fixture", 1, PROFILE_ID):
+                raise ServiceError(401, "sign_in_required")
+            return OWNER
+        def media_fetch(url, limit, **kwargs):
+            if url == MASTER_URL:
+                return Upstream(200, MIME_HLS, MASTER)
+            if url.endswith("index.m3u8"):
+                return Upstream(200, MIME_HLS, self.FIXTURE)
+            if url.endswith("caption.vtt"):
+                return Upstream(200, "text/vtt", b"WEBVTT")
+            return fetcher(url, limit, **kwargs)
+        self.service = MediaService(
+            resolver, media_fetch, lambda: self.now, verify, internal_key=self.KEY
+        )
+        self.server = BoundedServer(("127.0.0.1", 0), self.service)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.auth = {"Content-Type": "application/json", "Authorization": "Bearer fixture", "apikey": "fixture"}
+        self.media_body = {"videoId": VIDEO, "guest": "guest1", "profile": 1, "profileUuid": PROFILE_ID}
+        self.proof_headers = {"Content-Type": "application/json", HISTORY_PROOF_HEADER: self.KEY}
+        self.open()
+
+    def tearDown(self):
+        self.conn.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
+
+    def request(self, path, data=None, headers=None):
+        self.conn.request("GET" if data is None else "POST", path,
+                          None if data is None else json.dumps(data), headers or {})
+        with self.conn.getresponse() as response:
+            return response.status, response.getheaders(), response.read()
+
+    def open(self):
+        status, headers, body = self.request(PREFIX + "/open", self.media_body, self.auth)
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.root = payload["url"]
+        self.cookie = dict(headers)["Set-Cookie"].split(";")[0]
+        self.session_id = self.root.split("/")[-2]
+        self.proof_body = {
+            "userId": OWNER_ID, "profile": 1, "profileUuid": PROFILE_ID,
+            "mediaSessionId": self.session_id, "videoId": VIDEO,
+        }
+
+    def proof(self, body=None, headers=None):
+        return self.request(
+            HISTORY_PROOF_PATH, self.proof_body if body is None else body,
+            self.proof_headers if headers is None else headers,
+        )
+
+    def media_get(self, url, **headers):
+        return self.request(url, headers={"Cookie": self.cookie, **headers})
+
+    def playlist(self):
+        status, _, body = self.media_get(self.root)
+        self.assertEqual(status, 200)
+        variant = next(line for line in body.decode().splitlines() if not line.startswith("#"))
+        status, _, body = self.media_get(variant)
+        self.assertEqual(status, 200)
+        return variant, body.decode().splitlines()
+
+    def segment_urls(self):
+        variant, lines = self.playlist()
+        return [
+            urljoin(variant, line) for line in lines if line and not line.startswith("#")
+        ]
+
+    def test_proof_requires_internal_key_and_exact_scope_after_delivery(self):
+        self.assertEqual(self.proof(headers={"Content-Type": "application/json"})[0], 404)
+        self.assertEqual(self.proof(headers=self.proof_headers | {HISTORY_PROOF_HEADER: "x" * 64})[0], 404)
+        self.assertEqual(self.proof(headers=self.proof_headers | {"Origin": "https://browser.invalid"})[0], 404)
+        self.assertEqual(self.request(PREFIX + "/history-proof", self.proof_body, self.proof_headers)[0], 404)
+        self.assertEqual(self.request(HISTORY_PROOF_PATH, headers=self.proof_headers)[0], 404)
+        self.assertEqual(self.proof()[0], 404)
+
+        variant, lines = self.playlist()
+        self.assertEqual(self.proof()[0], 404)
+        init = next(line.split('"')[1] for line in lines if line.startswith("#EXT-X-MAP:"))
+        self.assertEqual(self.media_get(init)[0], 200)
+        self.assertEqual(self.proof()[0], 404)
+        segments = [urljoin(variant, line) for line in lines if line and not line.startswith("#")]
+        self.assertEqual(self.media_get(segments[0])[0], 200)  # caption bytes
+        self.assertEqual(self.proof()[0], 404)
+        self.assertEqual(self.media_get(segments[1], Range="bytes=2-3")[0], 206)
+        status, _, body = self.proof()
+        self.assertEqual(status, 200)
+        evidence = json.loads(body)
+        self.assertEqual(evidence, self.proof_body | {
+            "durationMs": 10000, "expiresAt": (1000 + SESSION_TTL) * 1000,
+            "lastMediaDeliveryAt": 1000000, "active": True, "live": False,
+        })
+        for wrong in (
+            {"userId": OTHER[0]}, {"profileUuid": OTHER[0]}, {"profile": 2},
+            {"videoId": "01234567890"}, {"mediaSessionId": "0" * 32},
+        ):
+            self.assertEqual(self.proof(self.proof_body | wrong)[0], 404)
+        self.now += 10
+        self.assertEqual(self.media_get(segments[2])[0], 200)
+        self.assertEqual(json.loads(self.proof()[2])["lastMediaDeliveryAt"], 1010000)
+
+    def test_closed_stale_and_expired_proof_denied(self):
+        self.assertEqual(self.media_get(self.segment_urls()[1])[0], 200)
+        self.assertEqual(self.proof()[0], 200)
+        self.now += 121
+        self.assertEqual(self.media_get(self.root)[0], 200)
+        self.assertEqual(self.proof()[0], 404)
+        self.assertEqual(self.media_get(self.segment_urls()[1])[0], 200)
+        self.assertEqual(self.proof()[0], 200)
+        self.assertEqual(self.request(PREFIX + "/close", self.media_body | {"sessionId": self.session_id}, self.auth)[0], 200)
+        self.assertEqual(self.proof()[0], 404)
+        self.open()
+        self.assertEqual(self.media_get(self.segment_urls()[1])[0], 200)
+        self.now += SESSION_TTL + 1
+        self.assertEqual(self.proof()[0], 404)
+
+    def test_compact_44_hour_segment_delivery_and_duration(self):
+        self.service.resolver = lambda video, timeout: {
+            "masters": [MASTER_URL], "durationMs": 158645000, "isLive": False,
+        }
+        self.open()
+        with patch("media_service.COMPACT_THRESHOLD_BYTES", 1):
+            segments = self.segment_urls()
+        self.assertIn("/segment/", segments[1])
+        self.assertEqual(self.proof()[0], 404)
+        self.assertEqual(self.media_get(segments[1])[0], 200)
+        status, _, body = self.proof()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["durationMs"], 158645000)
+
+    def test_proof_disabled_or_unknown_duration_or_live_state(self):
+        self.service.internal_key = None
+        self.assertEqual(self.proof()[0], 404)
+        self.service.internal_key = self.KEY
+        for metadata in ({"isLive": False}, {"durationMs": 10000}):
+            self.service.resolver = lambda video, timeout: {"masters": [MASTER_URL], **metadata}
+            self.open()
+            self.assertEqual(self.media_get(self.segment_urls()[1])[0], 200)
+            self.assertEqual(self.proof()[0], 404)
+
+    def test_failed_downstream_write_does_not_record_media(self):
+        segment = self.segment_urls()[1]
+        handler = Handler.__new__(Handler)
+        handler.path = segment
+        handler.headers = MagicMock()
+        handler.headers.get_all.return_value = [self.cookie]
+        handler.headers.get.return_value = None
+        handler.server = self.server
+        handler.reply = MagicMock(side_effect=BrokenPipeError())
+        with self.assertRaises(BrokenPipeError):
+            handler.get_media()
+        self.assertEqual(self.proof()[0], 404)
 
 
 class ResponseWriteTests(unittest.TestCase):
