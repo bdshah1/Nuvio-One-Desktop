@@ -257,8 +257,20 @@ class AccountServiceTest {
         assertEquals("accepted", (qualified.dispatch(owner, "history-update", sample) as HistoryUpdateResult).status)
         assertEquals(brand.id, transport.historyIdentity)
         assertEquals(listOf(brand.id to (0L to 5000L)), transport.historyReports)
-        assertFalse((qualified.dispatch(owner, "history-consent", jsonObject("enabled" to false)) as HistoryConsentResult).historyConsent)
+        val revoked = qualified.dispatch(owner, "history-consent", jsonObject("enabled" to false)) as HistoryConsentResult
+        assertFalse(revoked.historyConsent)
+        val newBinding = assertNotNull(revoked.historyBinding)
+        assertNotEquals(binding, newBinding)
         assertEquals(403, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
+        assertEquals(409, assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to binding))
+        }.status)
+        val reenabled = qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to newBinding)) as HistoryConsentResult
+        assertTrue(reenabled.historyConsent)
+        assertEquals(newBinding, reenabled.historyBinding)
+        assertEquals("history_binding_mismatch", assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history-start", startRequest)
+        }.reason)
         qualified.dispatch(owner, "disconnect", JsonObject())
         assertEquals(401, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
         val replacementBinding = authorize(owner, identity.id)

@@ -23,7 +23,7 @@ internal data class AccountStatus(
     val historyConsent: Boolean = false,
     val historyBinding: String? = null,
 )
-internal data class HistoryConsentResult(val historyConsent: Boolean)
+internal data class HistoryConsentResult(val historyConsent: Boolean, val historyBinding: String? = null)
 internal data class ActivationState(val status: String, val handle: String, val userCode: String? = null,
                                     val verificationUrl: String? = null, val expiresAt: Long? = null,
                                     val pollIntervalMs: Long? = null, val identities: List<AccountIdentity>? = null)
@@ -51,7 +51,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         var linkedRevision: Long,
         var linked: Boolean,
         var historyConsent: Boolean = false,
-        val historyBinding: String = UUID.randomUUID().toString(),
+        var historyBinding: String = UUID.randomUUID().toString(),
         var pendingRotation: AccountTokens? = null,
         var forceRefreshPending: Boolean = false,
         var visitorData: String? = null,
@@ -399,7 +399,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             grant.historyConsent = true
             grant.history = null
         }
-        return HistoryConsentResult(true)
+        return HistoryConsentResult(true, grant.historyBinding)
     }
 
     private fun revokeHistoryConsent(key: AccountOwnerKey): HistoryConsentResult {
@@ -410,6 +410,9 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             // A failed persistence is reported to the caller, never as success.
             grant.history = null
             grant.historyConsent = false
+            // Even re-enabling consent for the same Google grant must not
+            // resurrect a stale browser's already-open playback lease.
+            grant.historyBinding = UUID.randomUUID().toString()
             val tokens = grant.pendingRotation ?: grant.tokens
             store?.save(key, StoredAccountGrant(tokens, grant.identity, grant.linkedRevision, grant.linked, historyConsent = false))
             grant.tokens = tokens
@@ -419,7 +422,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             store?.load(key)?.let { saved -> if (saved.historyConsent) store.save(key, saved.copy(historyConsent = false)) }
         }
         pendingHistoryRevocations.remove(key)
-        return HistoryConsentResult(false)
+        return HistoryConsentResult(false, grant?.historyBinding)
     }
 
     private fun playlistMembership(owner: AccountOwner, action: String, args: JsonObject, transport: TVAccountTransport): Map<String, List<PlaylistMembership>> {
