@@ -1,5 +1,6 @@
 """Spotify metadata/matching only. No download method is invoked."""
 import csv
+from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -27,9 +28,9 @@ def secret(name):
     return Path(path).read_text(encoding="utf-8").strip() if path else ""
 
 def spotdl_tracks(link):
-    # The library is an optional, pinned deployment extra. Require the owner's
-    # authorized API client instead of spotDL's shared defaults.
-    if not os.environ.get("MUSIC_SPOTIFY_CLIENT_ID_FILE") or not os.environ.get("MUSIC_SPOTIFY_CLIENT_SECRET_FILE"):
+    # SpotDL 4.6 uses its guest metadata client by default. Explicitly configured
+    # official credentials remain supported and must be supplied as a pair.
+    if bool(os.environ.get("MUSIC_SPOTIFY_CLIENT_ID_FILE")) != bool(os.environ.get("MUSIC_SPOTIFY_CLIENT_SECRET_FILE")):
         raise ServiceError(503,"spotify_import_requires_configuration")
     try:
         result=subprocess.run([sys.executable, str(Path(__file__).resolve()), spotify_url(link)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25, check=True)
@@ -46,8 +47,9 @@ def metadata_worker(link):
     from spotdl.utils.search import get_simple_songs
     client_id=secret("MUSIC_SPOTIFY_CLIENT_ID_FILE")
     client_secret=secret("MUSIC_SPOTIFY_CLIENT_SECRET_FILE")
-    if not client_id or not client_secret:raise ValueError("Missing configuration")
-    SpotifyClient.init(client_id=client_id,client_secret=client_secret,user_auth=False,no_cache=True,headless=True,use_official_api=True,max_retries=0)
+    official=bool(os.environ.get("MUSIC_SPOTIFY_CLIENT_ID_FILE") or os.environ.get("MUSIC_SPOTIFY_CLIENT_SECRET_FILE"))
+    if official and (not client_id or not client_secret):raise ValueError("Incomplete official API configuration")
+    SpotifyClient.init(client_id=client_id,client_secret=client_secret,user_auth=False,no_cache=True,headless=True,use_official_api=official,max_retries=0)
     songs=get_simple_songs([spotify_url(link)],use_ytm_data=False,playlist_numbering=True)
     return [{"title":text(song.name),"artist":text(", ".join(song.artists)),"spotifyId":text(song.song_id,80),"duration":song.duration} for song in songs[:LIMIT+1]]
 
@@ -91,4 +93,7 @@ def match_track(data,catalog):
     return {"matches":ranked[:5],"confidence":"found" if ranked and ranked[0]["score"]>=.90 else "review" if ranked and ranked[0]["score"]>=.65 else "missing"}
 
 if __name__=="__main__":
-    print(json.dumps(metadata_worker(sys.argv[1]),allow_nan=False))
+    # Reserve stdout for the bounded result; provider diagnostics go to stderr.
+    with redirect_stdout(sys.stderr):
+        rows=metadata_worker(sys.argv[1])
+    print(json.dumps(rows,allow_nan=False))

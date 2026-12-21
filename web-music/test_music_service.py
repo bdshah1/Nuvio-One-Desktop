@@ -3,16 +3,19 @@ import http.client
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 import uuid
 
 from catalog import Artwork,Catalog
 from media_service import ServiceError,Upstream,PREFIX as MEDIA_PREFIX,MIME_HLS
 from music_service import DownloadService,LocalLibrary,MusicService,select_hls,run_probe,server
-from spotify_import import import_tracks,match_score,spotify_url
+from spotify_import import import_tracks,match_score,metadata_worker,spotdl_tracks,spotify_url
 
 class CatalogFixture:
     def search(self,query,filter=None,limit=25):
@@ -35,6 +38,30 @@ class MusicTests(unittest.TestCase):
         self.assertGreater(match_score(rows[0],{'title':'First','artist':'A'}),.9)
         self.assertLess(match_score(rows[0],{'title':'Unrelated','artist':'Z'}),.5)
         with self.assertRaises(ServiceError):spotify_url('http://127.0.0.1/playlist/123')
+
+    def test_spotdl_guest_and_optional_official_client(self):
+        link="https://open.spotify.com/playlist/37i9dQZF1E8UXBoz02kGID"
+        client=Mock()
+        songs=Mock(return_value=[SimpleNamespace(name=f"Song {i}",artists=["Artist"],song_id=str(i),duration=180) for i in range(60)])
+        modules={"spotdl.utils.spotify":SimpleNamespace(SpotifyClient=client),"spotdl.utils.search":SimpleNamespace(get_simple_songs=songs)}
+        with patch.dict(sys.modules,modules),patch.dict(os.environ,{},clear=True):
+            rows=metadata_worker(link)
+            self.assertEqual(len(rows),51)
+            self.assertEqual([row["title"] for row in rows[:2]],["Song 0","Song 1"])
+            client.init.assert_called_once_with(client_id="",client_secret="",user_auth=False,no_cache=True,headless=True,use_official_api=False,max_retries=0)
+            songs.assert_called_once_with([link],use_ytm_data=False,playlist_numbering=True)
+            imported=import_tracks({"action":"spotify","link":link},None,spotify=lambda _:rows)
+            self.assertEqual(len(imported["tracks"]),50)
+            self.assertTrue(imported["truncated"])
+            with tempfile.TemporaryDirectory() as tmp:
+                id_file=Path(tmp)/"client-id";secret_file=Path(tmp)/"client-secret"
+                id_file.write_text("test-id");secret_file.write_text("test-secret")
+                with patch.dict(os.environ,{"MUSIC_SPOTIFY_CLIENT_ID_FILE":str(id_file),"MUSIC_SPOTIFY_CLIENT_SECRET_FILE":str(secret_file)}):
+                    metadata_worker(link)
+                client.init.assert_called_with(client_id="test-id",client_secret="test-secret",user_auth=False,no_cache=True,headless=True,use_official_api=True,max_retries=0)
+                with patch.dict(os.environ,{"MUSIC_SPOTIFY_CLIENT_ID_FILE":str(id_file)}),patch("spotify_import.subprocess.run") as worker:
+                    with self.assertRaises(ServiceError):spotdl_tracks(link)
+                    worker.assert_not_called()
 
     def test_hls_audio_group(self):
         data=b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="/audio.m3u8"\n#EXT-X-STREAM-INF:RESOLUTION=640x360,AUDIO="a"\n/small.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="a"\n/large.m3u8\n'
