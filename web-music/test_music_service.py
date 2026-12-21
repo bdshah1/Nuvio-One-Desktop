@@ -1,0 +1,129 @@
+import json
+import http.client
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import threading
+import unittest
+import uuid
+
+from catalog import Artwork,Catalog
+from media_service import ServiceError,Upstream,PREFIX as MEDIA_PREFIX,MIME_HLS
+from music_service import DownloadService,LocalLibrary,MusicService,select_hls,run_probe,server
+from spotify_import import import_tracks,match_score,spotify_url
+
+class CatalogFixture:
+    def search(self,query,filter=None,limit=25):
+        return [{"resultType":"song","title":"Sample","videoId":"abcdefghijk","artists":[{"name":"Artist"}],"duration":"3:15","thumbnails":[{"url":"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]},
+                {"resultType":"album","title":"Record","browseId":"MPREalbum","artists":[{"name":"Artist"}]}]
+
+class MusicTests(unittest.TestCase):
+    def test_catalog_and_proxy_reference(self):
+        artwork=Artwork();catalog=Catalog(artwork,client_factory=CatalogFixture)
+        page=catalog.page({"action":"search","query":"Sample","kind":"all"})
+        self.assertEqual([r['title'] for r in page['rows']],['Songs','Albums'])
+        song=page['rows'][0]['items'][0];self.assertEqual(song['duration'],195)
+        self.assertTrue(song['artwork'].startswith('/music/web/artwork/'))
+        self.assertIsNone(artwork.ref('https://127.0.0.1/image'))
+        with self.assertRaises(ServiceError):artwork.get(song['artwork'].split('/')[-1]+'x')
+
+    def test_import_order_and_match(self):
+        rows=import_tracks({'action':'paste','text':'title,artist\nFirst,A\nSecond,B'},None)['tracks']
+        self.assertEqual([x['title'] for x in rows],['First','Second'])
+        self.assertGreater(match_score(rows[0],{'title':'First','artist':'A'}),.9)
+        self.assertLess(match_score(rows[0],{'title':'Unrelated','artist':'Z'}),.5)
+        with self.assertRaises(ServiceError):spotify_url('http://127.0.0.1/playlist/123')
+
+    def test_hls_audio_group(self):
+        data=b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="/audio.m3u8"\n#EXT-X-STREAM-INF:RESOLUTION=640x360,AUDIO="a"\n/small.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,AUDIO="a"\n/large.m3u8\n'
+        self.assertEqual(select_hls(data,'music','standard'),(360,'/small.m3u8','/audio.m3u8'))
+        self.assertEqual(select_hls(data,'onetube','720'),(720,'/large.m3u8','/audio.m3u8'))
+
+    def test_offline_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service=DownloadService(Path(tmp)/'jobs',LocalLibrary(),resolver=lambda id,timeout: {'isLive':False,'durationMs':10000,'masters':['placeholder']})
+            class Job: purpose='download'
+            try:
+                with self.assertRaises(ServiceError) as error:service.resolve(Job(),'abcdefghijk')
+                self.assertEqual(error.exception.status,403)
+                with self.assertRaises(ServiceError) as error:
+                    service.start(('user','profile'),{'requestId':str(uuid.uuid4()),'provider':'youtube','id':'abcdefghijk','kind':'music','quality':'standard','purpose':'play'})
+                self.assertEqual(error.exception.status,400)
+            finally:service.closed.set()
+
+    def test_stream_route_and_scope(self):
+        session_key='a'*32; child='b'*32; cookie='c'*64
+        playlist=f'{MEDIA_PREFIX}/session/{session_key}/{child}.m3u8'
+        class Playback:
+            def __init__(self):self.closed=False
+            def clock(self):return time.time()
+            def open(self,video,owner,profile):
+                self.owner=owner
+                session=type('Session',(),{'key':session_key,'cookie':cookie,'expires_at':time.time()+300,'duration_ms':15000,'master':f'#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\n{playlist}\n'.encode()})()
+                return {},session
+            def media(self,key,resource,provided,byte_range):
+                if provided!=cookie:raise ServiceError(403,'media_access_denied')
+                return Upstream(200,MIME_HLS,f'#EXTM3U\n{MEDIA_PREFIX}/session/{key}/{child}.ts\n'.encode())
+            def close(self,key,video,owner):
+                if owner!=self.owner:raise ServiceError(403,'profile_unverified')
+                self.closed=True
+        first,second=str(uuid.uuid4()),str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as tmp:
+            service=MusicService(tmp,owner_verifier=lambda auth,key,profile,profile_uuid:('owner',profile_uuid))
+            service.playback=Playback();httpd=server(('127.0.0.1',0),service)
+            threading.Thread(target=httpd.serve_forever,daemon=True).start()
+            def request(method,path,data=None,headers=None):
+                conn=http.client.HTTPConnection('127.0.0.1',httpd.server_port,timeout=4)
+                try:
+                    conn.request(method,path,body=json.dumps(data) if data is not None else None,headers={'Content-Type':'application/json','X-Forwarded-Proto':'https',**(headers or {})})
+                    response=conn.getresponse();return response.status,response.getheader('Set-Cookie'),response.read()
+                finally:conn.close()
+            try:
+                status,header,body=request('POST','/music/web/play/open',{'id':'abcdefghijk','profile':1,'profileUuid':first})
+                self.assertEqual(status,200);self.assertIn('HttpOnly',header);self.assertIn('; Secure',header)
+                url=json.loads(body)['url'];self.assertEqual(url,f'/music/web/play/session/{session_key}/{child}.m3u8')
+                self.assertEqual(request('GET',url)[0],403)
+                status,_,body=request('GET',url,headers={'Cookie':f'onetube_media={cookie}'})
+                self.assertEqual(status,200);self.assertIn(b'/music/web/play/session/',body);self.assertNotIn(MEDIA_PREFIX.encode(),body)
+                data={'id':'abcdefghijk','sessionId':session_key,'profile':2,'profileUuid':second}
+                self.assertEqual(request('POST','/music/web/play/close',data)[0],403)
+                self.assertEqual(request('POST','/music/web/play/close',{**data,'profile':1,'profileUuid':first})[0],200)
+                self.assertTrue(service.playback.closed)
+            finally:httpd.shutdown();httpd.server_close();service.download.closed.set()
+
+    @unittest.skipUnless(os.getenv('MUSIC_TEST_FFMPEG') and os.getenv('MUSIC_TEST_FFPROBE'),'real FFmpeg fixture requires executables')
+    def test_real_file_audio_and_video_artifacts(self):
+        ffmpeg=os.environ['MUSIC_TEST_FFMPEG'];ffprobe=os.environ['MUSIC_TEST_FFPROBE']
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);owned=base/'owned';owned.mkdir()
+            sample=owned/'sample.mp4'
+            subprocess.run([ffmpeg,'-v','error','-y','-f','lavfi','-i','testsrc2=size=640x360:rate=24','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',str(sample)],check=True,timeout=30)
+            library=LocalLibrary(owned,ffprobe);key=next(iter(library.files()))
+            service=DownloadService(base/'jobs',library,ffmpeg,ffprobe)
+            owner=('user','profile')
+            try:
+                for kind,quality,expected in [('music','standard','audio.m4a'),('onetube','480','video.mp4')]:
+                    data={'requestId':str(uuid.uuid4()),'provider':'local','id':key,'kind':kind,'quality':quality,'purpose':'download'}
+                    job=service.start(owner,data);self.assertIs(service.start(owner,data),job)
+                    deadline=time.monotonic()+60
+                    while job.state=='preparing' and time.monotonic()<deadline:time.sleep(.1)
+                    self.assertEqual(job.state,'ready',job.error);self.assertEqual(job.filename,expected)
+                    info=run_probe(job.file,ffprobe);self.assertEqual(any(s['codec_type']=='video' for s in info['streams']),kind=='onetube')
+                    self.assertTrue(any(s['codec_name']=='aac' for s in info['streams']))
+                    self.assertGreater(job.bytes,100)
+                    with self.assertRaises(ServiceError):service.status(('other','profile'),job.id)
+                    with self.assertRaises(ServiceError):service.read(job.id,job.filename,'wrong','bytes=0-99')
+                    service.status(owner,job.id)
+                    opened,file,start,end,partial=service.read(job.id,job.filename,job.secret,'bytes=0-99')
+                    try:self.assertEqual(len(file.read(100)),100);self.assertEqual((start,end,partial),(0,99,True))
+                    finally:file.close();service.done(opened)
+                    service.release(owner,job.id,finish=True)
+                    self.assertFalse(job.directory.exists())
+                    deadline=time.monotonic()+2
+                    while not service.preparing.acquire(False) and time.monotonic()<deadline:time.sleep(.02)
+                    service.preparing.release()
+            finally:service.closed.set()
+
+if __name__=='__main__':unittest.main()

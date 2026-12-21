@@ -1,0 +1,29 @@
+FROM python:3.13.17-slim-bookworm@sha256:e32be0e55814a08977501ca863271d9bd02443710db8f2afaf8372e2c4508530 AS base
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 HOME=/tmp TMPDIR=/tmp \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt YTDLP_NO_PLUGINS=1 \
+    MUSIC_BIND=127.0.0.1 MUSIC_PORT=8102 MUSIC_STAGING=/downloads
+
+WORKDIR /app
+COPY web-music/requirements*.txt ./
+ARG WITH_SPOTIFY=0
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ "$WITH_SPOTIFY" = 1 ]; then requirements=requirements-spotify.txt; else requirements=requirements.txt; fi \
+    && python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r "$requirements" \
+    && mkdir /downloads && chown 65532:65532 /downloads
+
+FROM base AS tested
+COPY web-media/resolve.py web-media/media_service.py ./
+COPY web-music/catalog.py web-music/music_service.py web-music/spotify_import.py web-music/test_music_service.py ./
+USER 65532:65532
+RUN MUSIC_TEST_FFMPEG=ffmpeg MUSIC_TEST_FFPROBE=ffprobe python -m unittest -v test_music_service
+
+FROM base AS runtime
+COPY --from=tested /app/resolve.py /app/media_service.py /app/catalog.py /app/music_service.py /app/spotify_import.py ./
+USER 65532:65532
+EXPOSE 8102
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import http.client, os, sys; c=http.client.HTTPConnection('127.0.0.1', int(os.environ.get('MUSIC_PORT','8102')), timeout=3); c.request('GET','/music/web/healthz'); sys.exit(0 if c.getresponse().status==200 else 1)"]
+ENTRYPOINT ["python", "/app/music_service.py"]

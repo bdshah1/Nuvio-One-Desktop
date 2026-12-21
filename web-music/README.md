@@ -1,0 +1,18 @@
+# Home Music media worker
+
+The Web candidate exposes Music behind the existing Home HTTPS origin. Public music catalog and ordinary streaming use guest YouTube Music/YouTube requests on the server. The browser receives same-origin HLS and artwork URLs. Online streaming and finite offline preparation have separate capacity controls. Only an authorized finite source may produce an offline file.
+
+Build from the provider repository root on Linux x86-64 with Python 3.13 dependencies pinned by hash.
+
+```sh
+docker build -f web-music/Dockerfile -t nuvio-music:candidate .
+docker build --build-arg WITH_SPOTIFY=1 -f web-music/Dockerfile -t nuvio-music:candidate-spotify .
+```
+
+Deployment requires a private overlay connected to the Web proxy, an explicit VPN-eligible placement, resource limits, and a dedicated node-local staging directory writable by UID 65532. Start with one replica because job and playback ownership are process-local. Use stop-first updates and an exclusive staging mount. Web proxies `/music/web/` to the worker alias `music:8102`. Do not publish a worker port. Set `MUSIC_BIND=0.0.0.0`, `MUSIC_SECURE_COOKIE=1`, and `MUSIC_STAGING=/downloads` for the private service. Keep request URI, session cookies and authorization headers out of access logs. Supply `MUSIC_ARTWORK_KEY_FILE` through a private secret for artwork references which survive restarts.
+
+`MUSIC_AUTHORIZED_VIDEO_IDS` is an optional comma-separated list of verified downloadable video IDs. Use the source license and explicit authorization when selecting offline fixtures. An optional read-only `MUSIC_LOCAL_LIBRARY` may expose owned files only to Home account UUIDs explicitly listed in `MUSIC_LOCAL_ACCOUNTS`. Spotify metadata imports use the official Spotify access path of the pinned spotDL package, configured through `MUSIC_SPOTIFY_CLIENT_ID_FILE` and `MUSIC_SPOTIFY_CLIENT_SECRET_FILE` secrets. The adapter caps an import at 50 ordered tracks and reports truncation. It uses neither shared client defaults nor a separate downloader. Paste/CSV and saved spotDL metadata imports work without Spotify credentials.
+
+The worker serves audio-only AAC/M4A and video H.264/AAC MP4 downloads with owner-verified admission, immutable job identity, bounded conversion, cookie-scoped file reads, cancellation, and scratch cleanup. Offline files transfer through the existing Web download queue. The pinned runtime image runs generated-media tests during build.
+
+Before promotion, validate the Home-authenticated private Caddy route, certificate access, mixed playback and conversion under resource limits, old-version rollback, interrupted browser transfer, and physical-device playback including background and lock-screen behavior. Roll back Web to the prior exact image and stop only the new worker. The typed download records remain in the existing browser database namespace for use by the next compatible release.
