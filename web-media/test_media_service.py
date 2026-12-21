@@ -147,6 +147,84 @@ class SecurityTests(unittest.TestCase):
             connection.assert_called_once_with("r1.googlevideo.com", timeout=12)
             connection.return_value.request.assert_called_once()
 
+    def test_media_segment_redirects_preserve_range_and_revalidate_destination(self):
+        first, second = MagicMock(), MagicMock()
+        redirected = first.getresponse.return_value.__enter__.return_value
+        redirected.status = 302
+        redirected.headers.get_all.return_value = ["https://r2.googlevideo.com/videoplayback?fixture=redirected"]
+        final = second.getresponse.return_value.__enter__.return_value
+        final.status = 206
+        final.getheader.side_effect = lambda name, default=None: {
+            "Content-Length": "4", "Content-Range": "bytes 3-6/12", "Content-Type": "audio/mp4",
+        }.get(name, default)
+        final.read1.side_effect = [b"test", b""]
+        with patch("media_service.PinnedHttps", side_effect=[first, second]) as connection:
+            result = fetch("https://r1.googlevideo.com/segment", 1024, byte_range="bytes=3-6", media_redirects=2)
+        self.assertEqual(result.body, b"test")
+        self.assertEqual(result.content_range, "bytes 3-6/12")
+        self.assertEqual([call.args[0] for call in connection.call_args_list], ["r1.googlevideo.com", "r2.googlevideo.com"])
+        for client in (first, second):
+            self.assertEqual(client.request.call_args.kwargs["headers"]["Range"], "bytes=3-6")
+            self.assertNotIn("Authorization", client.request.call_args.kwargs["headers"])
+            self.assertNotIn("Cookie", client.request.call_args.kwargs["headers"])
+            client.close.assert_called_once()
+
+    def test_media_redirects_reject_unapproved_or_ambiguous_destinations(self):
+        for locations in (["http://r2.googlevideo.com/segment"], ["https://127.0.0.1/private"],
+                          ["https://r2.googlevideo.com.example/segment"], ["https://r2.googlevideo.com:444/segment"],
+                          ["https://r2.googlevideo.com/segment\r\nX-Test: yes"], ["https://r2.googlevideo.com\\segment"], [],
+                          ["https://r2.googlevideo.com/a", "https://r2.googlevideo.com/b"]):
+            with self.subTest(locations=locations), patch("media_service.PinnedHttps") as connection:
+                response = connection.return_value.getresponse.return_value.__enter__.return_value
+                response.status = 302
+                response.headers.get_all.return_value = locations
+                with self.assertRaises(ServiceError):
+                    fetch("https://r1.googlevideo.com/segment", 1024, media_redirects=2)
+                connection.assert_called_once()
+
+    def test_media_redirects_share_the_original_request_deadline(self):
+        first = MagicMock()
+        response = first.getresponse.return_value.__enter__.return_value
+        response.status = 302
+        response.headers.get_all.return_value = ["/redirected-segment"]
+        clock = [0.0]
+        first.close.side_effect = lambda: clock.__setitem__(0, 26.0)
+        with patch("media_service.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("media_service.PinnedHttps", return_value=first) as connection:
+            with self.assertRaisesRegex(ServiceError, "upstream_timeout"):
+                fetch("https://r1.googlevideo.com/segment", 1024, media_redirects=2)
+            connection.assert_called_once()
+
+    def test_only_segment_delivery_opts_in_without_attributing_redirects_as_media(self):
+        fetcher = MagicMock(side_effect=[Upstream(200, MIME_HLS, MASTER),
+            Upstream(200, "audio/mp4", b"audio"), Upstream(200, "text/html", b"not media")])
+        service = MediaService(lambda *args, **kwargs: {"masters": [MASTER_URL]}, fetcher)
+        service.open(VIDEO, OWNER)
+        self.assertNotIn("media_redirects", fetcher.call_args.kwargs)
+        url = "https://r1.googlevideo.com/segment.m4a"
+        response = service.segment_response(url, "m4a", None, history_delivery=True)
+        fetcher.assert_called_with(url, MEDIA_LIMIT, byte_range=None, media_redirects=2)
+        self.assertTrue(response.history_delivery)
+        with self.assertRaisesRegex(ServiceError, "unsupported_media_type"):
+            service.segment_response(url, "m4a", None, history_delivery=True)
+
+    def test_media_redirect_budget_does_not_apply_to_manifests_or_sponsorblock(self):
+        clients = [MagicMock() for _ in range(3)]
+        for index, client in enumerate(clients):
+            response = client.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.headers.get_all.return_value = [f"https://r{index+2}.googlevideo.com/segment"]
+        with patch("media_service.PinnedHttps", side_effect=clients) as connection:
+            with self.assertRaises(ServiceError):
+                fetch("https://r1.googlevideo.com/segment", 1024, media_redirects=2)
+            self.assertEqual(connection.call_count, 3)
+        for url, options in (("https://r1.googlevideo.com/master.m3u8", {}),
+                             ("https://sponsor.ajay.app/api/skipSegments/abcd", {"sponsor": True, "media_redirects": 2})):
+            with self.subTest(url=url), patch("media_service.PinnedHttps", return_value=clients[0]) as connection:
+                with self.assertRaises(ServiceError):
+                    fetch(url, 1024, **options)
+                connection.assert_called_once()
+
     def test_cookie_parser_ignores_unrelated_malformed_fields(self):
         token = "a" * 64
         cookie = "onetube_media=" + token

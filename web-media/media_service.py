@@ -317,8 +317,8 @@ def validate_content_range(value, size, requested=None):
     return value
 
 
-def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None):
-    """One HTTPS request with bounded response size and no redirect or proxy."""
+def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None, media_redirects=0):
+    """Bounded pinned HTTPS fetch. Only media segments may follow CDN redirects."""
     parsed = checked_url(url, sponsor)
     deadline = min(time.monotonic() + 25, deadline if deadline is not None else math.inf)
     remaining = deadline - time.monotonic()
@@ -331,53 +331,65 @@ def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None):
     if sponsor:
         headers["User-Agent"] = "Nuvio-OneTube-Web/0.1"
         headers["Accept"] = "application/json"
+    redirect = None
     try:
         target = parsed.path + ("?" + parsed.query if parsed.query else "")
         conn.request("GET", target, headers=headers)
         with conn.getresponse() as response:
-            # We deliberately never follow even an otherwise allowed redirect.
-            if sponsor and response.status == 404:
-                return Upstream(404, "", b"")
-            if response.status == 416 and byte_range:
-                raise ServiceError(416, "range_unavailable")
-            if response.status not in (200, 206):
-                raise upstream_error("sponsorblock_unavailable" if sponsor else "media_unavailable")
-            if response.status == 206 and not byte_range:
-                raise upstream_error("unexpected_upstream_range")
-            length = response.getheader("Content-Length")
-            if length is not None and (
-                not length.isdecimal() or len(length) > 12 or int(length) > limit
-            ):
-                raise upstream_error("response_too_large")
-            if response.getheader("Content-Encoding", "identity").lower() != "identity":
-                raise upstream_error("unsupported_encoding")
-            chunks = bytearray()
-            while True:
+            if not sponsor and media_redirects > 0 and response.status in (301, 302, 303, 307, 308):
+                locations = response.headers.get_all("Location", [])
+                if len(locations) != 1 or not VISIBLE_ASCII_URL.fullmatch(locations[0]) or "\\" in locations[0]:
+                    raise upstream_error("unapproved_destination")
+                redirect = urljoin(url, locations[0])
+                # Every CDN hop must independently meet the media allowlist,
+                # public IP and TLS hostname checks under the original deadline.
+                checked_url(redirect)
+                if redirect == url:
+                    raise upstream_error("media_unavailable")
+            else:
+                if sponsor and response.status == 404:
+                    return Upstream(404, "", b"")
+                if response.status == 416 and byte_range:
+                    raise ServiceError(416, "range_unavailable")
+                if response.status not in (200, 206):
+                    raise upstream_error("sponsorblock_unavailable" if sponsor else "media_unavailable")
+                if response.status == 206 and not byte_range:
+                    raise upstream_error("unexpected_upstream_range")
+                length = response.getheader("Content-Length")
+                if length is not None and (
+                    not length.isdecimal() or len(length) > 12 or int(length) > limit
+                ):
+                    raise upstream_error("response_too_large")
+                if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise upstream_error("unsupported_encoding")
+                chunks = bytearray()
+                while True:
+                    if time.monotonic() > deadline:
+                        raise upstream_error("upstream_timeout")
+                    chunk = response.read1(min(65536, limit + 1 - len(chunks)))
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                    if len(chunks) > limit:
+                        raise upstream_error("response_too_large")
                 if time.monotonic() > deadline:
                     raise upstream_error("upstream_timeout")
-                chunk = response.read1(min(65536, limit + 1 - len(chunks)))
-                if not chunk:
-                    break
-                chunks.extend(chunk)
-                if len(chunks) > limit:
-                    raise upstream_error("response_too_large")
-            if time.monotonic() > deadline:
-                raise upstream_error("upstream_timeout")
-            if length is not None and len(chunks) != int(length):
-                raise upstream_error("incomplete_upstream_response")
-            content_range = None
-            if response.status == 206:
-                content_range = validate_content_range(
-                    response.getheader("Content-Range"), len(chunks), byte_range
-                )
-            mime = response.getheader("Content-Type", "application/octet-stream").split(";")[0].lower().strip()
-            return Upstream(response.status, mime, bytes(chunks), content_range)
+                if length is not None and len(chunks) != int(length):
+                    raise upstream_error("incomplete_upstream_response")
+                content_range = None
+                if response.status == 206:
+                    content_range = validate_content_range(
+                        response.getheader("Content-Range"), len(chunks), byte_range
+                    )
+                mime = response.getheader("Content-Type", "application/octet-stream").split(";")[0].lower().strip()
+                return Upstream(response.status, mime, bytes(chunks), content_range)
     except ServiceError:
         raise
     except (OSError, ValueError, http.client.HTTPException):
         raise upstream_error("sponsorblock_unavailable" if sponsor else "media_unavailable") from None
     finally:
         conn.close()
+    return fetch(redirect, limit, byte_range=byte_range, deadline=deadline, media_redirects=media_redirects-1)
 
 
 def signed_expiry(url):
@@ -1168,7 +1180,7 @@ class MediaService:
         return self.segment_response(url, suffix, byte_range, history_delivery=True)
 
     def segment_response(self, url, suffix, byte_range, history_delivery=False):
-        upstream = self.fetcher(url, MEDIA_LIMIT, byte_range=validate_range(byte_range))
+        upstream = self.fetcher(url, MEDIA_LIMIT, byte_range=validate_range(byte_range), media_redirects=2)
         if not upstream.body or upstream.content_type not in MEDIA_TYPES:
             raise upstream_error("unsupported_media_type")
         content_type = upstream.content_type
