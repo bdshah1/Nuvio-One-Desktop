@@ -1033,6 +1033,9 @@ class MediaService:
             response = {"url": session.root_url, "expiresAt": int(session.expires_at * 1000)}
             if session.duration_ms is not None:
                 response["durationMs"] = session.duration_ms
+            channel_id = info.get("channelId")
+            if isinstance(channel_id, str) and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+                response["channelId"] = channel_id
             with self.lock:
                 now = self.clock()
                 self.prune(now)

@@ -343,6 +343,23 @@ class MediaTests(unittest.TestCase):
         fragment = self.service.media(self.session.key, media_child, self.session.cookie, "bytes=2-3")
         self.assertEqual((fragment.status, fragment.body, fragment.content_range), (206, b"23", "bytes 2-3/10"))
 
+    def test_open_includes_only_valid_resolved_channel_id(self):
+        self.assertNotIn("channelId", self.payload)
+        channel_id = "UC" + "A" * 22
+        self.service.resolver = lambda video, timeout: {
+            "masters": [MASTER_URL], "channelId": channel_id,
+        }
+        payload, valid = self.service.open(VIDEO, OWNER)
+        self.assertEqual(payload["channelId"], channel_id)
+        self.service.close(valid.key, VIDEO, OWNER)
+        for invalid in ("@channel", "https://invalid.example", 123, None):
+            self.service.resolver = lambda video, timeout: {
+                "masters": [MASTER_URL], "channelId": invalid,
+            }
+            payload, session = self.service.open(VIDEO, OWNER)
+            self.assertNotIn("channelId", payload)
+            self.service.close(session.key, VIDEO, OWNER)
+
     def test_expired_session_and_owner_close(self):
         self.assertEqual(self.payload["expiresAt"], (1000 + SESSION_TTL) * 1000)
         with self.assertRaises(ServiceError):

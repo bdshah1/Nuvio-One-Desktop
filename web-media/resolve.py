@@ -56,6 +56,9 @@ def main(video_id):
         if not masters:
             return 1
         result = {"masters": masters}
+        channel_id = info.get("channel_id")
+        if isinstance(channel_id, str) and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+            result["channelId"] = channel_id
         live = info.get("is_live")
         if isinstance(live, bool):
             result["isLive"] = live
