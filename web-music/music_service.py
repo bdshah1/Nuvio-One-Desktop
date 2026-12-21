@@ -407,7 +407,7 @@ class Handler(media.Handler):
             self.reply(response);return
         art=ART_PATH.fullmatch(self.path); thumbnail=THUMB_PATH.fullmatch(self.path)
         if art or thumbnail:
-            if not service.art_slots.acquire(False):raise fault(429,"artwork_busy")
+            if not service.art_slots.acquire(timeout=3):raise fault(429,"artwork_busy")
             try:
                 ref=art.group(1) if art else service.art.ref(f"https://i.ytimg.com/vi/{thumbnail.group(1)}/hqdefault.jpg").rsplit("/",1)[1]
                 try:mime,body=service.art.get(ref)

@@ -32,6 +32,23 @@ class MusicTests(unittest.TestCase):
         self.assertIsNone(artwork.ref('https://127.0.0.1/image'))
         with self.assertRaises(ServiceError):artwork.get(song['artwork'].split('/')[-1]+'x')
 
+    def test_catalog_accepts_larger_but_bounded_responses(self):
+        from catalog import MAX_CATALOG_RESPONSE
+        with patch("ytmusicapi.YTMusic", side_effect=lambda requests_session: requests_session):
+            session = Catalog.new_client()
+        response = Mock()
+        response.iter_content.return_value = [b"x" * (3 * 1024 * 1024)]
+        with patch("requests.Session.request", return_value=response):
+            result = session.request("GET", "https://music.youtube.com/fixture")
+        self.assertEqual(len(result._content), 3 * 1024 * 1024)
+        response.close.assert_called_once()
+        response.reset_mock()
+        response.iter_content.return_value = [b"x" * (MAX_CATALOG_RESPONSE + 1)]
+        with patch("requests.Session.request", return_value=response):
+            with self.assertRaises(ServiceError):
+                session.request("GET", "https://music.youtube.com/fixture")
+        response.close.assert_called_once()
+
     def test_import_order_and_match(self):
         rows=import_tracks({'action':'paste','text':'title,artist\nFirst,A\nSecond,B'},None)['tracks']
         self.assertEqual([x['title'] for x in rows],['First','Second'])

@@ -14,6 +14,7 @@ from media_service import ServiceError, VIDEO_ID, PinnedHttps, upstream_error
 
 ART_HOSTS = frozenset({"i.ytimg.com", "i9.ytimg.com", "yt3.ggpht.com", "lh3.googleusercontent.com", "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com", "yt3.googleusercontent.com", "i.scdn.co", "mosaic.scdn.co"})
 ID = re.compile(r"[A-Za-z0-9_-]{3,160}")
+MAX_CATALOG_RESPONSE = 8 * 1024 * 1024
 
 def text(value, limit=220):
     return value.strip()[:limit] if isinstance(value, str) else ""
@@ -85,7 +86,7 @@ class Catalog:
                 try:
                     for chunk in response.iter_content(65536):
                         content.extend(chunk)
-                        if len(content)>2*1024*1024:raise upstream_error("catalog_response_too_large")
+                        if len(content)>MAX_CATALOG_RESPONSE:raise upstream_error("catalog_response_too_large")
                     response._content=bytes(content); response._content_consumed=True
                     return response
                 finally:response.close()
