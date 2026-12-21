@@ -72,6 +72,7 @@ internal class GoogleTVAccountTransport(
     private val now: () -> Long = System::currentTimeMillis,
     private val historyEnabled: Boolean = false,
     historyClient: OkHttpClient? = null,
+    private val historyTimestamp: () -> Int = PublicHistoryPlayerContext()::signatureTimestamp,
 ) : TVAccountTransport {
     companion object {
         private const val TV_NAME = "TVHTML5"
@@ -105,7 +106,8 @@ internal class GoogleTVAccountTransport(
 
     override fun prepareHistory(tokens: AccountTokens, identity: AccountIdentity, videoId: String, nonce: String,
                                 visitorData: String?): HistoryTrackingContext? {
-        val body = HistoryProtocol.playerBody(videoId, nonce, visitorData)
+        if (!historyEnabled) throw EngineException(403, "history_reporting_disabled")
+        val body = HistoryProtocol.playerBody(videoId, nonce, visitorData, historyTimestamp())
         val request = historyRequest(HistoryProtocol.AUTH_PLAYER_URL + "?prettyPrint=false", tokens, identity, visitorData)
             .header("X-YouTube-Client-Name", "7")
             .header("X-YouTube-Client-Version", HistoryProtocol.DOWNGRADED_CLIENT_VERSION)

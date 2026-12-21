@@ -38,7 +38,7 @@ class GoogleHistoryTransportTest {
             .message("fixture").body((if (player) metadata else "").toResponseBody("application/json".toMediaType())).build()
     }.build()
     private val transport = GoogleTVAccountTransport({ error("Existing grant must never re-fetch client configuration") },
-        historyEnabled = true, historyClient = http)
+        historyEnabled = true, historyClient = http, historyTimestamp = { 20802 })
 
     @Test fun authenticatedDowngradedMetadataAndExactBrandScopedStatusOnlyStats() {
         val context = assertNotNull(transport.prepareHistory(tokens, brand, video, nonce, "initial-visitor"))
@@ -56,6 +56,7 @@ class GoogleHistoryTransportTest {
         val body = com.google.gson.JsonParser.parseString(bodyBuffer.readUtf8()).asJsonObject
         assertEquals(nonce, body.text("cpn"))
         assertEquals(video, body.text("videoId"))
+        assertEquals(20802L, body.obj("playbackContext")?.obj("contentPlaybackContext")?.number("signatureTimestamp"))
         assertNull(player.url.queryParameter("key"))
         assertNull(player.header("Cookie"))
         assertEquals(brand.id, context.identityId)

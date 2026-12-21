@@ -42,16 +42,18 @@ internal object HistoryProtocol {
             field("vm") ?: return null, field("of") ?: return null)
     }
 
-    /** Metadata-only TV_DOWNGRADED request. Never fabricate STS or PO tokens. */
-    fun playerBody(videoId: String, nonce: String, visitorData: String?): JsonObject {
+    /** TV_DOWNGRADED metadata request using the current publicly declared player timestamp. */
+    fun playerBody(videoId: String, nonce: String, visitorData: String?, signatureTimestamp: Int): JsonObject {
         require(videoId.matches(Regex("[A-Za-z0-9_-]{11}")) && nonce.matches(Regex("[A-Za-z0-9_-]{16}")))
+        require(signatureTimestamp in 10000..99999)
         val client = mutableMapOf("clientName" to "TVHTML5", "clientVersion" to DOWNGRADED_CLIENT_VERSION,
             "clientScreen" to "WATCH", "userAgent" to DOWNGRADED_USER_AGENT, "hl" to "en", "gl" to "US",
             "acceptLanguage" to "en", "acceptRegion" to "US", "utcOffsetMinutes" to "0")
         if (visitorData != null && printableToken(visitorData, 4096)) client["visitorData"] = visitorData
         // No age/safety override. Only a playable, authorized metadata response
         // qualifies; the public media resolver is independent.
-        return jsonObject("context" to mapOf("client" to client), "videoId" to videoId, "cpn" to nonce)
+        return jsonObject("context" to mapOf("client" to client), "videoId" to videoId, "cpn" to nonce,
+            "playbackContext" to mapOf("contentPlaybackContext" to mapOf("signatureTimestamp" to signatureTimestamp)))
     }
 
     /** An explicit server denial suppresses further attempts for this grant. */
