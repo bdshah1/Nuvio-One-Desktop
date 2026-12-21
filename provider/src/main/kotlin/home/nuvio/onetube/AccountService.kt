@@ -454,6 +454,11 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
 
     private fun browse(owner: AccountOwner, action: String, args: JsonObject, transport: TVAccountTransport): Page {
         val grant = grants[owner.key] ?: throw EngineException(401, "youtube_not_connected")
+        // A read-back of a reported watch must use the same grant that sent
+        // it, even if another device has since relinked or revoked consent.
+        // Existing History browsing without a binding remains supported.
+        if (action == "history" && args.has("historyBinding") && args.requiredText("historyBinding", 36) != grant.historyBinding)
+            throw EngineException(409, "history_binding_mismatch")
         grant.touched = now()
         grant.cursors.entries.removeIf { it.value.expires <= now() }
 

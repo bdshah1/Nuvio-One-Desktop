@@ -1,5 +1,6 @@
 package home.nuvio.onetube
 
+import com.liskovsoft.googlecommon.common.helpers.DefaultHeaders
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -46,6 +47,7 @@ class GoogleHistoryTransportTest {
         assertEquals("www.youtube.com", player.url.host)
         assertEquals("/youtubei/v1/player", player.url.encodedPath)
         assertEquals("5.20260901", player.header("X-YouTube-Client-Version"))
+        assertEquals(HistoryProtocol.DOWNGRADED_USER_AGENT, player.header("User-Agent"))
         assertEquals("Bearer fixture-access", player.header("Authorization"))
         assertEquals("987654321", player.header("X-Goog-Pageid"))
         assertEquals("initial-visitor", player.header("X-Goog-Visitor-Id"))
@@ -62,6 +64,7 @@ class GoogleHistoryTransportTest {
         assertEquals(listOf("/youtubei/v1/player", "/api/stats/playback", "/api/stats/watchtime"), calls.map { it.url.encodedPath })
         for (request in calls.drop(1)) {
             assertEquals("www.youtube.com", request.url.host)
+            assertEquals(DefaultHeaders.APP_USER_AGENT, request.header("User-Agent"))
             assertEquals("Bearer fixture-access", request.header("Authorization"))
             assertEquals("987654321", request.header("X-Goog-Pageid"))
             assertEquals("selected-visitor", request.header("X-Goog-Visitor-Id"))

@@ -257,10 +257,17 @@ class AccountServiceTest {
         assertEquals("accepted", (qualified.dispatch(owner, "history-update", sample) as HistoryUpdateResult).status)
         assertEquals(brand.id, transport.historyIdentity)
         assertEquals(listOf(brand.id to (0L to 5000L)), transport.historyReports)
+        assertTrue((qualified.dispatch(owner, "history", jsonObject("historyBinding" to binding)) as Page).items.isNotEmpty())
+        assertEquals(409, assertFailsWith<EngineException> {
+            qualified.dispatch(other, "history", jsonObject("historyBinding" to binding))
+        }.status)
         val revoked = qualified.dispatch(owner, "history-consent", jsonObject("enabled" to false)) as HistoryConsentResult
         assertFalse(revoked.historyConsent)
         val newBinding = assertNotNull(revoked.historyBinding)
         assertNotEquals(binding, newBinding)
+        assertEquals(409, assertFailsWith<EngineException> {
+            qualified.dispatch(owner, "history", jsonObject("historyBinding" to binding))
+        }.status)
         assertEquals(403, assertFailsWith<EngineException> { qualified.dispatch(owner, "history-update", sample) }.status)
         assertEquals(409, assertFailsWith<EngineException> {
             qualified.dispatch(owner, "history-consent", jsonObject("enabled" to true, "historyBinding" to binding))

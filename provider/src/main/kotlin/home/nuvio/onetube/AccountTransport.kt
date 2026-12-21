@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.liskovsoft.googlecommon.common.helpers.DefaultHeaders
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -141,8 +142,13 @@ internal class GoogleTVAccountTransport(
             throw EngineException(403, "history_google_denied")
         if (identity.channelPageId == null && identity.id != "yt-primary:subject_${tokens.subject}")
             throw EngineException(403, "history_google_denied")
+        // One's player request uses the selected TV player client, while its
+        // TrackingApi uses the shared app headers. Keep those request roles
+        // consistent with the existing engine rather than conflating them.
+        val userAgent = if (target.path == "/youtubei/v1/player") HistoryProtocol.DOWNGRADED_USER_AGENT
+            else DefaultHeaders.APP_USER_AGENT
         val builder = Request.Builder().url(url).header("Authorization", "Bearer ${tokens.access}")
-            .header("User-Agent", HistoryProtocol.DOWNGRADED_USER_AGENT)
+            .header("User-Agent", userAgent)
             .header("Referer", "https://www.youtube.com/tv")
         identity.channelPageId?.let { builder.header("X-Goog-Pageid", it) }
         visitorData?.takeIf { printableToken(it, 4096) }?.let { builder.header("X-Goog-Visitor-Id", it) }
