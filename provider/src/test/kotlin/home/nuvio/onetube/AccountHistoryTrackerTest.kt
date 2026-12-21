@@ -62,7 +62,9 @@ class AccountHistoryTrackerTest {
         tick(5000)
         // A real final interval is reported exactly, without crediting the
         // remaining unwatched tail or setting a synthetic final flag.
-        assertEquals("closed", update(handle, 9, 100_015_000, "ended").status)
+        val final = update(handle, 9, 100_015_000, "ended")
+        assertEquals("closed", final.status)
+        assertTrue(final.accepted)
         assertEquals(listOf(1000L to 6000L, 150_000_000L to 150_005_000L,
             100_005_000L to 100_010_000L, 100_010_000L to 100_015_000L), operations.ranges)
         assertEquals(1, operations.begins.size)

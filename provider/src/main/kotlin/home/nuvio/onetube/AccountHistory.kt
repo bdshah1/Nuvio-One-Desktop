@@ -55,7 +55,7 @@ internal interface HistoryOperations {
 internal data class HistoryStartResult(val status: String, val handle: String? = null,
                                        val expiresAt: Long? = null, val nextSequence: Long? = null)
 internal data class HistoryUpdateResult(val status: String, val nextSequence: Long? = null,
-                                        val reason: String? = null)
+                                        val reason: String? = null, val accepted: Boolean = false)
 
 /**
  * A grant owns its tracker. All requests arrive under the verified profile's existing
@@ -209,7 +209,7 @@ internal class AccountHistoryTracker(
             }
             return close(session, "history_update_unverified")
         }
-        return if (state == "ended") close(session, null) else HistoryUpdateResult("accepted", session.nextSequence)
+        return if (state == "ended") close(session, null, accepted = true) else HistoryUpdateResult("accepted", session.nextSequence)
     }
 
     fun stop(args: JsonObject): HistoryUpdateResult {
@@ -238,9 +238,9 @@ internal class AccountHistoryTracker(
         sessions.entries.removeIf { (_, value) -> value.expiresAt <= now || receipt - value.receiptMs > 90_000L }
     }
 
-    private fun close(session: Session, reason: String?): HistoryUpdateResult {
+    private fun close(session: Session, reason: String?, accepted: Boolean = false): HistoryUpdateResult {
         sessions.remove(session.handle)
-        return HistoryUpdateResult("closed", session.nextSequence, reason)
+        return HistoryUpdateResult("closed", session.nextSequence, reason, accepted)
     }
 
     private fun consent(args: JsonObject) = args.get("consent")?.takeIf {
