@@ -262,6 +262,13 @@ class Controller:
                         if session.advancing or (m and m.content_id == session.url and m.player_state in ("PLAYING", "PAUSED")):
                             session.touched = time.monotonic()
                         if session.voice_owned:
+                            if (session.loaded and not session.disconnect_pending and m
+                                    and m.player_state == "IDLE" and m.idle_reason in ("CANCELLED", "INTERRUPTED")):
+                                try:
+                                    self.stop(session)
+                                except media.ServiceError:
+                                    pass
+                                continue
                             if m and self.owns_media(session, m.content_id) and m.player_state == "PAUSED":
                                 session.voice_paused_at = session.voice_paused_at or time.monotonic()
                                 if not session.disconnect_pending and time.monotonic() - session.voice_paused_at >= 1800:

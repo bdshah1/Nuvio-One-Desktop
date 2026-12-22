@@ -1,5 +1,6 @@
 """Scoped, asynchronous Home Assistant voice presets for the existing Cast controller."""
 from dataclasses import dataclass, field
+from collections import deque
 import hashlib
 import hmac
 import http.client
@@ -130,6 +131,7 @@ class Voice:
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(2)
         self.jobs, self.requests = {}, {}
+        self.attempts = deque()
 
     def resolve(self, token):
         preset = self.authority(token)
@@ -159,13 +161,20 @@ class Voice:
             return False
         status = session.cast.media_controller.status if session.cast else None
         return bool(status and self.controller.owns_media(session, status.content_id)
-                    and status.player_state in ("PLAYING", "PAUSED"))
+                    and status.player_state in ("PLAYING", "PAUSED", "BUFFERING"))
 
     def submit(self, authorization, body):
         token = token_for(authorization)
         if not isinstance(body, dict) or set(body) != {"requestId"}:
             raise fail(400, "invalid_voice_request")
         request = uuid_for(body["requestId"])
+        with self.lock:
+            now = self.clock()
+            while self.attempts and now - self.attempts[0] >= 60:
+                self.attempts.popleft()
+            if len(self.attempts) >= 30:
+                raise fail(429, "voice_busy")
+            self.attempts.append(now)
         preset = self.resolve(token)
         digest = hashlib.sha256(token.encode("ascii")).digest()
         with self.lock:
@@ -178,9 +187,9 @@ class Voice:
             if len(self.requests) >= MAX_REQUESTS:
                 raise fail(429, "voice_busy")
             for job in self.jobs.values():
+                recent_failure = job.state != "playing" and self.clock() - job.updated <= DEDUPE_SECONDS
                 if (job.preset == preset and hmac.compare_digest(job.digest, digest)
-                        and (job.state == "starting" or self.clock() - job.updated <= DEDUPE_SECONDS
-                             or self.still_playing(job))):
+                        and (job.state == "starting" or recent_failure or self.still_playing(job))):
                     self.requests[request] = job
                     return job.snapshot()
             if len(self.jobs) >= MAX_JOBS or not self.slots.acquire(blocking=False):

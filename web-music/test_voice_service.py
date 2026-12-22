@@ -40,6 +40,7 @@ class VoiceTests(unittest.TestCase):
         return PRESET
 
     def playing(self, url, *_args, **_kwargs):
+        self.devices.app_running = True
         self.devices.receiver.status.app_id = "CC1AD845"
         self.devices.media.status.content_id = url
         self.devices.media.status.player_state = "PLAYING"
@@ -173,6 +174,16 @@ class VoiceTests(unittest.TestCase):
         self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
         self.release.assert_called_once()
         self.assertFalse(self.controller.sessions)
+
+    def test_new_request_after_confirmed_stop_can_start_again(self):
+        first = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(first)["state"], "playing")
+        self.controller.stop(next(iter(self.controller.sessions.values())))
+        self.source.return_value = Source(MIME_HLS, entry="audio.m3u8", release=self.release)
+        second = self.voice.submit(AUTH, self.body())
+        self.assertNotEqual(first["jobId"], second["jobId"])
+        self.assertEqual(self.terminal(second)["state"], "playing")
+        self.assertEqual(self.devices.media.play_media.call_count, 2)
 
     def test_stale_job_after_restart_is_terminal(self):
         self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + str(uuid.uuid4()))[0], 404)
