@@ -28,7 +28,7 @@ Enable only behind an authenticated LAN ingress that overwrites
 `X-Nuvio-Cast-LAN` after verifying the direct sender network. The public
 Web listener on 8080 rejects Cast control and receiver media paths.
 Route the exact same-origin control prefix only from the qualified LAN router
-to the Web overlay's dedicated 8082 listener. The 8081 listener handles
+to the Web overlay's dedicated 8084 listener. The 8083 listener handles
 receiver media only. Keep both outside the public tunnel. Mount the same random 64-character lowercase hex
 marker as a protected secret on the controller and trusted ingress.
 

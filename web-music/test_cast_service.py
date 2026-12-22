@@ -127,11 +127,15 @@ class CastTests(unittest.TestCase):
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
         session = self.controller.owned(data["id"], OWNER)
         self.controller.authorize_external("/iptv/cast/access/id/secret/part.ts")
+        headers = {"X-Forwarded-Uri": "/iptv/cast/access/id/secret/part.ts"}
+        self.assertEqual(self.request("GET", "/cast/internal/authorize", **headers)[0], 200)
+        self.assertEqual(self.request("OPTIONS", "/cast/internal/authorize", **headers)[0], 204)
         for bad in ("/iptv/cast/access/id/other/part.ts", "/iptv/cast/access/id/secret/../part.ts",
                     "/iptv/cast/access/id/secret/part.ts?x=1"):
             with self.assertRaises(ServiceError):
                 self.controller.authorize_external(bad)
         self.controller.release(session)
+        self.assertEqual(self.request("OPTIONS", "/cast/internal/authorize", **headers)[0], 403)
         with self.assertRaises(ServiceError):
             self.controller.authorize_external("/iptv/cast/access/id/secret/part.ts")
 

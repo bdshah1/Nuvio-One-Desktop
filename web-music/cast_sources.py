@@ -27,7 +27,7 @@ def owner_call(path, headers, fields, hint=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     request_headers = {"Content-Type": "application/json", "Authorization": headers.get("Authorization", ""), "apikey": headers.get("apikey", "")}
     if hint: request_headers["X-Nuvio-Relay"] = hint
-    request = urllib.request.Request("http://web:8080" + path, data=json.dumps(fields).encode(), headers=request_headers, method="POST")
+    request = urllib.request.Request("http://web:8084" + path, data=json.dumps(fields).encode(), headers=request_headers, method="POST")
     try:
         with opener.open(request, timeout=8) as response:
             body = response.read(4097)

@@ -523,7 +523,13 @@ class Handler(media.Handler):
             return
         if self.path == "/cast/internal/authorize":
             controller.authorize_external(self.headers.get("X-Forwarded-Uri", ""))
-            self.reply_json(200, {"ok": True});return
+            if self.command == "OPTIONS":
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.reply_json(200, {"ok": True})
+            return
         match = MEDIA_PATH.fullmatch(self.path)
         if not match: raise fault(404, "not_found")
         session = controller.receiver_session(match.group(1), match.group(2))
