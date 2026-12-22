@@ -1,4 +1,4 @@
-"""Download one authorized, finite YouTube recording with the pinned yt-dlp."""
+"""Download one available, finite YouTube recording with the pinned yt-dlp."""
 import copy
 import json
 import math
@@ -17,7 +17,7 @@ from resolve import QuietLogger
 SOURCE_NAME = re.compile(r"source\.[A-Za-z0-9_-]{1,64}\.(mp4|m4a|webm|mkv|ts|aac|opus)")
 
 
-def authorize(info, video_id, allowlisted):
+def validate_source(info, video_id):
     if not isinstance(info, dict) or info.get("id") != video_id or info.get("_type", "video") != "video":
         raise ServiceError(422, "invalid_media_reference")
     duration = info.get("duration")
@@ -27,9 +27,8 @@ def authorize(info, video_id, allowlisted):
         live = False
     if live_status not in (None, "not_live", "was_live") or live is not False or type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 14400:
         raise ServiceError(422, "finite_media_required")
-    license_name = info.get("license")
-    if not allowlisted and not (isinstance(license_name, str) and license_name.strip().lower().startswith("creative commons attribution")):
-        raise ServiceError(403, "offline_source_not_authorized")
+    if info.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
+        raise ServiceError(403, "youtube_source_unavailable")
     return float(duration)
 
 
@@ -101,7 +100,7 @@ def download_error(error):
         return ServiceError(503, "youtube_download_unavailable")
     return ServiceError(422, "youtube_source_unavailable")
 
-def fetch(video_id, kind, height, directory, limit, allowlisted):
+def fetch(video_id, kind, height, directory, limit):
     if not VIDEO_ID.fullmatch(video_id) or kind not in ("music", "onetube") or height not in (480, 720, 1080) or limit <= 0:
         raise ServiceError(400, "invalid_media_request")
     output = directory / "source.%(format_id)s.%(ext)s"
@@ -118,10 +117,10 @@ def fetch(video_id, kind, height, directory, limit, allowlisted):
     }
     with yt_dlp.YoutubeDL(options) as downloader:
         downloader.format_selector = separate_selector(downloader.format_selector, limit)
-        # Extract once without downloading media, then authorize the exact
-        # result before yt-dlp starts any media transfer.
+        # Extract once and validate the exact, accessible recording before
+        # yt-dlp starts any media transfer.
         info = downloader.extract_info("https://www.youtube.com/watch?v=" + video_id, download=False, process=False)
-        duration = authorize(info, video_id, allowlisted)
+        duration = validate_source(info, video_id)
         info["formats"] = supported_formats(info.get("formats", []))
         if not info["formats"]:
             raise ServiceError(422, "no_compatible_rendition")
@@ -148,12 +147,12 @@ def fetch(video_id, kind, height, directory, limit, allowlisted):
 
 def main(args):
     try:
-        video_id, kind, height, directory, limit, allowlisted = args
+        video_id, kind, height, directory, limit = args
         limit = int(limit)
         if os.name == "posix":
             import resource
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit + 1024 * 1024, limit + 1024 * 1024))
-        result = fetch(video_id, kind, int(height), Path(directory), limit, allowlisted == "1")
+        result = fetch(video_id, kind, int(height), Path(directory), limit)
     except ServiceError as error:
         result = {"error": error.code, "status": error.status}
     except yt_dlp.utils.DownloadError as error:

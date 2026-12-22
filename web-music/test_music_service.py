@@ -17,7 +17,7 @@ from catalog import Artwork,Catalog
 from media_service import ServiceError,Upstream,PREFIX as MEDIA_PREFIX,MIME_HLS
 from music_service import DownloadService,LocalLibrary,MusicService,select_hls,run_probe,server
 from spotify_import import import_tracks,match_score,metadata_worker,spotdl_tracks,spotify_url
-from youtube_download import authorize,fetch,supported_formats,separate_selector,download_error
+from youtube_download import validate_source,fetch,supported_formats,separate_selector,download_error
 
 class CatalogFixture:
     def search(self,query,filter=None,limit=25):
@@ -128,15 +128,17 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(select_hls(data,'music','standard'),(360,'/small.m3u8','/audio.m3u8'))
         self.assertEqual(select_hls(data,'onetube','720'),(720,'/large.m3u8','/audio.m3u8'))
 
-    def test_offline_permissions(self):
+    def test_offline_availability(self):
         video="abcdefghijk"
-        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License"}
-        with self.assertRaises(ServiceError) as error:authorize(info,video,False)
-        self.assertEqual(error.exception.status,403)
-        self.assertEqual(authorize(info,video,True),10)
-        self.assertEqual(authorize({**info,"license":"Creative Commons Attribution"},video,False),10)
+        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","availability":"public"}
+        self.assertEqual(validate_source(info,video),10)
+        self.assertEqual(validate_source({**info,"license":"Creative Commons Attribution"},video),10)
+        self.assertEqual(validate_source({**info,"license":None,"availability":"unlisted"},video),10)
+        for availability in ("private","premium_only","subscriber_only","needs_auth"):
+            with self.assertRaises(ServiceError) as error:validate_source({**info,"availability":availability},video)
+            self.assertEqual(error.exception.status,403)
         for changed in ({"id":"otherVideo1"},{"is_live":True},{"duration":0},{"duration":float("inf")}):
-            with self.assertRaises(ServiceError):authorize({**info,**changed},video,True)
+            with self.assertRaises(ServiceError):validate_source({**info,**changed},video)
         with tempfile.TemporaryDirectory() as tmp:
             service=DownloadService(Path(tmp)/'jobs',LocalLibrary())
             try:
@@ -145,28 +147,33 @@ class MusicTests(unittest.TestCase):
                 self.assertEqual(error.exception.status,400)
             finally:service.closed.set()
 
-    def test_ytdlp_download_authorizes_before_transfer(self):
+    def test_ytdlp_download_accepts_standard_license_video_and_audio(self):
         video="abcdefghijk"
         valid={"format_id":"140","url":"https://rr1.googlevideo.com/videoplayback?fixture=1","protocol":"https"}
         denied={"format_id":"invalid","url":"http://127.0.0.1/file","protocol":"http"}
-        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","formats":[valid,denied]}
+        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","availability":"public","formats":[valid,denied]}
         with tempfile.TemporaryDirectory() as tmp, patch("youtube_download.yt_dlp.YoutubeDL") as ydl:
-            path=Path(tmp);client=ydl.return_value.__enter__.return_value
-            client.extract_info.side_effect=lambda *args,**kwargs:{**info}
-            with self.assertRaises(ServiceError) as error:fetch(video,"music",480,path,10000,False)
+            base=Path(tmp);client=ydl.return_value.__enter__.return_value
+            client.extract_info.side_effect=lambda *args,**kwargs:{**info,"availability":"private"}
+            with self.assertRaises(ServiceError) as error:fetch(video,"music",480,base,10000)
             self.assertEqual(error.exception.status,403)
             client.process_ie_result.assert_not_called()
-            def download(value,download):
-                self.assertEqual(value["formats"],[valid]);self.assertTrue(download)
-                (path/"source.140.m4a").write_bytes(b"fixture")
-            client.process_ie_result.side_effect=download
-            result=fetch(video,"music",480,path,10000,True)
-            self.assertEqual(result,{"filenames":["source.140.m4a"],"duration":10})
-            client.extract_info.assert_called_with("https://www.youtube.com/watch?v="+video,download=False,process=False)
+            client.extract_info.side_effect=lambda *args,**kwargs:{**info}
+            for kind in ("music","onetube"):
+                path=base/kind;path.mkdir()
+                def download(value,download):
+                    self.assertEqual(value["formats"],[valid]);self.assertTrue(download)
+                    (path/"source.140.m4a").write_bytes(b"audio fixture")
+                    if kind=="onetube":(path/"source.135.mp4").write_bytes(b"video fixture")
+                client.process_ie_result.side_effect=download
+                result=fetch(video,kind,480,path,10000)
+                self.assertEqual(result["filenames"],["source.140.m4a"] if kind=="music" else ["source.135.mp4","source.140.m4a"])
+                self.assertEqual(result["duration"],10)
+                client.extract_info.assert_called_with("https://www.youtube.com/watch?v="+video,download=False,process=False)
+                options=ydl.call_args.args[0]
+                self.assertTrue(options["noplaylist"]);self.assertEqual(options["allowed_extractors"],["youtube"])
+                self.assertIn("ba[protocol=https]",options["format"])
             self.assertEqual(supported_formats([valid,{**valid,"has_drm":True},denied]),[valid])
-            options=ydl.call_args.args[0]
-            self.assertTrue(options["noplaylist"]);self.assertEqual(options["allowed_extractors"],["youtube"])
-            self.assertIn("ba[protocol=https]",options["format"])
 
     def test_ytdlp_falls_back_to_native_hls_after_direct_download_error(self):
         from yt_dlp.utils import DownloadError
@@ -183,7 +190,7 @@ class MusicTests(unittest.TestCase):
                 self.assertEqual(value["formats"],[hls]);self.assertFalse((path/"source.140.m4a.part").exists())
                 (path/"source.140.m4a").write_bytes(b"fixture")
             client.process_ie_result.side_effect=download
-            result=fetch(video,"music",480,path,10000,True)
+            result=fetch(video,"music",480,path,10000)
             self.assertEqual(result["filenames"],["source.140.m4a"])
             self.assertEqual(client.extract_info.call_count,1)
             self.assertEqual(client.process_ie_result.call_count,2)
