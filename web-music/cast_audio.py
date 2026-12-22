@@ -1,9 +1,10 @@
-"""Adapt finite clear fMP4 audio to the AAC/TS format used by Cast speakers.
+"""Adapt finite clear fMP4 or packed AAC audio to the AAC/TS Cast format.
 
 Fetch one already-authorized fragment at a time. FFmpeg performs a stream copy,
 with no downloaded track or disk staging. The original browser HLS is unchanged.
 """
 from collections import OrderedDict
+import math
 import re
 import subprocess
 import threading
@@ -16,9 +17,10 @@ MAX_CACHE = 4 * 1024 * 1024
 
 
 class AudioTransport:
-    def __init__(self, manifest, read, prefix, ffmpeg):
+    def __init__(self, manifest, read, prefix, ffmpeg, packed=False):
         self.read = read
         self.ffmpeg = ffmpeg
+        self.packed = packed
         self.segments = []
         self.lock = threading.Lock()
         self.cache = OrderedDict()
@@ -27,19 +29,30 @@ class AudioTransport:
         if "#EXT-X-ENDLIST" not in lines:
             raise media.ServiceError(422, "cast_audio_format")
         init = None
+        offset = 0.0
+        duration = None
         output = []
         for line in lines:
             if line.startswith("#EXT-X-MAP:"):
                 attrs = media.attributes(line)
-                if set(attrs) != {"URI"}:
+                if packed or set(attrs) != {"URI"}:
                     raise media.ServiceError(422, "cast_audio_format")
                 init = self.child(attrs["URI"], prefix)
+            elif packed and line.startswith("#EXTINF:"):
+                try: duration=float(line.removeprefix("#EXTINF:").split(",",1)[0])
+                except ValueError: raise media.ServiceError(422,"cast_audio_format") from None
+                if not math.isfinite(duration) or duration<=0:
+                    raise media.ServiceError(422,"cast_audio_format")
+                output.append(line)
             elif line.startswith(("#EXT-X-BYTERANGE", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT")):
                 raise media.ServiceError(422, "cast_audio_format")
             elif line and not line.startswith("#"):
-                if init is None or len(self.segments) >= 10000:
+                if (not packed and init is None) or (packed and duration is None) or len(self.segments) >= 10000:
                     raise media.ServiceError(422, "cast_audio_format")
-                self.segments.append((init, self.child(line, prefix)))
+                self.segments.append((init, self.child(line, prefix), offset))
+                if packed:
+                    offset+=duration
+                    duration=None
                 output.append("audio-" + str(len(self.segments) - 1) + ".ts")
             elif line.startswith("#EXT-X-VERSION:"):
                 output.append("#EXT-X-VERSION:3")
@@ -68,14 +81,22 @@ class AudioTransport:
             if index in self.cache:
                 self.cache.move_to_end(index)
                 return self.cache[index]
-            init, data = self.segments[index]
+            init, data, offset = self.segments[index]
             try:
+                if self.packed:
+                    source=self.fragment(data)
+                    input_args=["-f","aac","-i","pipe:0"]
+                    timing=["-output_ts_offset",str(offset)]
+                else:
+                    source=self.fragment(init)+self.fragment(data)
+                    input_args=["-f","mp4","-copyts","-i","pipe:0"]
+                    timing=[]
                 result = subprocess.run(
                     [self.ffmpeg, "-v", "error", "-nostdin", "-protocol_whitelist", "pipe",
-                     "-f", "mp4", "-copyts", "-i", "pipe:0", "-map", "0:a:0",
+                     *input_args, "-map", "0:a:0",
                      "-c:a", "copy", "-muxdelay", "0", "-muxpreload", "0",
-                     "-f", "mpegts", "pipe:1"],
-                    input=self.fragment(init) + self.fragment(data), stdout=subprocess.PIPE,
+                     *timing,"-f", "mpegts", "pipe:1"],
+                    input=source, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, timeout=12, check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )

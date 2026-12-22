@@ -518,6 +518,33 @@ class CastTests(unittest.TestCase):
             source.release()
             call.assert_called_with("/iptv/cast/receiver",{}, {"action":"release","grant":grant},"r2")
 
+    def test_music_cast_detects_packed_aac_and_corrects_segment_mime(self):
+        from media_service import PREFIX
+        sid="a"*32
+        entry="b"*32+".m3u8"
+        child="c"*32+".ts"
+        prefix=f"{PREFIX}/session/{sid}/"
+        manifest=f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n#EXT-X-ENDLIST\n".encode()
+        packed=b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf1"+b"fixture"
+        session=SimpleNamespace(key=sid,owner=OWNER,cookie="cookie",get_master=lambda:b"master")
+        playback=SimpleNamespace(lock=threading.RLock(),prune=Mock(),clock=lambda:0,sessions={sid:session},media=Mock())
+        def read(_sid,name,_cookie,range_header):
+            if name==entry:
+                return Upstream(200,MIME_HLS,manifest)
+            assert name==child
+            if range_header:
+                return Upstream(206,"video/mp2t",packed[1:4],"bytes 1-3/19")
+            return Upstream(200,"video/mp2t",packed)
+        playback.media.side_effect=read
+        source=factory(SimpleNamespace(playback=playback),lambda *_:(480,"variant",prefix+entry))(OWNER,{"kind":"music","id":sid},{})
+        self.assertEqual(source.info,{"hlsSegmentFormat":"aac"})
+        receiver_prefix="/cast/media/fixture/"
+        self.assertIn((receiver_prefix+child).encode(),source.read(entry,None,receiver_prefix).body)
+        segment=source.read(child,None,receiver_prefix)
+        self.assertEqual((segment.content_type,segment.body),("audio/aac",packed))
+        partial=source.read(child,"bytes=1-3",receiver_prefix)
+        self.assertEqual((partial.status,partial.content_type,partial.body),(206,"audio/aac",packed[1:4]))
+
     def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})
         session=self.controller.owned(prepared["id"],OWNER)
@@ -608,6 +635,25 @@ class RangeTests(unittest.TestCase):
 
 
 class AudioTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("MUSIC_TEST_FFMPEG") and os.getenv("MUSIC_TEST_FFPROBE"), "FFmpeg fixture")
+    def test_real_packed_aac_fallback_preserves_segment_timeline(self):
+        ffmpeg=os.environ["MUSIC_TEST_FFMPEG"];ffprobe=os.environ["MUSIC_TEST_FFPROBE"]
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work)
+            sample=subprocess.check_output([ffmpeg,"-v","error","-f","lavfi","-i","anullsrc=r=48000:cl=stereo",
+                                            "-t","2","-c:a","aac","-f","adts","pipe:1"],timeout=20)
+            sample=b"ID3\x03\x00\x00\x00\x00\x00\x00"+sample
+            manifest=b"#EXTM3U\n#EXTINF:2,\n/fixture/a.ts\n#EXTINF:2,\n/fixture/b.ts\n#EXT-X-ENDLIST\n"
+            transport=AudioTransport(manifest,lambda *_: Upstream(200,"audio/aac",sample),"/fixture/",ffmpeg,packed=True)
+            for index in (1,0):
+                data=transport.response(f"audio-{index}.ts",None,"/cast/").body
+                self.assertEqual(data[0],0x47)
+                target=root/f"packed-{index}.ts";target.write_bytes(data)
+                result=json.loads(subprocess.check_output([ffprobe,"-v","error","-show_streams","-of","json",str(target)],timeout=10))
+                stream=result["streams"][0]
+                self.assertEqual(stream["codec_name"],"aac")
+                self.assertAlmostEqual(float(stream["start_time"]),index*2,delta=.15)
+
     @unittest.skipUnless(os.getenv("MUSIC_TEST_FFMPEG") and os.getenv("MUSIC_TEST_FFPROBE"), "FFmpeg fixture")
     def test_real_fmp4_aac_to_ts_and_seek(self):
         ffmpeg = os.environ["MUSIC_TEST_FFMPEG"]

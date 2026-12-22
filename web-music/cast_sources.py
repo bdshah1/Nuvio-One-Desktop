@@ -150,6 +150,17 @@ def factory(service, select_hls):
         if manifest.content_type!=media.MIME_HLS:
             raise fault(422,"cast_source_unavailable")
         fragmented = b"#EXT-X-MAP:" in manifest.body
+        audio_format="fmp4" if fragmented else "ts"
+        if audio and not fragmented:
+            first=next((line for line in manifest.body.decode().splitlines() if line and not line.startswith("#")),None)
+            if not first or not first.startswith(original_prefix):
+                raise fault(422,"cast_source_unavailable")
+            sample=original_read(first.removeprefix(original_prefix),None)
+            if sample.status!=200 or not sample.body:raise fault(502,"cast_source_unavailable")
+            audio_format=media.packed_audio_format(sample.body[:8192])
+        info={"hlsSegmentFormat":audio_format}
+        if not audio:
+            info["hlsVideoSegmentFormat"]="fmp4" if fragmented else "mpeg2_ts"
         def close():
             if owned:
                 playback.close(sid, session.video_id, owner)
@@ -161,16 +172,18 @@ def factory(service, select_hls):
                 playback.close(next_session.key, video, owner)
                 raise
         def fallback():
-            transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg)
+            transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg,packed=audio_format=="aac")
             return Source("application/vnd.apple.mpegurl",entry="audio.m3u8",read=transport.response,
-                          release=close if owned else None, next_music=next_music)
+                          info={"hlsSegmentFormat":"ts"},release=close if owned else None, next_music=next_music)
         def read(child,range_header,receiver_prefix):
             response=manifest if child==entry and range_header is None else original_read(child,range_header)
             if response.content_type==media.MIME_HLS:
                 response=replace(response,body=response.body.replace(f"{media.PREFIX}/session/{sid}/".encode(),receiver_prefix.encode()))
+            elif audio_format=="aac" and response.content_type in ("video/mp2t","audio/mp2t"):
+                response=replace(response,content_type="audio/aac")
             return response
         return Source("application/vnd.apple.mpegurl",entry=entry,read=read,
-                      info={"hlsSegmentFormat":"fmp4"} if fragmented else {},
-                      fallback=fallback if fragmented else None, release=close if owned else None,
+                      info=info,
+                      fallback=fallback if audio_format in ("fmp4","aac") else None, release=close if owned else None,
                       next_music=next_music)
     return source_for

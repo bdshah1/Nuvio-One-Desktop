@@ -551,6 +551,7 @@ class Controller:
             except Exception:
                 session.source, session.url = prior, previous_url
                 raise
+            self.record(session,"audio_format_fallback")
             return True
         except Exception:
             return False
