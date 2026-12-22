@@ -32,6 +32,9 @@ RECEIVER_STARTUP_SECONDS = 25
 NETWORK_STARTUP_SECONDS = 60
 MAX_SECONDS = 8 * 3600
 MAX_MUSIC_SECONDS = 48 * 3600
+RADIO_REFILL_AT = 6
+RADIO_WAIT_SECONDS = 120
+RADIO_TRACK_LIMIT = 2000
 CLIENT_EVENTS = frozenset(("system_enabled", "system_disabled", "system_audio_paused", "system_audio_playing",
     "system_pause_suppressed", "system_resume_suppressed", "system_action", "system_recovery_attempt", "system_recovery_failed",
     "foreground_restored", "status_retry"))
@@ -133,6 +136,39 @@ class Source:
 
 
 @dataclass
+class Radio:
+    title: str
+    seeds: list
+    recent: list
+    tracks: list
+    pending: bool = False
+    retry_at: float = 0
+    failures: int = 0
+    ready: list = field(default_factory=list)
+    waiting_since: float = 0
+    skipped_through: int = -1
+    append_failures: int = 0
+    append_retry_at: float = 0
+    advance_failures: int = 0
+    advance_retry_at: float = 0
+    consecutive_skips: int = 0
+
+
+def radio_station(value, queue):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise fault(400, "invalid_radio_request")
+    title, seeds, recent = value.get("title"), value.get("seedIds"), value.get("recentIds", [])
+    if (not isinstance(title,str) or not 1<=len(title)<=120 or not isinstance(seeds,list) or not 1<=len(seeds)<=3
+            or not isinstance(recent,list) or len(recent)>100
+            or any(not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) for video in [*seeds,*recent])):
+        raise fault(400,"invalid_radio_request")
+    first=music_queue_items([value.get("current")],1)
+    return Radio(title,list(dict.fromkeys(seeds)),recent,[*first,*queue])
+
+
+@dataclass
 class Session:
     owner: tuple
     device: str
@@ -181,6 +217,7 @@ class Session:
     max_lifetime: float = MAX_SECONDS
     voice_owned: bool = False
     voice_paused_at: float = 0
+    radio: Radio | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -204,11 +241,12 @@ class Session:
 
 
 class Controller:
-    def __init__(self, base, devices, owner_verifier, source_for):
+    def __init__(self, base, devices, owner_verifier, source_for, radio_tracks=None):
         parsed = urlsplit(base)
         if parsed.scheme != "http" or not private_host(parsed.hostname) or not parsed.port or parsed.path or parsed.query or parsed.fragment or parsed.username:
             raise ValueError("Cast media base must be a private LAN IP and port")
         self.base, self.devices, self.verify, self.source_for = base, devices, owner_verifier, source_for
+        self.radio_tracks = radio_tracks
         self.sessions = {}
         self.reservations = {}
         self.lock = threading.RLock()
@@ -287,6 +325,8 @@ class Controller:
                                 self.stop(session)
                                 continue
                             current=self.status(session, touch=False)
+                            if session.radio and current["state"] in ("playing","paused","loading"):
+                                self.schedule_radio(session)
                             if current["state"] in ("finished", "disconnected") and time.monotonic()-session.touched>=15 and not session.disconnect_pending:
                                 self.stop(session)
                                 continue
@@ -361,6 +401,9 @@ class Controller:
         kind, identifier = descriptor.get("kind"), descriptor.get("id")
         if not isinstance(kind, str):
             raise fault(400, "invalid_cast_source")
+        radio=radio_station(descriptor.get("radio"),queue)
+        if radio and (kind!="music" or not self.radio_tracks):
+            raise fault(400,"invalid_radio_request")
         source_key = (kind, identifier) if kind != "local" and isinstance(identifier, str) else None
         with self.lock:
             if (self.stopped.is_set() or len(self.sessions) + len(self.reservations) >= MAX_SESSIONS
@@ -400,8 +443,10 @@ class Controller:
             else:
                 prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
-            session = Session(owner, device, title, source, source_key=source_key, kind=kind)
-            if source.online_queue:
+            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio)
+            if radio and not source.next_music:
+                raise fault(422,"cast_source_unavailable")
+            if radio or source.online_queue:
                 session.max_lifetime=MAX_MUSIC_SECONDS
             elif source.native_items:
                 session.max_lifetime=max(MAX_SECONDS,min(MAX_MUSIC_SECONDS,sum(item[3] for item in source.native_items)+3600))
@@ -572,19 +617,22 @@ class Controller:
         if not accepted[0][0]:raise fault(503,"cast_load_failed")
         return accepted[0][1]
 
-    def append_music(self,session,data):
+    def append_music(self,session,data,station=False):
         tracks=music_queue_items(data.get("queue"),40)
         expected=data.get("expectedLength")
         if not tracks or type(expected) is not int:raise fault(400,"invalid_cast_queue")
         with session.lock:
             queue=session.source.online_queue
-            if not queue or session.closed or not session.loaded:raise fault(409,"cast_not_owned")
+            if not queue or session.closed or not session.loaded or (session.radio and not station):
+                raise fault(409,"cast_not_owned")
             count=len(queue.tracks)
             if 1<=expected<count and expected+len(tracks)==count and queue.tracks[expected:]==tracks:
                 return {"queueLength":count}
             if expected!=count or count+len(tracks)>MAX_QUEUE+1:raise fault(409,"invalid_cast_queue")
             status=self.update_native_queue(session)
-            if not status or status.content_id!=session.url or getattr(status,"media_session_id",None) is None:raise fault(409,"cast_not_owned")
+            if (not status or status.content_id!=session.url or getattr(status,"media_session_id",None) is None
+                    or (station and status.player_state not in ("PLAYING","PAUSED","BUFFERING"))):
+                raise fault(409,"cast_not_owned")
             queue.append(tracks);session.source.native_items=queue.items()
             try:
                 message={"type":"QUEUE_INSERT","mediaSessionId":status.media_session_id,"items":self.native_queue_items(session,count)}
@@ -600,6 +648,104 @@ class Controller:
             except Exception:
                 queue.truncate(count);session.source.native_items=queue.items();raise
             return {"queueLength":len(queue.tracks)}
+
+    def schedule_radio(self,session):
+        station=session.radio
+        if not station or not session.loaded or session.closed or session.disconnect_pending or station.pending:
+            return
+        if station.ready:
+            if session.source.online_queue and station.append_failures<3 and time.monotonic()>=station.append_retry_at:
+                station.pending=True
+                def retry_append():
+                    with session.lock:
+                        station.pending=False
+                        if not session.closed and not session.disconnect_pending and station.ready:
+                            self.publish_radio_tracks(session,station.ready)
+                threading.Thread(target=retry_append,daemon=True).start()
+            return
+        if (len(station.tracks)-max(session.queue_offset,station.skipped_through)-1>RADIO_REFILL_AT
+                or len(station.tracks)>=RADIO_TRACK_LIMIT or time.monotonic()<station.retry_at or station.consecutive_skips>=5):
+            return
+        station.pending=True
+        history=[*station.recent,*(track["video"] for track in station.tracks)]
+        # Recommendation pools can be finite. Keep the original station seeds,
+        # then vary one seed and relax older repeats if a pool is exhausted.
+        failures=station.failures
+        seeds=station.seeds if failures<1 else list(dict.fromkeys([*station.seeds[:2],history[-1]]))
+        exclude=list(dict.fromkeys(history[-(60 if failures<2 else 20):]))
+        existing={*exclude,*(track["video"] for track in station.tracks[session.queue_offset:])}
+        def generate():
+            tracks=[]
+            try:
+                candidates=self.radio_tracks(seeds,exclude)
+                for track in music_queue_items(candidates,40):
+                    if track["video"] not in existing:
+                        existing.add(track["video"]);tracks.append(track)
+            except Exception:
+                pass
+            with session.lock:
+                station.pending=False
+                if session.closed or session.disconnect_pending:
+                    return
+                if not tracks:
+                    station.failures+=1
+                    station.retry_at=time.monotonic()+min(30,2**min(station.failures,5))
+                    self.record(session,"radio_refill_retry",attempt=station.failures)
+                    return
+                tracks=tracks[:RADIO_TRACK_LIMIT-len(station.tracks)]
+                station.failures=0
+                self.publish_radio_tracks(session,tracks)
+        threading.Thread(target=generate,daemon=True).start()
+
+    def publish_radio_tracks(self,session,tracks):
+        station=session.radio
+        if session.source.online_queue:
+            try:
+                self.append_music(session,{"queue":tracks,"expectedLength":len(session.source.online_queue.tracks)},station=True)
+            except Exception:
+                # A temporary receiver transition is retried. A receiver that
+                # rejects repeated inserts retains a sequential continuation.
+                station.ready=tracks
+                station.append_failures+=1
+                station.append_retry_at=time.monotonic()+3
+                self.record(session,"radio_queue_append_deferred",tracks=len(tracks),attempt=station.append_failures)
+                return
+        else:
+            session.queue.extend((track["video"],track["title"]) for track in tracks)
+        station.tracks.extend(tracks)
+        station.ready=[]
+        station.append_failures=0
+        self.record(session,"radio_refilled",tracks=len(tracks))
+
+    def continue_radio(self,session,status):
+        station=session.radio
+        if not station or session.disconnect_pending or not session.wants_playback:
+            return False
+        # Natural queue exhaustion and media errors may be recovered only
+        # while the same receiver application and media remain ours.
+        if (not status or status.player_state!="IDLE" or status.idle_reason not in ("FINISHED","ERROR")
+                or (status.content_id and not self.owns_media(session,status.content_id))
+                or not session.receiver_app_session or getattr(session.cast.status,"session_id",None)!=session.receiver_app_session):
+            return False
+        if station.ready:
+            station.tracks.extend(station.ready);station.ready=[]
+        if session.advancing:
+            return True
+        now=time.monotonic()
+        if not station.waiting_since:
+            station.waiting_since=now
+        if now-station.waiting_since>=RADIO_WAIT_SECONDS or station.consecutive_skips>=5:
+            return False
+        if now<station.advance_retry_at:
+            return True
+        start=max(session.queue_offset,station.skipped_through)+1
+        if start<len(station.tracks):
+            session.queue=[(track["video"],track["title"]) for track in station.tracks[start:]]
+            return self.advance(session)
+        if len(station.tracks)>=RADIO_TRACK_LIMIT:
+            return False
+        self.schedule_radio(session)
+        return True
 
     def update_native_queue(self, session):
         status = session.cast.media_controller.status if session.cast else None
@@ -683,10 +829,11 @@ class Controller:
         except Exception:
             return self.retry_relay_movie(session,status)
 
-    def advance(self, session):
+    def advance(self, session, manual=False, target=None):
         if session.advancing or not session.queue:
             return session.advancing
         video, title = session.queue.pop(0)
+        next_offset=target if target is not None else max(session.queue_offset,session.radio.skipped_through if session.radio else -1)+1
         session.advancing = True
 
         def open_next():
@@ -698,7 +845,8 @@ class Controller:
                     if session.closed:
                         return
                     m = session.cast.media_controller.status
-                    if m.content_id not in (None, "", session.url) or m.player_state in ("PLAYING", "PAUSED"):
+                    if (m.content_id not in (None, "", session.url) or (not manual and m.player_state in ("PLAYING", "PAUSED"))
+                            or (session.radio and (session.disconnect_pending or getattr(session.cast.status,"session_id",None)!=session.receiver_app_session))):
                         session.queue.clear()
                         return
                     old = (session.source, session.receiver, session.url, session.title,
@@ -716,10 +864,31 @@ class Controller:
                          session.last_position, session.last_duration, session.loaded) = old
                         raise
                     prior, source = old[0], None
-                    session.queue_offset += 1
-            except Exception:
+                    session.queue_offset=next_offset
+                    if session.radio:
+                        session.radio.waiting_since=0
+                        session.radio.advance_failures=0
+                        session.radio.advance_retry_at=0
+                        session.radio.consecutive_skips=0
+                        if manual:session.radio.skipped_through=-1
+            except Exception as error:
                 with session.lock:
-                    session.queue.clear()
+                    if session.radio:
+                        station=session.radio
+                        station.advance_failures+=1
+                        station.waiting_since=station.waiting_since or time.monotonic()
+                        transient=not isinstance(error,media.ServiceError) or error.status in (429,503,504)
+                        if transient and station.advance_failures<=3:
+                            station.advance_retry_at=time.monotonic()+min(15,2**station.advance_failures)
+                            self.record(session,"radio_source_retry",attempt=station.advance_failures)
+                        else:
+                            station.skipped_through=next_offset
+                            station.advance_failures=0
+                            station.consecutive_skips+=1
+                            station.advance_retry_at=time.monotonic()+2
+                            self.record(session,"radio_skipped_unavailable",skippedOffset=next_offset)
+                    else:
+                        session.queue.clear()
             finally:
                 with session.lock:
                     session.advancing = False
@@ -753,6 +922,12 @@ class Controller:
             if session.source.online_queue:
                 upcoming=[index for index in session.preloaded_tracks if index>session.queue_offset]
                 if upcoming:result["preloadedOffset"]=min(upcoming)
+        if session.radio:
+            station=session.radio
+            offset=max(0,session.queue_offset-20)
+            result["radioQueue"]={"title":station.title,"seedIds":station.seeds,"offset":offset,
+                                  "tracks":station.tracks[offset:session.queue_offset+41]}
+            result["queueLength"]=len(station.tracks)
         if waiting:
             result["waitingForDevice"]=True
         volume = getattr(session.cast.status, "volume_level", None) if session.cast else None
@@ -782,9 +957,11 @@ class Controller:
                         if state=="loading" and session.file_waiting:return self.snapshot(session,"paused",session.last_position)
                         return self.snapshot(session, state, session.last_position)
                 if m and m.player_state == "IDLE" and m.idle_reason == "FINISHED" and session.queue_offset == len(session.source.native_items)-1:
+                    if self.continue_radio(session,m):return self.snapshot(session,"loading",session.last_position)
                     return self.snapshot(session, "finished", session.last_duration)
                 if (m and m.player_state=="IDLE" and m.idle_reason=="FINISHED" and session.uncertain_queue_length is not None
                         and session.queue_offset+1>=session.uncertain_queue_length and time.monotonic()-session.native_last_active>=8):
+                    if self.continue_radio(session,m):return self.snapshot(session,"loading",session.last_position)
                     return self.snapshot(session,"finished",session.last_duration)
                 if self.can_resume_file(session,m):
                     return self.snapshot(session,"paused",session.last_position)
@@ -802,6 +979,10 @@ class Controller:
                     session.cast.media_controller.queue_next()
                     self.record(session,"music_queue_skipped_unavailable")
                     return self.snapshot(session,"loading",session.last_position)
+                if (session.radio and m and m.player_state=="IDLE" and m.idle_reason in ("ERROR","FINISHED")
+                        and (session.queue_offset==len(session.source.native_items)-1 or time.monotonic()-session.native_last_active>=8)
+                        and self.continue_radio(session,m)):
+                    return self.snapshot(session,"loading",session.last_position)
                 recent = time.monotonic() - max(session.native_last_active, session.started_at) < session.startup_seconds
                 state = "loading" if recent and (not m or not m.content_id or m.content_id == session.url) else "disconnected"
                 return self.snapshot(session, state, session.last_position)
@@ -817,7 +998,7 @@ class Controller:
                     state="disconnected"
                 if session.loaded and m and not m.content_id and m.player_state == "IDLE" and m.idle_reason == "FINISHED":
                     state = "finished"
-                if state == "finished" and self.advance(session):
+                if state == "finished" and (self.continue_radio(session,m) if session.radio else self.advance(session)):
                     state = "loading"
                 if state == "disconnected" and self.retry_format(session, m):
                     state = "loading"
@@ -860,7 +1041,9 @@ class Controller:
                 session.last_position = position
             if math.isfinite(duration) and duration > 0:
                 session.last_duration = duration
-            if state == "finished" and self.advance(session):
+            if session.radio and (state=="finished" or (state=="disconnected" and m.idle_reason=="ERROR")):
+                if self.continue_radio(session,m):state="loading"
+            elif state == "finished" and self.advance(session):
                 state = "loading"
             return self.snapshot(session, state, session.last_duration if state == "finished" else session.last_position)
 
@@ -937,6 +1120,16 @@ class Controller:
                     session.queue_offset-=1
                     self.load_native_queue(session,0,m.status.player_state=="PLAYING")
                 else:m.queue_prev()
+            elif action in ("next","previous") and session.radio:
+                station=session.radio
+                target=session.queue_offset+(-1 if action=="previous" else 1)
+                if action=="next" and target>=len(station.tracks) and station.ready:
+                    station.tracks.extend(station.ready);station.ready=[]
+                if not 0<=target<len(station.tracks):
+                    self.schedule_radio(session)
+                    raise fault(409,"radio_waiting")
+                session.queue=[(track["video"],track["title"]) for track in station.tracks[target:]]
+                self.advance(session,manual=True,target=target)
             elif action == "volume" and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1:
                 session.cast.set_volume(value)
                 if value > 0 and getattr(session.cast.status, "volume_muted", False) is True:
@@ -1313,7 +1506,7 @@ def serve(controller, bind, port, ingress_key, voice=None):
     return server
 
 
-def configured(owner_verifier, source_for):
+def configured(owner_verifier, source_for, radio_tracks=None):
     base = os.environ.get("MUSIC_CAST_LAN_BASE", "")
     hosts = [host.strip() for host in os.environ.get("MUSIC_CAST_HOSTS", "").split(",") if host.strip()]
     secret_file = os.environ.get("MUSIC_CAST_INGRESS_KEY_FILE", "")
@@ -1334,7 +1527,7 @@ def configured(owner_verifier, source_for):
             raise fault(403, "cast_account_denied")
         return owner
 
-    controller = Controller(base, Devices(hosts, allowed), verify, source_for)
+    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks)
     voice = None
     if os.environ.get("MUSIC_VOICE_ENABLED") == "1":
         try:

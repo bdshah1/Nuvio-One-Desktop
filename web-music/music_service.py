@@ -397,6 +397,17 @@ class MusicService:
         self.playback=media.MediaService()
         self.catalog_slots=threading.BoundedSemaphore(2);self.art_slots=threading.BoundedSemaphore(4)
 
+    def radio_tracks(self,seeds,excluded):
+        # Recommendations are the same public guest catalog as the Radio UI.
+        # No browser token, cookie, or external recipient is needed after handoff.
+        if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
+        try:
+            page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded})
+            return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
+                     "duration":card.get("duration") or 0} for row in page["rows"] for card in row["items"]
+                    if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]
+        finally:self.catalog_slots.release()
+
 def cookie_value(headers):
     values=[v.split("=",1)[1].strip() for line in headers.get_all("Cookie",[]) for field in line.split(";") if (v:=field.strip()).startswith(COOKIE+"=")]
     return values[0] if len(values)==1 and re.fullmatch(r"[a-f0-9]{64}",values[0]) else None
@@ -530,7 +541,7 @@ def main():
     from cast_sources import factory as cast_source_factory
     cast=None
     try:
-        cast=configure_cast(service.owner_verifier,cast_source_factory(service,select_hls))
+        cast=configure_cast(service.owner_verifier,cast_source_factory(service,select_hls),service.radio_tracks)
     except Exception:
         # Cast is optional and must fail closed without interrupting Music.
         print("LAN Cast initialization failed",flush=True)

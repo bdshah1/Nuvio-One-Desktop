@@ -268,6 +268,28 @@ def factory(service, select_hls):
             playback.prune(playback.clock());session=playback.sessions.get(sid)
             if not session or session.owner!=owner:raise fault(403,"profile_unverified")
         upcoming=descriptor.get("queue",[])
+        radio=descriptor.get("radio")
+        if radio:
+            # A browser may explicitly close its own playback after handoff.
+            # Give the station a separately authorized relay-owned stream.
+            if radio["current"]["video"]!=session.video_id:
+                raise fault(403,"profile_unverified")
+            _,independent=playback.open(session.video_id,owner,profile=session.profile)
+            try:
+                initial=music_source(owner,independent,owned=True,force_ts=True)
+                if initial.info.get("hlsSegmentFormat")!="ts":raise fault(422,"cast_source_unavailable")
+                first={**radio["current"],"duration":initial.info.get("duration",0)}
+                queue=OnlineMusicQueue(first,upcoming,initial)
+                return Source(media.MIME_HLS,entry=queue.entry(0),read=queue.read,info={"hlsSegmentFormat":"ts"},
+                              native_items=queue.items(),release=queue.close,next_music=initial.next_music,online_queue=queue)
+            except media.ServiceError:
+                try:return music_source(owner,independent,owned=True)
+                except Exception:
+                    playback.close(independent.key,session.video_id,owner)
+                    raise
+            except Exception:
+                playback.close(independent.key,session.video_id,owner)
+                raise
         if upcoming:
             try:
                 initial=music_source(owner,session,force_ts=True)
