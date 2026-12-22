@@ -26,7 +26,8 @@ ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_loa
                     "cast_source_unavailable", "cast_stop_failed", "resolver_busy", "resolver_timeout",
                     "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
                     "no_browser_hls", "media_unavailable", "retained_music_expired", "profile_unverified",
-                    "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed"))
+                    "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed",
+                    "catalog_busy", "catalog_unavailable", "radio_no_tracks"))
 
 
 def fail(status, code):
@@ -60,6 +61,7 @@ class Preset:
     video: str
     title: str
     retained_id: str | None = None
+    radio_seeds: tuple = ()
 
     @classmethod
     def from_row(cls, row):
@@ -67,12 +69,18 @@ class Preset:
             grant = cls(uuid_for(row["grant_id"]),
                         (uuid_for(row["account_id"]), uuid_for(row["profile_uuid"])),
                         row["profile_index"], uuid_for(row["receiver_id"]),
-                        row["video_id"], row["title"], row.get("retained_id"))
+                        row["video_id"], row["title"], row.get("retained_id"),
+                        tuple(row["radio_seeds"]) if row.get("radio_seeds") is not None else ())
             if (type(grant.profile) is not int or not 1 <= grant.profile <= 6
                     or not isinstance(grant.video, str) or not media.VIDEO_ID.fullmatch(grant.video)
                     or not isinstance(grant.title, str) or not 1 <= len(grant.title) <= 200
                     or (grant.retained_id is not None and
-                        (not isinstance(grant.retained_id, str) or not re.fullmatch(r"[a-f0-9]{32}", grant.retained_id)))):
+                        (not isinstance(grant.retained_id, str) or not re.fullmatch(r"[a-f0-9]{32}", grant.retained_id)))
+                    or (row.get("radio_seeds") is not None and
+                        (not isinstance(row["radio_seeds"], list) or not 1 <= len(grant.radio_seeds) <= 3
+                         or any(not isinstance(seed, str) or not media.VIDEO_ID.fullmatch(seed) for seed in grant.radio_seeds)
+                         or len(set(grant.radio_seeds)) != len(grant.radio_seeds)
+                         or grant.radio_seeds[0] != grant.video or grant.retained_id is not None))):
                 raise ValueError()
             return grant
         except (KeyError, TypeError, ValueError, media.ServiceError):
@@ -230,6 +238,8 @@ class Voice:
         deadline = time.monotonic() + START_SECONDS
         session = None
         succeeded = False
+        station_tracks = None
+        transient_source = ("no_browser_hls", "media_unavailable", "cast_source_unavailable")
         try:
             if preset.retained_id:
                 descriptor = {"kind": "music-retained", "id": preset.retained_id,
@@ -238,17 +248,37 @@ class Voice:
             else:
                 descriptor = {"kind": "music", "id": preset.id.replace("-", ""),
                               "profile": preset.profile, "video": preset.video}
+                if preset.radio_seeds:
+                    if not self.controller.radio_tracks:
+                        raise fail(503, "radio_no_tracks")
+                    station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
+                    if not station_tracks:
+                        raise fail(422, "radio_no_tracks")
                 def prepare_source(owner, description, headers):
                     source_deadline = min(deadline-70, time.monotonic()+65)
                     try:
                         return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
                     except media.ServiceError as error:
-                        if error.code not in ("no_browser_hls", "media_unavailable", "cast_source_unavailable") or time.monotonic()+5 >= source_deadline:
+                        if station_tracks or error.code not in transient_source or time.monotonic()+5 >= source_deadline:
                             raise
                         self.wait(1)
                         return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
-            data = {"device": preset.device, "title": preset.title, "source": descriptor}
-            prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
+            attempts = min(3, len(station_tracks)) if station_tracks else 1
+            for index in range(attempts):
+                title = preset.title
+                if station_tracks:
+                    first = station_tracks[index]
+                    title = first["title"]
+                    descriptor.update(video=first["video"], queue=station_tracks[index+1:],
+                                      radio={"title": preset.title[:120], "seedIds": list(preset.radio_seeds),
+                                             "current": first, "recentIds": [track["video"] for track in station_tracks[:index]]})
+                data = {"device": preset.device, "title": title, "source": descriptor}
+                try:
+                    prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
+                    break
+                except media.ServiceError as error:
+                    if index+1 == attempts or error.code not in transient_source or time.monotonic()+75 >= deadline:
+                        raise
             session = self.controller.owned(prepared["id"], preset.owner)
             session.voice_owned = True
             job.session = session.id

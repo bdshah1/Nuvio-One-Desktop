@@ -102,6 +102,54 @@ class VoiceTests(unittest.TestCase):
         self.controller.stop(next(iter(self.controller.sessions.values())))
         self.release.assert_called_once()
 
+    def test_radio_preset_uses_existing_autonomous_station(self):
+        seeds = (PRESET.video, "second12345")
+        station = replace(PRESET, title="Fixture Party Radio", radio_seeds=seeds)
+        self.authority.side_effect = None
+        self.authority.return_value = station
+        tracks = [{"video":"first123456", "title":"First", "artist":"Artist", "duration":100},
+                  {"video":"next1234567", "title":"Next", "artist":"Other", "duration":120}]
+        self.controller.radio_tracks = Mock(return_value=tracks)
+        self.source.return_value.next_music = Mock()
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["state"], "playing")
+        self.controller.radio_tracks.assert_called_once_with(list(seeds), [])
+        descriptor = self.source.call_args.args[1]
+        self.assertEqual(descriptor["video"], tracks[0]["video"])
+        self.assertEqual(descriptor["queue"], tracks[1:])
+        self.assertEqual(descriptor["radio"]["seedIds"], list(seeds))
+        session = next(iter(self.controller.sessions.values()))
+        self.assertIsNotNone(session.radio)
+        self.assertEqual(session.radio.tracks, tracks)
+        self.assertTrue(session.voice_owned)
+
+    def test_radio_grant_rejects_malformed_seeds_or_retained_source(self):
+        row = {"grant_id":PRESET.id,"account_id":ACCOUNT,"profile_uuid":PROFILE,"profile_index":1,
+               "receiver_id":DEVICE,"video_id":PRESET.video,"title":"Fixture Party Radio"}
+        self.assertEqual(Preset.from_row(row).radio_seeds, ())
+        self.assertEqual(Preset.from_row({**row,"radio_seeds":[PRESET.video]}).radio_seeds, (PRESET.video,))
+        for changes in ({"radio_seeds":[]}, {"radio_seeds":["other123456"]},
+                        {"radio_seeds":[PRESET.video,PRESET.video]},
+                        {"radio_seeds":[PRESET.video],"retained_id":"1"*32}, {"radio_seeds":PRESET.video}):
+            with self.subTest(changes=changes), self.assertRaises(ServiceError):
+                Preset.from_row({**row,**changes})
+
+    def test_radio_skips_unavailable_initial_track_before_receiver_load(self):
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET, radio_seeds=(PRESET.video,))
+        tracks = [{"video":"first123456", "title":"First", "artist":"Artist", "duration":100},
+                  {"video":"next1234567", "title":"Next", "artist":"Other", "duration":120}]
+        self.controller.radio_tracks = Mock(return_value=tracks)
+        source = Source(MIME_HLS, entry="audio.m3u8", release=self.release, next_music=Mock())
+        self.source.side_effect = [ServiceError(503,"cast_source_unavailable"), source]
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["state"], "playing")
+        self.assertEqual(self.source.call_count, 2)
+        self.assertEqual(self.source.call_args.args[1]["video"], tracks[1]["video"])
+        session = next(iter(self.controller.sessions.values()))
+        self.assertEqual(session.radio.recent, [tracks[0]["video"]])
+        self.devices.media.play_media.assert_called_once()
+
     def test_google_duplicate_while_source_is_preparing(self):
         entered, proceed = threading.Event(), threading.Event()
 

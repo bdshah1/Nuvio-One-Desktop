@@ -188,6 +188,8 @@ def factory(service, select_hls):
                 raise fault(400, "invalid_cast_source")
             _, session = service.playback.open(video, owner, profile=profile, deadline=deadline)
             try:
+                if descriptor.get("radio"):
+                    return station_source(owner, session, descriptor)
                 return music_source(owner, session, owned=True)
             except Exception:
                 service.playback.close(session.key, video, owner)
@@ -276,17 +278,7 @@ def factory(service, select_hls):
                 raise fault(403,"profile_unverified")
             _,independent=playback.open(session.video_id,owner,profile=session.profile)
             try:
-                initial=music_source(owner,independent,owned=True,force_ts=True)
-                if initial.info.get("hlsSegmentFormat")!="ts":raise fault(422,"cast_source_unavailable")
-                first={**radio["current"],"duration":initial.info.get("duration",0)}
-                queue=OnlineMusicQueue(first,upcoming,initial)
-                return Source(media.MIME_HLS,entry=queue.entry(0),read=queue.read,info={"hlsSegmentFormat":"ts"},
-                              native_items=queue.items(),release=queue.close,next_music=initial.next_music,online_queue=queue)
-            except media.ServiceError:
-                try:return music_source(owner,independent,owned=True)
-                except Exception:
-                    playback.close(independent.key,session.video_id,owner)
-                    raise
+                return station_source(owner, independent, descriptor)
             except Exception:
                 playback.close(independent.key,session.video_id,owner)
                 raise
@@ -303,6 +295,19 @@ def factory(service, select_hls):
                 # use the ordinary receiver's sequential player.
                 pass
         return music_source(owner, session)
+
+    def station_source(owner, session, descriptor):
+        # Both voice and browser stations own this independent playback grant.
+        try:
+            initial = music_source(owner, session, owned=True, force_ts=True)
+            if initial.info.get("hlsSegmentFormat") != "ts":
+                raise fault(422, "cast_source_unavailable")
+            first = {**descriptor["radio"]["current"], "duration": initial.info.get("duration", 0)}
+            queue = OnlineMusicQueue(first, descriptor["queue"], initial)
+            return Source(media.MIME_HLS, entry=queue.entry(0), read=queue.read, info={"hlsSegmentFormat":"ts"},
+                          native_items=queue.items(), release=queue.close, next_music=initial.next_music, online_queue=queue)
+        except media.ServiceError:
+            return music_source(owner, session, owned=True)
 
     def music_source(owner, session, owned=False, force_ts=False):
         playback=service.playback
