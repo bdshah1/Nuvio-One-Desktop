@@ -161,6 +161,9 @@ def factory(service, select_hls):
         info={"hlsSegmentFormat":audio_format}
         if not audio:
             info["hlsVideoSegmentFormat"]="fmp4" if fragmented else "mpeg2_ts"
+        duration_ms=getattr(session,"duration_ms",None)
+        duration={"duration":duration_ms/1000} if type(duration_ms) is int and duration_ms>0 and getattr(session,"is_live",False) is not True else {}
+        info.update(duration)
         def close():
             if owned:
                 playback.close(sid, session.video_id, owner)
@@ -174,7 +177,7 @@ def factory(service, select_hls):
         def fallback():
             transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg,packed=audio_format=="aac")
             return Source("application/vnd.apple.mpegurl",entry="audio.m3u8",read=transport.response,
-                          info={"hlsSegmentFormat":"ts"},release=close if owned else None, next_music=next_music)
+                          info={"hlsSegmentFormat":"ts",**duration},release=close if owned else None, next_music=next_music)
         def read(child,range_header,receiver_prefix):
             response=manifest if child==entry and range_header is None else original_read(child,range_header)
             if response.content_type==media.MIME_HLS:
@@ -182,8 +185,13 @@ def factory(service, select_hls):
             elif audio_format=="aac" and response.content_type in ("video/mp2t","audio/mp2t"):
                 response=replace(response,content_type="audio/aac")
             return response
+        # Some receivers accept a packed AAC LOAD but expose only the current
+        # fragment's duration. Remux finite packed audio into a seekable TS
+        # rendition before LOAD, preserving its playlist and track timeline.
+        if audio_format=="aac" and b"#EXT-X-ENDLIST" in manifest.body:
+            return fallback()
         return Source("application/vnd.apple.mpegurl",entry=entry,read=read,
                       info=info,
-                      fallback=fallback if audio_format in ("fmp4","aac") else None, release=close if owned else None,
+                      fallback=fallback if fragmented else None, release=close if owned else None,
                       next_music=next_music)
     return source_for

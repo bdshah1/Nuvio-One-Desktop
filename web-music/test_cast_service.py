@@ -524,7 +524,7 @@ class CastTests(unittest.TestCase):
         entry="b"*32+".m3u8"
         child="c"*32+".ts"
         prefix=f"{PREFIX}/session/{sid}/"
-        manifest=f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n#EXT-X-ENDLIST\n".encode()
+        manifest=f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n".encode()
         packed=b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf1"+b"fixture"
         session=SimpleNamespace(key=sid,owner=OWNER,cookie="cookie",get_master=lambda:b"master")
         playback=SimpleNamespace(lock=threading.RLock(),prune=Mock(),clock=lambda:0,sessions={sid:session},media=Mock())
@@ -536,7 +536,8 @@ class CastTests(unittest.TestCase):
                 return Upstream(206,"video/mp2t",packed[1:4],"bytes 1-3/19")
             return Upstream(200,"video/mp2t",packed)
         playback.media.side_effect=read
-        source=factory(SimpleNamespace(playback=playback),lambda *_:(480,"variant",prefix+entry))(OWNER,{"kind":"music","id":sid},{})
+        source_for=factory(SimpleNamespace(playback=playback,download=SimpleNamespace(ffmpeg="ffmpeg")),lambda *_:(480,"variant",prefix+entry))
+        source=source_for(OWNER,{"kind":"music","id":sid},{})
         self.assertEqual(source.info,{"hlsSegmentFormat":"aac"})
         receiver_prefix="/cast/media/fixture/"
         self.assertIn((receiver_prefix+child).encode(),source.read(entry,None,receiver_prefix).body)
@@ -544,6 +545,12 @@ class CastTests(unittest.TestCase):
         self.assertEqual((segment.content_type,segment.body),("audio/aac",packed))
         partial=source.read(child,"bytes=1-3",receiver_prefix)
         self.assertEqual((partial.status,partial.content_type,partial.body),(206,"audio/aac",packed[1:4]))
+        manifest+=b"#EXT-X-ENDLIST\n"
+        session.duration_ms=5000
+        finite=source_for(OWNER,{"kind":"music","id":sid},{})
+        self.assertEqual(finite.info,{"hlsSegmentFormat":"ts","duration":5})
+        self.assertEqual(finite.entry,"audio.m3u8")
+        self.assertIn(b"audio-0.ts",finite.read(finite.entry,None,receiver_prefix).body)
 
     def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})
