@@ -32,8 +32,10 @@ ART_PATH = re.compile(PREFIX + r"/artwork/([A-Za-z0-9_-]{24,2048})")
 THUMB_PATH = re.compile(PREFIX+r"/thumbnail/([A-Za-z0-9_-]{11})")
 QUALITIES = {"low":96, "standard":192, "high":256}
 VIDEO_QUALITIES = {"480":(480,850,96),"720":(720,1500,128),"1080":(1080,2800,128)}
-MAX_AUDIO = 64 * 1024 * 1024
+# Four hours at 256 kbps, including the existing conversion size margin.
+MAX_AUDIO = 640 * 1024 * 1024
 MAX_VIDEO = 4 * 1024 * 1024 * 1024
+MAX_SOURCE = 4 * 1024 * 1024 * 1024
 STAGED = 8 * 1024 * 1024 * 1024
 COOKIE = "nuvio_music"
 TTL = 7200
@@ -209,7 +211,9 @@ class DownloadService:
         if available<=0:
             raise fault(507,"insufficient_storage")
         # Reserve space for both the downloaded source and the final artifact.
-        limit=min(cap,STAGED-staged-cap,available)
+        # An audio-only result may require a larger source, including a
+        # muxed video when separate audio is unavailable.
+        limit=min(MAX_SOURCE,STAGED-staged-cap,available)
         if limit<=0:
             raise fault(429,"relay_busy")
         script=Path(__file__).with_name("youtube_download.py")
