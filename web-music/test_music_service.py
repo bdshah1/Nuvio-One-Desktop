@@ -59,6 +59,87 @@ class MusicTests(unittest.TestCase):
         self.assertIsNone(artwork.ref('https://127.0.0.1/image'))
         with self.assertRaises(ServiceError):artwork.get(song['artwork'].split('/')[-1]+'x')
 
+    def test_radio_prompt_uses_native_watch_recommendations_and_excludes_repeats(self):
+        def song(index,artist):
+            return {"videoId":f"{index:011d}","title":f"Song {index}","artist":artist,"length":"3:15",
+                    "thumbnail":[{"url":"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]}
+        a,b,c,d,e,f=[song(i,name) for i,name in enumerate(("Alpha","Alpha","Beta","Gamma","Delta","Epsilon"))]
+        client=Mock()
+        client.search.return_value=[a,b,c,d]
+        pools={a["videoId"]:[a,e],c["videoId"]:[a,c,f],d["videoId"]:[e,d,{**b,"isAvailable":False}]}
+        client.get_watch_playlist.side_effect=lambda videoId,radio,limit:{"tracks":pools[videoId]}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        result=catalog.page({"action":"radio","prompt":"90s Bollywood romance"})
+        client.search.assert_called_once_with("90s Bollywood romance",filter="songs",limit=12)
+        self.assertEqual(result["seedIds"],[a["videoId"],c["videoId"],d["videoId"]])
+        items=result["rows"][0]["items"]
+        self.assertEqual([x["id"] for x in items],[a["videoId"],c["videoId"],e["videoId"],f["videoId"],d["videoId"]])
+        self.assertEqual(items[0]["duration"],195)
+        self.assertEqual(items[0]["artist"],"Alpha")
+        self.assertTrue(items[0]["artwork"].startswith("/music/web/artwork/"))
+        self.assertEqual(client.get_watch_playlist.call_count,3)
+        self.assertTrue(all(call.kwargs["radio"] is True and call.kwargs["limit"]==25 for call in client.get_watch_playlist.call_args_list))
+        refill=catalog.page({"action":"radio","seedIds":result["seedIds"],"excludeIds":[x["id"] for x in items]})
+        self.assertEqual(refill["rows"][0]["items"],[])
+        client.search.assert_called_once()
+
+    def test_radio_artist_surprise_and_request_validation(self):
+        from ytmusicapi.exceptions import YTMusicUserError
+        artist="UC"+"a"*22
+        videos=[{"title":f"Track {index}","videoId":f"{index:011d}","artists":[{"name":"Singer"}]} for index in range(60)]
+        client=Mock()
+        client.get_artist.return_value={"name":"Singer","songs":{"results":videos[:3]}}
+        client.get_watch_playlist.return_value={"tracks":videos}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        result=catalog.page({"action":"radio","artistIds":[artist]})
+        self.assertEqual(result["rows"][0]["title"],"Singer")
+        self.assertEqual(len(result["rows"][0]["items"]),40)
+        self.assertEqual(len(result["seedIds"]),3)
+        client.get_artist.assert_called_once_with(artist)
+        client.search.assert_not_called()
+        from ytmusicapi.parsers.explore import SECTION_LIST, SINGLE_COLUMN_TAB
+        client.get_mood_categories.return_value={"Genres":[{"title":"Jazz","params":"jazz-genre"}]}
+        raw=[]
+        for key in reversed(SINGLE_COLUMN_TAB+SECTION_LIST):
+            raw=[raw] if key==0 else {key:raw}
+        client._send_request.return_value=raw
+        with patch("ytmusicapi.parsers.browsing.parse_mixed_content",return_value=[{"title":"Songs","contents":videos[:3]}]):
+            surprise=catalog.page({"action":"radio","surprise":True})
+        self.assertEqual(surprise["rows"][0]["title"],"Jazz")
+        client._send_request.assert_called_once_with("browse",{"browseId":"FEmusic_moods_and_genres_category","params":"jazz-genre"})
+        client.search.assert_not_called()
+        client.get_watch_playlist.side_effect=[YTMusicUserError("Unavailable"),{"tracks":videos},YTMusicUserError("Unavailable")]
+        partial=catalog.page({"action":"radio","seedIds":result["seedIds"]})
+        self.assertEqual(len(partial["rows"][0]["items"]),40)
+
+        for data in ({},{"prompt":"x"*121},{"prompt":42},{"surprise":"yes"},
+                     {"artistIds":["UCbad"]},{"seedIds":["bad"]},{"excludeIds":["0"*11]*101,"surprise":True}):
+            calls=client.mock_calls[:]
+            with self.assertRaises(ServiceError) as error:
+                catalog.page({"action":"radio",**data})
+            self.assertEqual(error.exception.status,400)
+            self.assertEqual(client.mock_calls,calls)
+
+    def test_radio_multiple_artist_names_and_mood_punctuation(self):
+        a={"title":"First track","videoId":"aaaaaaaaaaa","artists":[{"name":"Arijit Singh"}]}
+        b={"title":"Second track","videoId":"bbbbbbbbbbb","artists":[{"name":"Atif Aslam"}]}
+        c={"title":"Third track","videoId":"ccccccccccc","artists":[{"name":"Sonu Nigam"}]}
+        client=Mock()
+        entries={"Arijit Singh":[a],"Atif Aslam":[b],"Sonu Nigam":[c],"90s Bollywood":[a],"90s Bollywood, romance":[a,b]}
+        client.search.side_effect=lambda query,filter,limit:entries[query]
+        client.get_watch_playlist.return_value={"tracks":[a,b,c]}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        page=catalog.page({"action":"radio","prompt":"Arijit Singh + Atif Aslam, Sonu Nigam"})
+        self.assertEqual(page["seedIds"],[a["videoId"],b["videoId"],c["videoId"]])
+        self.assertEqual([call.args[0] for call in client.search.call_args_list],["Arijit Singh","Atif Aslam","Sonu Nigam"])
+        client.search.reset_mock()
+        page=catalog.page({"action":"radio","prompt":"90s Bollywood, romance"})
+        self.assertEqual(page["seedIds"],[a["videoId"],b["videoId"]])
+        self.assertEqual([call.args[0] for call in client.search.call_args_list],["90s Bollywood","90s Bollywood, romance"])
+        client.get_watch_playlist.return_value={"tracks":[]}
+        page=catalog.page({"action":"radio","seedIds":[a["videoId"]]})
+        self.assertEqual(page["rows"][0]["items"],[])
+
     def test_bollywood_editorial_collections_and_optional_label_failure(self):
         from ytmusicapi.parsers.explore import CAROUSEL_TITLE, SECTION_LIST, SINGLE_COLUMN_TAB
         from ytmusicapi.exceptions import YTMusicUserError

@@ -111,9 +111,11 @@ class Catalog:
         result={"provider":"youtube", "title":title, "artist":artist, "artwork":art}
         video_id=item.get("videoId")
         if isinstance(video_id,str) and VIDEO_ID.fullmatch(video_id):
+            if not artist:
+                result["artist"]=names(item.get("artist"))
             duration=item.get("duration_seconds")
             if not isinstance(duration,int) or not 0 < duration < 14400:
-                parts=text(item.get("duration"),20).split(":")
+                parts=text(item.get("duration") or item.get("length"),20).split(":")
                 duration=sum(int(p)*60**i for i,p in enumerate(reversed(parts))) if 2<=len(parts)<=3 and all(p.isdecimal() and len(p)<4 for p in parts) else None
             album=item.get("album")
             return {**result,"kind":"song","id":video_id,"duration":duration,"album":text(album.get("name")) if isinstance(album,dict) else text(album)}
@@ -129,6 +131,169 @@ class Catalog:
     def shelf(self,title,items,kind=None):
         if not isinstance(items,list): return {"title":title,"items":[]}
         return {"title":text(title,120),"items":[card for x in items[:100] if (card:=self.card(x,kind)) is not None]}
+
+    def radio_tracks(self, items):
+        if not isinstance(items,list):
+            return []
+        cards=[]
+        for item in items[:100]:
+            if not isinstance(item,dict) or item.get("isAvailable") is False:
+                continue
+            card=self.card(item)
+            if card and card["kind"]=="song":
+                cards.append(card)
+        return cards
+
+    def radio_genre_tracks(self,client,params):
+        from ytmusicapi.parsers.browsing import parse_mixed_content
+        from ytmusicapi.parsers.explore import SECTION_LIST, SINGLE_COLUMN_TAB, nav
+
+        # get_mood_playlists in 1.12.4 assumes playlist-only renderer shapes.
+        # Native genre pages mix songs, videos, albums and curated playlists.
+        raw=client._send_request("browse",{"browseId":"FEmusic_moods_and_genres_category","params":params})
+        rows=parse_mixed_content(nav(raw,SINGLE_COLUMN_TAB+SECTION_LIST))
+        tracks=[track for row in rows if row.get("title")=="Songs"
+                for track in self.radio_tracks(row.get("contents"))]
+        if tracks:
+            return tracks[:12]
+        playlists=[card for row in rows for card in self.shelf(row.get("title"),row.get("contents"),"playlist")["items"]
+                   if card["kind"]=="playlist" and card["id"].removeprefix("VL").startswith("RDCLAK")]
+        if not playlists:
+            return []
+        playlist=secrets.choice(playlists[:10])
+        result=client.get_playlist(playlist["id"].removeprefix("VL"),limit=12)
+        return self.radio_tracks(result.get("tracks"))
+
+    def radio_prompt_tracks(self,client,prompt):
+        parts=[value.strip() for value in re.split(r"[+,]",prompt)]
+        if 2<=len(parts)<=3 and all(parts):
+            # Separate explicit artist names when the catalog confirms them.
+            # Commas and plus signs also appear in mood prompts, so search the
+            # whole prompt if any part cannot be matched to an artist credit.
+            def artist_key(value):
+                return re.sub(r"[\W_]+","",value.casefold())
+            matched=[]
+            for part in parts:
+                tracks=self.radio_tracks(client.search(part,filter="songs",limit=12))
+                key=artist_key(part)
+                track=next((item for item in tracks if item["id"] not in {row["id"] for row in matched}
+                            and any(artist_key(name)==key for name in item["artist"].split(", "))),None)
+                if not track:
+                    break
+                matched.append(track)
+            if len(matched)==len(parts):
+                return matched
+        return self.radio_tracks(client.search(prompt,filter="songs",limit=12))
+
+    def radio(self, data):
+        from ytmusicapi.exceptions import YTMusicError
+
+        def ids(key, limit, pattern):
+            values=data.get(key,[])
+            if not isinstance(values,list) or len(values)>limit or any(not isinstance(x,str) or not pattern.fullmatch(x) for x in values):
+                raise ServiceError(400,"invalid_radio_request")
+            return list(dict.fromkeys(values))
+
+        prompt=data.get("prompt","")
+        surprise=data.get("surprise",False)
+        if not isinstance(prompt,str) or len(prompt)>120 or type(surprise) is not bool:
+            raise ServiceError(400,"invalid_radio_request")
+        prompt=prompt.strip()
+        artists=ids("artistIds",3,re.compile(r"UC[A-Za-z0-9_-]{22}"))
+        seeds=ids("seedIds",3,VIDEO_ID)
+        excluded=set(ids("excludeIds",100,VIDEO_ID))
+        if not (prompt or artists or seeds or surprise):
+            raise ServiceError(400,"invalid_radio_request")
+
+        client=self.client_factory()
+        failures=(YTMusicError,OSError,KeyError,TypeError,IndexError,ValueError,ServiceError)
+        artist_names=[]
+        seed_tracks=[]
+        if not seeds:
+            try:
+                for artist_id in artists:
+                    try:
+                        artist=client.get_artist(artist_id)
+                        name=text(artist.get("name"))
+                        if name:
+                            artist_names.append(name)
+                        tracks=self.radio_tracks(artist.get("songs",{}).get("results"))
+                        if not tracks:
+                            tracks=self.radio_tracks(artist.get("videos",{}).get("results"))
+                        if tracks:
+                            seed_tracks.append(tracks[0])
+                            # One selected artist gets additional anchor songs
+                            # to provide fresh mixes on subsequent radio rounds.
+                            if len(artists)==1 and not prompt:
+                                seed_tracks.extend(tracks[1:3])
+                    except failures:
+                        continue
+                candidates=[]
+                if surprise and not prompt and not artists:
+                    categories=client.get_mood_categories()
+                    options=[x for x in categories.get("Genres",[])
+                             if isinstance(x,dict) and text(x.get("title"),120) and isinstance(x.get("params"),str)]
+                    if not options:
+                        raise ServiceError(422,"radio_no_tracks")
+                    genre=secrets.choice(options)
+                    prompt=text(genre["title"],120)
+                    try:
+                        candidates=self.radio_genre_tracks(client,genre["params"])
+                    except failures:
+                        pass
+                if prompt and len(seed_tracks)<3:
+                    if not candidates:
+                        candidates=self.radio_prompt_tracks(client,prompt)
+                    # Anchor the most relevant result, then favour different
+                    # artists before filling unused slots with other songs.
+                    names_seen={track["artist"].casefold() for track in seed_tracks}
+                    for track in candidates:
+                        if len(seed_tracks)>=3:
+                            break
+                        key=track["artist"].casefold()
+                        if key not in names_seen:
+                            seed_tracks.append(track)
+                            names_seen.add(key)
+                    for track in candidates:
+                        if len(seed_tracks)>=3:
+                            break
+                        if track not in seed_tracks:
+                            seed_tracks.append(track)
+            except failures:
+                if not seed_tracks:
+                    raise upstream_error("catalog_unavailable") from None
+            seeds=list(dict.fromkeys(track["id"] for track in seed_tracks))[:3]
+            if not seeds:
+                raise ServiceError(422,"radio_no_tracks")
+
+        pools=[]
+        for seed in seeds:
+            try:
+                response=client.get_watch_playlist(videoId=seed,radio=True,limit=25)
+                pools.append(iter(self.radio_tracks(response.get("tracks"))))
+            except failures:
+                continue
+        if not pools:
+            raise upstream_error("catalog_unavailable")
+
+        # Interleave native radio results so a multi-artist station remains
+        # balanced. Suppress repeat video identities across all pools and
+        # successive batches without a server-side station or user history.
+        tracks=[]
+        while pools and len(tracks)<40:
+            active=[]
+            for pool in pools:
+                for card in pool:
+                    if card["id"] not in excluded:
+                        tracks.append(card)
+                        excluded.add(card["id"])
+                        active.append(pool)
+                        break
+                if len(tracks)>=40:
+                    break
+            pools=active
+        title=prompt or ", ".join(artist_names) or "Radio"
+        return {"rows":[{"title":text(title,120),"items":tracks}],"seedIds":seeds}
 
     def bollywood(self):
         from ytmusicapi.exceptions import YTMusicError
@@ -213,6 +378,7 @@ class Catalog:
         action=data.get("action")
         if action=="local": return {"rows":[{"title":"Your music","items":self.local_tracks()}]}
         if action=="bollywood": return self.bollywood()
+        if action=="radio": return self.radio(data)
         client=self.client_factory()
         if action=="search":
             query=text(data.get("query"),120)
