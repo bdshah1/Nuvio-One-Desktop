@@ -13,6 +13,7 @@ from pathlib import Path
 
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
+from voice_service import Authority, Voice, JOB_PATH, START_PATH, VOICE_PREFIX
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -178,6 +179,8 @@ class Session:
     disconnect_pending: bool = False
     disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
+    voice_owned: bool = False
+    voice_paused_at: float = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -258,6 +261,17 @@ class Controller:
                         m = session.cast.media_controller.status if session.cast else None
                         if session.advancing or (m and m.content_id == session.url and m.player_state in ("PLAYING", "PAUSED")):
                             session.touched = time.monotonic()
+                        if session.voice_owned:
+                            if m and self.owns_media(session, m.content_id) and m.player_state == "PAUSED":
+                                session.voice_paused_at = session.voice_paused_at or time.monotonic()
+                                if not session.disconnect_pending and time.monotonic() - session.voice_paused_at >= 1800:
+                                    try:
+                                        self.stop(session)
+                                    except media.ServiceError:
+                                        pass
+                                    continue
+                            else:
+                                session.voice_paused_at = 0
                     if session.expired():
                         self.release(session)
                     elif session.started:
@@ -328,7 +342,7 @@ class Controller:
             raise fault(403, "cast_access_denied")
         return session
 
-    def prepare(self, owner, data, headers):
+    def prepare(self, owner, data, headers, *, source_for=None):
         device, title, descriptor = data.get("device"), data.get("title"), data.get("source")
         if not isinstance(device, str) or not UUID.fullmatch(device) or not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(descriptor, dict):
             raise fault(400, "invalid_cast_request")
@@ -377,7 +391,8 @@ class Controller:
                 file.prefetch(0)
                 source = Source("audio/mp4",entry=native_items[0][0],file=file,file_entries=entries,native_items=tuple(native_items))
             else:
-                source = self.source_for(owner, {**descriptor,"title":title,"queue":queue} if kind=="music" else descriptor, headers)
+                prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
+                source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind)
             if source.online_queue:
                 session.max_lifetime=MAX_MUSIC_SECONDS
@@ -429,7 +444,16 @@ class Controller:
                 self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
                 self.record(session, "start_failed", reason="cast_load_failed")
-                self.release(session)
+                if session.voice_owned and session.started:
+                    # A voice LOAD may have reached the receiver before the
+                    # sender observed an exception. Retain pending ownership
+                    # when the safe stop cannot yet be confirmed.
+                    try:
+                        self.stop(session)
+                    except media.ServiceError:
+                        pass
+                else:
+                    self.release(session)
                 raise fault(503, "cast_load_failed") from None
 
     @staticmethod
@@ -471,6 +495,9 @@ class Controller:
             except media.ServiceError:
                 if not session.source.online_queue or session.queue_offset!=0:raise
                 self.sequential_music(session)
+        if session.voice_owned:
+            session.started = True
+            session.started_at = time.monotonic()
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
             current_time=None if session.source.live else position, autoplay=autoplay,
             stream_type="LIVE" if session.source.live else "BUFFERED", media_info=session.source.info)
@@ -1073,6 +1100,16 @@ class Handler(media.Handler):
     def post(self):
         self.local_control()
         controller = self.server.service
+        if self.path.startswith(VOICE_PREFIX):
+            voice = self.server.voice
+            if not voice or self.path != START_PATH:
+                raise fault(404, "not_found")
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                raise fault(403, "cross_site_request")
+            authorizations = self.headers.get_all("Authorization", [])
+            result = voice.submit(authorizations[0] if len(authorizations) == 1 else None, self.json_body(256))
+            self.reply_json(202, result)
+            return
         if self.path.startswith(CONTROL + "/chunk/"):
             match = SENDER_PATH.fullmatch(self.path)
             if not match or not match.group(3):
@@ -1134,6 +1171,14 @@ class Handler(media.Handler):
 
     def get_media(self):
         controller = self.server.service
+        if self.path.startswith(VOICE_PREFIX):
+            match = JOB_PATH.fullmatch(self.path)
+            if not self.server.voice or not match or self.command != "GET":
+                raise fault(404, "not_found")
+            self.local_control()
+            authorizations = self.headers.get_all("Authorization", [])
+            self.reply_json(200, self.server.voice.status(authorizations[0] if len(authorizations) == 1 else None, match.group(1)))
+            return
         if self.path.startswith(CONTROL + "/next/"):
             self.local_control()
             match = SENDER_PATH.fullmatch(self.path)
@@ -1252,10 +1297,11 @@ class Handler(media.Handler):
             self.close_connection = True
 
 
-def serve(controller, bind, port, ingress_key):
+def serve(controller, bind, port, ingress_key, voice=None):
     server = media.BoundedServer((bind, port), controller)
     server.RequestHandlerClass = Handler
     server.ingress_key = ingress_key
+    server.voice = voice
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -1282,4 +1328,12 @@ def configured(owner_verifier, source_for):
         return owner
 
     controller = Controller(base, Devices(hosts, allowed), verify, source_for)
-    return serve(controller, os.environ.get("MUSIC_BIND", "127.0.0.1"), int(os.environ.get("MUSIC_CAST_PORT", "8103")), ingress_key)
+    voice = None
+    if os.environ.get("MUSIC_VOICE_ENABLED") == "1":
+        try:
+            key_file = os.environ["MUSIC_VOICE_API_KEY_FILE"]
+            authority = Authority(Path(key_file).read_text(encoding="ascii").strip())
+            voice = Voice(controller, authority, accounts, source_for)
+        except (KeyError, OSError, ValueError):
+            print("LAN voice initialization failed", flush=True)
+    return serve(controller, os.environ.get("MUSIC_BIND", "127.0.0.1"), int(os.environ.get("MUSIC_CAST_PORT", "8103")), ingress_key, voice)

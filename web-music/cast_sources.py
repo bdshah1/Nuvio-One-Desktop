@@ -179,8 +179,19 @@ def independent_relay_source(grant):
 
 
 def factory(service, select_hls):
-    def source_for(owner, descriptor, headers):
+    def source_for(owner, descriptor, headers, *, voice=False, deadline=None):
         kind, sid = descriptor.get("kind"), descriptor.get("id")
+        if voice:
+            video, profile = descriptor.get("video"), descriptor.get("profile")
+            if (kind != "music" or not isinstance(video, str) or not media.VIDEO_ID.fullmatch(video)
+                    or type(profile) is not int or not 1 <= profile <= 6):
+                raise fault(400, "invalid_cast_source")
+            _, session = service.playback.open(video, owner, profile=profile, deadline=deadline)
+            try:
+                return music_source(owner, session, owned=True)
+            except Exception:
+                service.playback.close(session.key, video, owner)
+                raise
         if kind == "relay-vod":
             url, profile = descriptor.get("url"), descriptor.get("profile")
             languages, track = descriptor.get("languages", []), descriptor.get("track")

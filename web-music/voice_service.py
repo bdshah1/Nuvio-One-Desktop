@@ -1,0 +1,268 @@
+"""Scoped, asynchronous Home Assistant voice presets for the existing Cast controller."""
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import http.client
+import json
+import re
+import threading
+import time
+import uuid
+
+import media_service as media
+
+
+VOICE_PREFIX = "/cast/web/voice/v1/"
+START_PATH = VOICE_PREFIX + "start"
+JOB_PATH = re.compile(VOICE_PREFIX + r"jobs/([a-f0-9-]{36})")
+TOKEN = re.compile(r"[a-f0-9]{64}")
+START_SECONDS = 150
+JOB_SECONDS = 600
+DEDUPE_SECONDS = 10
+MAX_JOBS = 64
+MAX_REQUESTS = 256
+ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_load_failed",
+                    "cast_source_unavailable", "cast_stop_failed", "resolver_busy", "resolver_timeout",
+                    "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
+                    "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed"))
+
+
+def fail(status, code):
+    return media.ServiceError(status, code)
+
+
+def token_for(authorization):
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+        raise fail(401, "voice_unauthorized")
+    token = authorization[7:]
+    if not TOKEN.fullmatch(token):
+        raise fail(401, "voice_unauthorized")
+    return token
+
+
+def uuid_for(value):
+    try:
+        if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+            raise ValueError()
+        return value
+    except (ValueError, TypeError, AttributeError):
+        raise fail(400, "invalid_voice_request") from None
+
+
+@dataclass(frozen=True)
+class Preset:
+    id: str
+    owner: tuple
+    profile: int
+    device: str
+    video: str
+    title: str
+
+    @classmethod
+    def from_row(cls, row):
+        try:
+            grant = cls(uuid_for(row["grant_id"]),
+                        (uuid_for(row["account_id"]), uuid_for(row["profile_uuid"])),
+                        row["profile_index"], uuid_for(row["receiver_id"]),
+                        row["video_id"], row["title"])
+            if (type(grant.profile) is not int or not 1 <= grant.profile <= 6
+                    or not isinstance(grant.video, str) or not media.VIDEO_ID.fullmatch(grant.video)
+                    or not isinstance(grant.title, str) or not 1 <= len(grant.title) <= 200):
+                raise ValueError()
+            return grant
+        except (KeyError, TypeError, ValueError, media.ServiceError):
+            raise fail(503, "voice_authority_unavailable") from None
+
+
+class Authority:
+    """The existing Home API, using only a publishable key and the presented capability."""
+    def __init__(self, api_key):
+        if (not isinstance(api_key, str) or not 1 <= len(api_key) <= 8192
+                or any(not 33 <= ord(char) <= 126 for char in api_key)):
+            raise ValueError("Invalid voice API key")
+        self.api_key = api_key
+
+    def __call__(self, token):
+        conn = http.client.HTTPSConnection(media.HOME_ACCOUNT_HOST, timeout=3, context=media.TLS)
+        try:
+            conn.request("POST", "/rest/v1/rpc/nuvio_voice_resolve",
+                         json.dumps({"p_token": token}),
+                         {"Content-Type": "application/json", "apikey": self.api_key})
+            with conn.getresponse() as response:
+                if response.status in (401, 403):
+                    raise fail(401, "voice_unauthorized")
+                if response.status != 200:
+                    raise fail(503, "voice_authority_unavailable")
+                body = response.read(4097)
+                if len(body) > 4096:
+                    raise ValueError()
+                rows = json.loads(body)
+                if rows == []:
+                    raise fail(401, "voice_unauthorized")
+                if not isinstance(rows, list) or len(rows) != 1:
+                    raise ValueError()
+                return Preset.from_row(rows[0])
+        except (OSError, ValueError, http.client.HTTPException):
+            raise fail(503, "voice_authority_unavailable") from None
+        finally:
+            conn.close()
+
+
+@dataclass
+class Job:
+    preset: Preset
+    digest: bytes
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    created: float = field(default_factory=time.monotonic)
+    updated: float = field(default_factory=time.monotonic)
+    state: str = "starting"
+    error: str | None = None
+    session: str | None = None
+
+    def snapshot(self):
+        return {"jobId": self.id, "state": self.state, "error": self.error}
+
+
+class Voice:
+    def __init__(self, controller, authority, accounts, source_for, clock=time.monotonic, wait=time.sleep):
+        self.controller, self.authority, self.accounts = controller, authority, frozenset(accounts)
+        self.source_for, self.clock, self.wait = source_for, clock, wait
+        self.lock = threading.RLock()
+        self.slots = threading.BoundedSemaphore(2)
+        self.jobs, self.requests = {}, {}
+
+    def resolve(self, token):
+        preset = self.authority(token)
+        if preset.owner[0] not in self.accounts:
+            raise fail(403, "voice_unauthorized")
+        return preset
+
+    def recheck(self, token, preset):
+        if self.resolve(token) != preset:
+            raise fail(403, "voice_unauthorized")
+
+    def prune(self):
+        now = self.clock()
+        for key, job in list(self.jobs.items()):
+            if job.state != "starting" and now - job.updated > JOB_SECONDS and not self.still_playing(job):
+                del self.jobs[key]
+        for request, job in list(self.requests.items()):
+            if job.id not in self.jobs:
+                del self.requests[request]
+
+    def still_playing(self, job):
+        if job.state != "playing" or not job.session:
+            return False
+        try:
+            session = self.controller.owned(job.session, job.preset.owner)
+        except media.ServiceError:
+            return False
+        status = session.cast.media_controller.status if session.cast else None
+        return bool(status and self.controller.owns_media(session, status.content_id)
+                    and status.player_state in ("PLAYING", "PAUSED"))
+
+    def submit(self, authorization, body):
+        token = token_for(authorization)
+        if not isinstance(body, dict) or set(body) != {"requestId"}:
+            raise fail(400, "invalid_voice_request")
+        request = uuid_for(body["requestId"])
+        preset = self.resolve(token)
+        digest = hashlib.sha256(token.encode("ascii")).digest()
+        with self.lock:
+            self.prune()
+            existing = self.requests.get(request)
+            if existing:
+                if existing.preset != preset or not hmac.compare_digest(existing.digest, digest):
+                    raise fail(409, "invalid_voice_request")
+                return existing.snapshot()
+            if len(self.requests) >= MAX_REQUESTS:
+                raise fail(429, "voice_busy")
+            for job in self.jobs.values():
+                if (job.preset == preset and hmac.compare_digest(job.digest, digest)
+                        and (job.state == "starting" or self.clock() - job.updated <= DEDUPE_SECONDS
+                             or self.still_playing(job))):
+                    self.requests[request] = job
+                    return job.snapshot()
+            if len(self.jobs) >= MAX_JOBS or not self.slots.acquire(blocking=False):
+                raise fail(429, "voice_busy")
+            now = self.clock()
+            job = Job(preset, digest, created=now, updated=now)
+            self.jobs[job.id] = self.requests[request] = job
+            try:
+                threading.Thread(target=self.run, args=(job, token), daemon=True).start()
+            except Exception:
+                self.slots.release()
+                del self.jobs[job.id]
+                del self.requests[request]
+                raise fail(503, "voice_start_failed") from None
+            return job.snapshot()
+
+    def status(self, authorization, job_id):
+        token = token_for(authorization)
+        with self.lock:
+            self.prune()
+            job = self.jobs.get(uuid_for(job_id))
+            if not job or not hmac.compare_digest(job.digest, hashlib.sha256(token.encode("ascii")).digest()):
+                raise fail(404, "voice_job_missing")
+            return job.snapshot()
+
+    def finish(self, job, state, error=None):
+        with self.lock:
+            job.state, job.error, job.updated = state, error, self.clock()
+        # Never log bearer, account, source ID, title, media URL or receiver address.
+        print(json.dumps({"voiceJob": job.id[:8], "state": state, "error": error}), flush=True)
+
+    def run(self, job, token):
+        preset = job.preset
+        deadline = time.monotonic() + START_SECONDS
+        session = None
+        succeeded = False
+        try:
+            data = {"device": preset.device, "title": preset.title,
+                    "source": {"kind": "music", "id": preset.id.replace("-", ""),
+                               "profile": preset.profile, "video": preset.video}}
+            prepared = self.controller.prepare(preset.owner, data, {}, source_for=lambda owner, descriptor, headers:
+                self.source_for(owner, descriptor, headers, voice=True, deadline=deadline-70))
+            session = self.controller.owned(prepared["id"], preset.owner)
+            session.voice_owned = True
+            job.session = session.id
+            self.recheck(token, preset)
+            self.controller.start(session, 0, True)
+            receiver_deadline = min(deadline, time.monotonic() + session.startup_seconds)
+            seen_owned = False
+            while time.monotonic() < receiver_deadline:
+                receiver = session.cast.media_controller.status if session.cast else None
+                seen_owned = seen_owned or bool(receiver and self.controller.owns_media(session, receiver.content_id))
+                if receiver and seen_owned and receiver.idle_reason in ("CANCELLED", "INTERRUPTED"):
+                    raise fail(409, "voice_cancelled")
+                current = self.controller.status(session, touch=False)
+                if current["state"] == "playing" and receiver and self.controller.owns_media(session, receiver.content_id):
+                    self.recheck(token, preset)
+                    receiver = session.cast.media_controller.status if session.cast else None
+                    if not receiver or receiver.player_state != "PLAYING" or not self.controller.owns_media(session, receiver.content_id):
+                        raise fail(409, "voice_cancelled")
+                    succeeded = True
+                    self.finish(job, "playing")
+                    return
+                if current["state"] in ("finished", "disconnected"):
+                    raise fail(503, "cast_load_failed")
+                self.wait(0.5)
+            raise fail(504, "voice_deadline")
+        except media.ServiceError as error:
+            code = error.code if error.code in ERRORS else "voice_start_failed"
+            self.finish(job, "busy" if code == "cast_receiver_busy" else "failed", code)
+        except Exception:
+            self.finish(job, "failed", "voice_start_failed")
+        finally:
+            try:
+                if session and not session.closed and not succeeded and not session.disconnect_pending:
+                    if session.started:
+                        # Existing stop checks the exact receiver app and owned content.
+                        self.controller.stop(session)
+                    else:
+                        self.controller.release(session, stop_receiver=False)
+            except media.ServiceError:
+                # Existing disconnectPending/janitor retains and retries exact ownership.
+                pass
+            finally:
+                self.slots.release()

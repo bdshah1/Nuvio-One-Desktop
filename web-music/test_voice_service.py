@@ -1,0 +1,183 @@
+import http.client
+import json
+import threading
+import time
+import unittest
+import uuid
+from unittest.mock import Mock
+
+from cast_service import Controller, Source, serve
+from media_service import MIME_HLS, ServiceError
+from test_cast_service import DEVICE, MARKER, FakeDevices
+from voice_service import Preset, Voice, START_PATH, VOICE_PREFIX
+
+
+ACCOUNT = str(uuid.uuid4())
+PROFILE = str(uuid.uuid4())
+PRESET = Preset(str(uuid.uuid4()), (ACCOUNT, PROFILE), 1, DEVICE, "fixture1234", "Fixture song")
+TOKEN = "b" * 64
+AUTH = "Bearer " + TOKEN
+
+
+class VoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.devices = FakeDevices()
+        self.release = Mock()
+        self.source = Mock(return_value=Source(MIME_HLS, entry="audio.m3u8", release=self.release))
+        self.authority = Mock(side_effect=self.resolve)
+        self.controller = Controller("http://10.54.8.11:8103", self.devices, lambda *_: PRESET.owner, self.source)
+        self.voice = Voice(self.controller, self.authority, {ACCOUNT}, self.source)
+        self.server = serve(self.controller, "127.0.0.1", 0, MARKER, self.voice)
+        self.devices.media.play_media.side_effect = self.playing
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.controller.close)
+
+    @staticmethod
+    def resolve(token):
+        if token != TOKEN:
+            raise ServiceError(401, "voice_unauthorized")
+        return PRESET
+
+    def playing(self, url, *_args, **_kwargs):
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.media.status.content_id = url
+        self.devices.media.status.player_state = "PLAYING"
+        self.devices.media.status.idle_reason = None
+
+    def request(self, method, path, data=None, auth=AUTH, marker=MARKER):
+        headers = {"Content-Type": "application/json"}
+        if auth is not None:
+            headers["Authorization"] = auth
+        if marker is not None:
+            headers["X-Nuvio-Cast-LAN"] = marker
+        body = json.dumps(data) if data is not None else None
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            result = connection.getresponse()
+            return result.status, json.loads(result.read())
+        finally:
+            connection.close()
+
+    @staticmethod
+    def body():
+        return {"requestId": str(uuid.uuid4())}
+
+    def terminal(self, job):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            value = self.voice.status(AUTH, job["jobId"])
+            if value["state"] != "starting":
+                return value
+            time.sleep(0.025)
+        self.fail("voice job did not reach terminal state")
+
+    def test_unauthorized_disabled_and_strict_body(self):
+        self.assertEqual(self.request("POST", START_PATH, self.body(), auth=None)[0], 401)
+        self.assertEqual(self.request("POST", START_PATH, self.body(), auth="Bearer " + "c" * 64)[0], 401)
+        self.assertEqual(self.request("POST", START_PATH, self.body(), marker=None)[0], 403)
+        self.assertEqual(self.request("POST", START_PATH, {**self.body(), "device": DEVICE})[0], 400)
+        self.assertEqual(self.request("POST", START_PATH + "?url=x", self.body())[0], 404)
+        self.server.voice = None
+        self.assertEqual(self.request("POST", START_PATH, self.body())[0], 404)
+        self.source.assert_not_called()
+
+    def test_confirmed_playback_and_idempotency(self):
+        data = self.body()
+        status, job = self.request("POST", START_PATH, data)
+        self.assertEqual(status, 202)
+        confirmed = self.terminal(job)
+        self.assertEqual(confirmed, {"jobId": job["jobId"], "state": "playing", "error": None})
+        self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + job["jobId"])[1], confirmed)
+        self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + job["jobId"], auth="Bearer " + "c" * 64)[0], 404)
+        self.assertEqual(self.request("POST", START_PATH, data)[1], confirmed)
+        self.assertEqual(self.request("POST", START_PATH, self.body())[1], confirmed)
+        self.source.assert_called_once()
+        self.assertEqual(self.source.call_args.kwargs["voice"], True)
+        self.devices.media.play_media.assert_called_once()
+        self.assertEqual(len(self.controller.active(PRESET.owner)), 1)
+        self.controller.stop(next(iter(self.controller.sessions.values())))
+        self.release.assert_called_once()
+
+    def test_google_duplicate_while_source_is_preparing(self):
+        entered, proceed = threading.Event(), threading.Event()
+
+        def source(*_args, **_kwargs):
+            entered.set()
+            if not proceed.wait(2):
+                raise ServiceError(503, "cast_source_unavailable")
+            return Source(MIME_HLS, entry="audio.m3u8", release=self.release)
+
+        self.source.side_effect = source
+        first = self.voice.submit(AUTH, self.body())
+        try:
+            self.assertTrue(entered.wait(1))
+            second = self.voice.submit(AUTH, self.body())
+            self.assertEqual(first["jobId"], second["jobId"])
+        finally:
+            proceed.set()
+        self.assertEqual(self.terminal(first)["state"], "playing")
+        self.devices.media.play_media.assert_called_once()
+
+    def test_foreign_receiver_is_never_stopped(self):
+        self.devices.receiver.is_idle = False
+        self.devices.receiver.status.app_id = "FOREIGN_APP"
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["state"], "busy")
+        self.devices.media.play_media.assert_not_called()
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+        deadline = time.monotonic() + 1
+        while not self.release.called and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.release.assert_called_once()
+
+    def test_revocation_while_preparing_releases_without_load(self):
+        self.authority.side_effect = [PRESET, ServiceError(401, "voice_unauthorized")]
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["error"], "voice_unauthorized")
+        self.devices.media.play_media.assert_not_called()
+        deadline = time.monotonic() + 1
+        while not self.release.called and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.release.assert_called_once()
+
+    def test_native_cancel_never_restarts(self):
+        def cancelled(url, *_args, **_kwargs):
+            self.devices.receiver.status.app_id = "CC1AD845"
+            self.devices.media.status.content_id = url
+            self.devices.media.status.player_state = "IDLE"
+            self.devices.media.status.idle_reason = "CANCELLED"
+
+        self.devices.media.play_media.side_effect = cancelled
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["error"], "voice_cancelled")
+        self.devices.media.play_media.assert_called_once()
+
+    def test_source_failure_leaves_no_reservation(self):
+        self.source.side_effect = ServiceError(503, "cast_source_unavailable")
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["error"], "cast_source_unavailable")
+        self.assertFalse(self.controller.reservations)
+        self.assertFalse(self.controller.sessions)
+        self.devices.media.play_media.assert_not_called()
+
+    def test_uncertain_load_stops_exact_owned_receiver(self):
+        def lost_reply(url, *args, **kwargs):
+            self.playing(url, *args, **kwargs)
+            raise OSError("LOAD response lost")
+
+        self.devices.media.play_media.side_effect = lost_reply
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["error"], "cast_load_failed")
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
+        self.release.assert_called_once()
+        self.assertFalse(self.controller.sessions)
+
+    def test_stale_job_after_restart_is_terminal(self):
+        self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + str(uuid.uuid4()))[0], 404)
+        self.source.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
