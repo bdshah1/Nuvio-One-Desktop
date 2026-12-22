@@ -21,7 +21,8 @@ UUID = re.compile(r"[a-f0-9-]{36}")
 MEDIA_PATH = re.compile(MEDIA + r"/([a-f0-9]{32})/([a-f0-9]{64})/(file|[a-zA-Z0-9._/-]{1,150})")
 SENDER_PATH = re.compile(CONTROL + r"/(next|chunk)/([a-f0-9]{32})(?:/([a-f0-9]{32}))?")
 MAX_SESSIONS = 2
-MAX_QUEUE = 12
+MAX_QUEUE = 500
+MAX_PREPARE_BODY = 512 * 1024
 FIRST_USE = 120
 IDLE_SECONDS = 300
 MAX_SECONDS = 8 * 3600
@@ -484,12 +485,14 @@ class Handler(media.Handler):
             return
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise fault(403, "cross_site_request")
-        data = self.json_body()
+        action = self.path.removeprefix(CONTROL + "/")
+        # Loaded Music catalogs and likes can contain up to 500 items. The
+        # complete validated metadata queue is sent before playback begins.
+        data = self.json_body(MAX_PREPARE_BODY if action == "prepare" else 4096)
         profile = data.get("profile")
         if type(profile) is not int or not 1 <= profile <= 6:
             raise fault(403, "profile_unverified")
         owner = controller.verify(self.headers.get("Authorization"), self.headers.get("apikey"), profile, media.canonical_uuid(data.get("profileUuid")))
-        action = self.path.removeprefix(CONTROL + "/")
         if action == "devices":
             self.reply_json(200, {"devices": controller.devices.list()})
             return

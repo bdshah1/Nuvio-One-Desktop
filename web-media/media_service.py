@@ -1303,16 +1303,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def reply_json(self, status, data, cookie=None):
         self.reply(Upstream(status, "application/json", json.dumps(data).encode()), cookie)
 
-    def json_body(self):
+    def json_body(self, max_size=4096):
         lengths = self.headers.get_all("Content-Length", [])
         if (
-            len(lengths) != 1 or not lengths[0].isdecimal() or len(lengths[0]) > 5
+            len(lengths) != 1 or not lengths[0].isdecimal() or len(lengths[0]) > max(5, len(str(max_size)))
             or self.headers.get("Transfer-Encoding")
             or self.headers.get_content_type() != "application/json"
         ):
             raise ServiceError(400, "invalid_body")
         size = int(lengths[0])
-        if not 1 <= size <= 4096:
+        if not 1 <= size <= max_size:
             raise ServiceError(413, "body_too_large")
         try:
             body = self.rfile.read(size)

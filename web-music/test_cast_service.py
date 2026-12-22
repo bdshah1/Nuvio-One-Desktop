@@ -214,6 +214,17 @@ class CastTests(unittest.TestCase):
         self.controller.release(session)
         release.assert_called_once()
 
+    def test_large_online_queue_is_retained_before_playback(self):
+        self.controller.source_for = lambda *_: Source(MIME_HLS, entry="index.m3u8", next_music=Mock())
+        queue = [{"video": f"track{i:06}", "title": f"Track {i}: " + "Music " * 10} for i in range(100)]
+        request = json.dumps({"profile": 1, "profileUuid": DEVICE, "device": DEVICE, "title": "Playlist", "source": {"kind": "music", "id": "fixture", "queue": queue}}).encode()
+        self.assertGreater(len(request), 4096)
+        status, _, body = self.request("POST", "/cast/web/prepare", request, **{"Content-Type": "application/json", "X-Nuvio-Cast-LAN": MARKER})
+        self.assertEqual(status, 200)
+        session = self.controller.owned(json.loads(body)["id"], OWNER)
+        self.assertEqual(session.queue, [(item["video"], item["title"]) for item in queue])
+        self.controller.release(session)
+
     def test_queue_load_failure_restores_original_grant_and_releases_new_source(self):
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
         session = self.controller.owned(data["id"], OWNER)
