@@ -219,7 +219,7 @@ class MusicTests(unittest.TestCase):
             def request(video_id):
                 return {'requestId':str(uuid.uuid4()),'provider':'youtube','id':video_id,'kind':'music','quality':'standard','purpose':'download'}
             try:
-                with patch('music_service.__file__',str(base/'music_service.py')),patch('music_service.MAX_AUDIO',1024*1024):
+                with patch('music_service.__file__',str(base/'music_service.py')),patch('music_service.MAX_SOURCE',1024*1024):
                     too_large=service.start(owner,request('abcdefghijk'))
                     deadline=time.monotonic()+6
                     while too_large.state=='preparing' and time.monotonic()<deadline:time.sleep(.05)
@@ -239,6 +239,28 @@ class MusicTests(unittest.TestCase):
                     while cancelled.directory.exists() and time.monotonic()<deadline:time.sleep(.05)
                     self.assertFalse(cancelled.directory.exists())
                     self.assertTrue(service.preparing.acquire(timeout=3));service.preparing.release()
+            finally:service.closed.set()
+
+    def test_long_audio_source_and_output_budget(self):
+        from music_service import MAX_AUDIO, MAX_SOURCE, QUALITIES
+        self.assertGreater(MAX_AUDIO, 14400 * max(QUALITIES.values()) * 1000 / 8 * 1.20 + 262144)
+        self.assertGreater(MAX_SOURCE, MAX_AUDIO)
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            script=base/'youtube_download.py'
+            script.write_text("import json,pathlib,sys\n"
+                              "directory=pathlib.Path(sys.argv[4]);limit=int(sys.argv[5])\n"
+                              "assert limit>100*1024*1024\n"
+                              "with (directory/'source.140.m4a').open('wb') as f:f.truncate(100*1024*1024)\n"
+                              "print(json.dumps({'filenames':['source.140.m4a'],'duration':5400}))\n",encoding='utf-8')
+            service=DownloadService(base/'jobs',LocalLibrary())
+            source=base/'source';source.mkdir()
+            job=SimpleNamespace(source_id='abcdefghijk',kind='music',quality='standard',cancelled=threading.Event())
+            try:
+                with patch('music_service.__file__',str(base/'music_service.py')):
+                    paths,duration=service.download_source(job,source)
+                self.assertEqual(duration,5400)
+                self.assertEqual(paths[0].stat().st_size,100*1024*1024)
             finally:service.closed.set()
 
     def test_stream_route_and_scope(self):
