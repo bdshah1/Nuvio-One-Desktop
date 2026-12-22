@@ -17,6 +17,11 @@ ART_HOSTS = frozenset({"i.ytimg.com", "i9.ytimg.com", "yt3.ggpht.com", "lh3.goog
 ID = re.compile(r"[A-Za-z0-9_-]{3,160}")
 MAX_CATALOG_RESPONSE = 8 * 1024 * 1024
 
+def long_radio_track(track):
+    # Prefer individual recordings in a radio rotation. Keep longer works
+    # available, particularly for classical, ambient and spoken genres.
+    return (track.get("duration") or 0)>15*60
+
 def text(value, limit=220):
     return value.strip()[:limit] if isinstance(value, str) else ""
 
@@ -142,7 +147,7 @@ class Catalog:
             card=self.card(item)
             if card and card["kind"]=="song":
                 cards.append(card)
-        return cards
+        return sorted(cards,key=long_radio_track)
 
     def radio_genre_tracks(self,client,params):
         from ytmusicapi.parsers.browsing import parse_mixed_content
@@ -165,25 +170,46 @@ class Catalog:
         return self.radio_tracks(result.get("tracks"))
 
     def radio_prompt_tracks(self,client,prompt):
+        from ytmusicapi.exceptions import YTMusicError
+
+        def match_key(value):
+            return re.sub(r"[\W_]+","",value.casefold())
+
         parts=[value.strip() for value in re.split(r"[+,]",prompt)]
         if 2<=len(parts)<=3 and all(parts):
             # Separate explicit artist names when the catalog confirms them.
             # Commas and plus signs also appear in mood prompts, so search the
             # whole prompt if any part cannot be matched to an artist credit.
-            def artist_key(value):
-                return re.sub(r"[\W_]+","",value.casefold())
             matched=[]
             for part in parts:
                 tracks=self.radio_tracks(client.search(part,filter="songs",limit=12))
-                key=artist_key(part)
+                key=match_key(part)
                 track=next((item for item in tracks if item["id"] not in {row["id"] for row in matched}
-                            and any(artist_key(name)==key for name in item["artist"].split(", "))),None)
+                            and any(match_key(name)==key for name in item["artist"].split(", "))),None)
                 if not track:
                     break
                 matched.append(track)
             if len(matched)==len(parts):
                 return matched
-        return self.radio_tracks(client.search(prompt,filter="songs",limit=12))
+
+        # Exact genre/mood editorial collections contain individual tracks
+        # matched to the topic, unlike song search which may rank long DJ
+        # compilations or songs sharing the requested words first.
+        tracks=[]
+        try:
+            results=client.search(prompt,filter="featured_playlists",limit=10)
+            key=match_key(prompt)
+            collection=next((card for card in self.shelf("Radio",results,"playlist")["items"]
+                             if card["kind"]=="playlist" and card["id"].removeprefix("VL").startswith("RDCLAK")
+                             and match_key(card["title"])==key),None)
+            if collection:
+                result=client.get_playlist(collection["id"].removeprefix("VL"),limit=12)
+                tracks=self.radio_tracks(result.get("tracks"))
+        except (YTMusicError,OSError,KeyError,TypeError,IndexError,ValueError,ServiceError):
+            pass
+        if not tracks:
+            tracks=self.radio_tracks(client.search(prompt,filter="songs",limit=12))
+        return [track for track in tracks if not long_radio_track(track)] or tracks
 
     def radio(self, data):
         from ytmusicapi.exceptions import YTMusicError
@@ -293,7 +319,7 @@ class Catalog:
                     break
             pools=active
         title=prompt or ", ".join(artist_names) or "Radio"
-        return {"rows":[{"title":text(title,120),"items":tracks}],"seedIds":seeds}
+        return {"rows":[{"title":text(title,120),"items":sorted(tracks,key=long_radio_track)}],"seedIds":seeds}
 
     def bollywood(self):
         from ytmusicapi.exceptions import YTMusicError

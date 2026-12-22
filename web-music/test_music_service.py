@@ -70,7 +70,9 @@ class MusicTests(unittest.TestCase):
         client.get_watch_playlist.side_effect=lambda videoId,radio,limit:{"tracks":pools[videoId]}
         catalog=Catalog(Artwork(),client_factory=lambda:client)
         result=catalog.page({"action":"radio","prompt":"90s Bollywood romance"})
-        client.search.assert_called_once_with("90s Bollywood romance",filter="songs",limit=12)
+        self.assertEqual([(call.args[0],call.kwargs) for call in client.search.call_args_list],[
+            ("90s Bollywood romance",{"filter":"featured_playlists","limit":10}),
+            ("90s Bollywood romance",{"filter":"songs","limit":12})])
         self.assertEqual(result["seedIds"],[a["videoId"],c["videoId"],d["videoId"]])
         items=result["rows"][0]["items"]
         self.assertEqual([x["id"] for x in items],[a["videoId"],c["videoId"],e["videoId"],f["videoId"],d["videoId"]])
@@ -81,7 +83,7 @@ class MusicTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["radio"] is True and call.kwargs["limit"]==25 for call in client.get_watch_playlist.call_args_list))
         refill=catalog.page({"action":"radio","seedIds":result["seedIds"],"excludeIds":[x["id"] for x in items]})
         self.assertEqual(refill["rows"][0]["items"],[])
-        client.search.assert_called_once()
+        self.assertEqual(client.search.call_count,2)
 
     def test_radio_artist_surprise_and_request_validation(self):
         from ytmusicapi.exceptions import YTMusicUserError
@@ -135,10 +137,39 @@ class MusicTests(unittest.TestCase):
         client.search.reset_mock()
         page=catalog.page({"action":"radio","prompt":"90s Bollywood, romance"})
         self.assertEqual(page["seedIds"],[a["videoId"],b["videoId"]])
-        self.assertEqual([call.args[0] for call in client.search.call_args_list],["90s Bollywood","90s Bollywood, romance"])
+        self.assertEqual([(call.args[0],call.kwargs["filter"]) for call in client.search.call_args_list],[
+            ("90s Bollywood","songs"),("90s Bollywood, romance","featured_playlists"),("90s Bollywood, romance","songs")])
         client.get_watch_playlist.return_value={"tracks":[]}
         page=catalog.page({"action":"radio","seedIds":[a["videoId"]]})
         self.assertEqual(page["rows"][0]["items"],[])
+
+    def test_radio_prefers_exact_editorial_collection_and_individual_recordings(self):
+        long={"title":"Nonstop Mix","videoId":"lllllllllll","artist":"DJ","duration":"1:17:52"}
+        a={"title":"First song","videoId":"aaaaaaaaaaa","artist":"Singer A","duration":"3:30"}
+        b={"title":"Second song","videoId":"bbbbbbbbbbb","artist":"Singer B","duration":"4:15"}
+        c={"title":"Third song","videoId":"ccccccccccc","artist":"Singer C","duration":"5:10"}
+        client=Mock()
+        client.search.return_value=[{"title":"Bollywood Essentials","browseId":"VLRDCLAKother","resultType":"playlist"},
+                                    {"title":"Bollywood Party","browseId":"VLRDCLAKparty","resultType":"playlist"}]
+        client.get_playlist.return_value={"tracks":[long,a,b,c]}
+        client.get_watch_playlist.return_value={"tracks":[long,a,b,c]}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        page=catalog.page({"action":"radio","prompt":"Bollywood party"})
+        self.assertEqual(page["seedIds"],[a["videoId"],b["videoId"],c["videoId"]])
+        client.search.assert_called_once_with("Bollywood party",filter="featured_playlists",limit=10)
+        client.get_playlist.assert_called_once_with("RDCLAKparty",limit=12)
+        self.assertEqual([x["id"] for x in page["rows"][0]["items"]],[a["videoId"],b["videoId"],c["videoId"],long["videoId"]])
+
+        # An unavailable editorial collection falls back to ordinary search;
+        # a long-only genre remains playable rather than being filtered out.
+        from ytmusicapi.exceptions import YTMusicUserError
+        client.get_playlist.side_effect=YTMusicUserError("Unavailable")
+        client.search.side_effect=lambda query,filter,limit:client.search.return_value if filter=="featured_playlists" else [long,a,b,c]
+        fallback=catalog.page({"action":"radio","prompt":"Bollywood party"})
+        self.assertEqual(fallback["seedIds"],[a["videoId"],b["videoId"],c["videoId"]])
+        client.search.side_effect=lambda query,filter,limit:[] if filter=="featured_playlists" else [long]
+        long_only=catalog.page({"action":"radio","prompt":"Symphonic works"})
+        self.assertEqual(long_only["seedIds"],[long["videoId"]])
 
     def test_bollywood_editorial_collections_and_optional_label_failure(self):
         from ytmusicapi.parsers.explore import CAROUSEL_TITLE, SECTION_LIST, SINGLE_COLUMN_TAB
