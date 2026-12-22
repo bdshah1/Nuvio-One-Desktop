@@ -356,23 +356,54 @@ class Controller:
         with session.lock:
             if session.closed or session.started:
                 raise fault(409, "cast_already_started")
-            cast = self.devices.connect(session.device)
-            session.cast = cast
-            if not cast.is_idle:
-                # A default receiver can be idle even though its app is open.
-                cast.media_controller.update_status()
-                time.sleep(0.3)
-                state = cast.media_controller.status.player_state
-                if state != "IDLE" or not cast.status or cast.status.app_id != "CC1AD845":
-                    self.release(session)
-                    raise fault(409, "cast_receiver_busy")
+            try:
+                cast = self.devices.connect(session.device)
+                session.cast = cast
+                if not cast.is_idle:
+                    self.check_receiver_available(cast)
+            except media.ServiceError as error:
+                self.record(session, "start_failed", reason=error.code)
+                self.release(session, stop_receiver=False)
+                raise
             try:
                 session.last_position = position
                 self.load(session, position, autoplay)
                 self.record(session, "started")
             except Exception:
+                self.record(session, "start_failed", reason="cast_load_failed")
                 self.release(session)
                 raise fault(503, "cast_load_failed") from None
+
+    @staticmethod
+    def check_receiver_available(cast):
+        if not cast.status or cast.status.app_id != "CC1AD845":
+            raise fault(409, "cast_receiver_busy")
+        # An open Default Media Receiver can return an empty MEDIA_STATUS.
+        # PyChromecast leaves its cached player state unchanged in that case.
+        completed = threading.Event()
+        replies = []
+
+        def reply(ok, response):
+            replies.append(response if ok else None)
+            completed.set()
+
+        try:
+            cast.media_controller.update_status(callback_function=reply)
+        except Exception:
+            raise fault(503, "cast_receiver_unavailable") from None
+        if not completed.wait(5):
+            raise fault(503, "cast_receiver_unavailable")
+        response = replies[0]
+        if not isinstance(response, dict) or response.get("type") != "MEDIA_STATUS" or not isinstance(response.get("status"), list):
+            raise fault(503, "cast_receiver_unavailable")
+        if not cast.status or cast.status.app_id != "CC1AD845":
+            raise fault(409, "cast_receiver_busy")
+        for row in response["status"]:
+            if not isinstance(row, dict) or row.get("playerState") != "IDLE":
+                raise fault(409, "cast_receiver_busy")
+            extended = row.get("extendedStatus", {})
+            if not isinstance(extended, dict) or extended.get("playerState") not in (None, "IDLE"):
+                raise fault(409, "cast_receiver_busy")
 
     def load(self, session, position, autoplay):
         if session.source.native_items:

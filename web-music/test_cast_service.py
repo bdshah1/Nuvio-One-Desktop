@@ -349,6 +349,50 @@ class CastTests(unittest.TestCase):
         self.devices.media.play_media.assert_not_called()
         self.devices.media.stop.assert_not_called()
 
+    def test_empty_default_receiver_accepts_relay_video(self):
+        prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie",
+            "source": {"kind": "relay", "id": "fixture"}}, {})
+        session = self.controller.owned(prepared["id"], OWNER)
+        self.devices.receiver.is_idle = False
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.media.status.player_state = "UNKNOWN"
+        self.devices.media.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](
+            True, {"type": "MEDIA_STATUS", "status": []})
+        self.controller.start(session, 12, True)
+        self.assertTrue(session.started)
+        self.devices.media.play_media.assert_called_once()
+        self.assertEqual(self.devices.media.play_media.call_args.args[:2], (session.url, MIME_HLS))
+
+    def test_fresh_default_receiver_status_protects_active_playback(self):
+        self.devices.receiver.is_idle = False
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.media.status.player_state = "IDLE"
+        for row in ({"playerState": "PLAYING"}, {"playerState": "PAUSED"},
+                    {"playerState": "BUFFERING"},
+                    {"playerState": "IDLE", "extendedStatus": {"playerState": "LOADING"}}):
+            with self.subTest(row=row):
+                session, _ = self.local()
+                self.devices.media.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](
+                    True, {"type": "MEDIA_STATUS", "status": [row]})
+                with self.assertRaises(ServiceError) as error:
+                    self.controller.start(session, 0, True)
+                self.assertEqual(error.exception.code, "cast_receiver_busy")
+                self.assertTrue(session.closed)
+        self.devices.media.play_media.assert_not_called()
+        self.devices.media.stop.assert_not_called()
+
+    def test_unacknowledged_default_receiver_status_is_unavailable(self):
+        session, _ = self.local()
+        self.devices.receiver.is_idle = False
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.media.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](False, None)
+        with self.assertRaises(ServiceError) as error:
+            self.controller.start(session, 0, True)
+        self.assertEqual(error.exception.code, "cast_receiver_unavailable")
+        self.assertTrue(session.closed)
+        self.devices.media.play_media.assert_not_called()
+        self.devices.media.stop.assert_not_called()
+
 
 class RangeTests(unittest.TestCase):
     def test_ranges(self):
