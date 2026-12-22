@@ -457,6 +457,19 @@ class CastTests(unittest.TestCase):
                 self.assertEqual(self.controller.status(session)["state"], "disconnected")
                 self.controller.release(session)
 
+    def test_onetube_load_uses_verified_segment_formats(self):
+        sid="1"*32
+        grant=f"/onetube/web/media/receiver/{sid}/{'2'*64}/master.m3u8"
+        with patch("cast_sources.owner_call",return_value={"url":grant,"audioFormat":"aac","videoFormat":"mpeg2_ts","live":False}):
+            source=factory(None,None)(OWNER,{"kind":"onetube","id":sid,"video":"aqz-KE-bpKQ","profile":1},{})
+        self.assertEqual(source.external,grant)
+        self.assertEqual(source.info,{"hlsSegmentFormat":"aac","hlsVideoSegmentFormat":"mpeg2_ts"})
+        self.controller.source_for=lambda *_:source
+        prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Fixture video","source":{"kind":"onetube","id":sid}}, {})
+        session=self.controller.owned(prepared["id"],OWNER)
+        self.controller.start(session,0,True)
+        self.assertEqual(self.devices.media.play_media.call_args.kwargs["media_info"],source.info)
+
     def test_network_startup_does_not_delay_confirmed_playback_or_explicit_error(self):
         prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie",
             "source": {"kind": "relay", "id": "fixture"}}, {})

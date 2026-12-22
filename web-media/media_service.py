@@ -592,6 +592,7 @@ class Session:
         self.receiver_secret = ""
         self.receiver_deadline = 0
         self.receiver_idle = 0
+        self.receiver_master = b""
         self.handle_key = secrets.token_bytes(32)
         self.video_id = video_id
         self.owner = owner
@@ -737,6 +738,7 @@ class Session:
             self.compact_playlists.clear()
             self.playlist_locks.clear()
             self.master = b""
+            self.receiver_master = b""
             self.budget.release(self.target_bytes)
             self.target_bytes = 0
 
@@ -850,6 +852,52 @@ def build_master(body, source, session):
     for line, uri in selected:
         header.extend((line, uri))
     return ("\n".join(header) + "\n").encode()
+
+
+def cast_master(master):
+    """Select a stable AVC/AAC rendition and its matching default audio."""
+    lines = master.decode().splitlines()
+    variants = []
+    audio_rows = []
+    for index, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF:") and index + 1 < len(lines):
+            attrs = attributes(line)
+            size = re.fullmatch(r"\d+x(\d+)", attrs.get("RESOLUTION", ""))
+            if size:
+                height = int(size.group(1))
+                try: rate = float(attrs.get("FRAME-RATE", "30"))
+                except ValueError: rate = 30
+                variants.append((height, rate, line, lines[index+1], attrs))
+        elif line.startswith("#EXT-X-MEDIA:"):
+            audio_rows.append((line, attributes(line)))
+    if not variants:
+        raise upstream_error("no_browser_hls")
+    _, _, line, uri, attrs = min(variants, key=lambda item: (item[0]>720, item[1]>30, "mp4a.40.2" not in item[4].get("CODECS", ""), abs(720-item[0])))
+    group = attrs.get("AUDIO")
+    matching = [(row, values) for row, values in audio_rows if values.get("TYPE")=="AUDIO" and values.get("GROUP-ID")==group]
+    audio = next((item for item in matching if item[1].get("DEFAULT")=="YES"), matching[0] if matching else None)
+    output = [row for row in lines if row=="#EXTM3U" or row.startswith(("#EXT-X-VERSION:", "#EXT-X-INDEPENDENT-SEGMENTS"))]
+    if audio:
+        output.append(audio[0])
+    for name, kind in (("SUBTITLES", "SUBTITLES"), ("CLOSED-CAPTIONS", "CLOSED-CAPTIONS")):
+        output.extend(row for row, values in audio_rows if values.get("TYPE")==kind and values.get("GROUP-ID")==attrs.get(name))
+    output.extend((line, uri))
+    return ("\n".join(output)+"\n").encode(), uri, audio[1].get("URI") if audio else None
+
+
+def packed_audio_format(data):
+    # YouTube sometimes labels ID3-timestamped packed AAC as a .ts resource.
+    # Inspect the elementary-stream header after the ID3 tag, if present.
+    offset = 0
+    if data[:3]==b"ID3" and len(data)>=10:
+        offset = 10
+        for index, value in enumerate(data[6:10]):
+            offset += (value & 127) << (7*(3-index))
+        if data[5] & 0x10:
+            offset += 10
+    if len(data)>offset+1 and data[offset]==0xff and data[offset+1]&0xf6==0xf0:
+        return "aac"
+    return "ts"
 
 
 def rewrite_media_lines(lines, source, session, segment_handle):
@@ -1090,17 +1138,49 @@ class MediaService:
             session.last_used = now
             return session
 
-    def receiver_url(self, key, video_id, owner):
+    def receiver_grant(self, key, video_id, owner):
         with self.lock:
             now = self.clock()
             self.prune(now)
             session = self.sessions.get(key)
             if not session or session.owner != owner or session.video_id != video_id:
                 raise ServiceError(403, "profile_unverified")
+        master, video, audio = cast_master(session.get_master())
+        video_playlist = self.receiver_source(session, video).body
+        video_format = "fmp4" if b"#EXT-X-MAP:" in video_playlist else "mpeg2_ts"
+        audio_format = "fmp4" if video_format=="fmp4" else "ts"
+        if audio:
+            audio_playlist = self.receiver_source(session, audio).body
+            if b"#EXT-X-MAP:" in audio_playlist:
+                audio_format = "fmp4"
+            else:
+                first = next((line for line in audio_playlist.decode().splitlines() if line and not line.startswith("#")), None)
+                if not first:
+                    raise upstream_error("no_browser_hls")
+                audio_format = packed_audio_format(self.receiver_source(session, first).body[:8192])
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            if self.sessions.get(key) is not session:
+                raise ServiceError(410, "session_expired")
+            session.receiver_master = master
             session.receiver_secret = secrets.token_hex(32)
             session.receiver_deadline = min(session.expires_at, now + SESSION_TTL)
             session.receiver_idle = now + 120
-            return f"{PREFIX}/receiver/{key}/{session.receiver_secret}/master.m3u8"
+            return {"url":f"{PREFIX}/receiver/{key}/{session.receiver_secret}/master.m3u8", "videoFormat":video_format, "audioFormat":audio_format, "live":session.is_live is True}
+
+    def receiver_url(self, key, video_id, owner):
+        return self.receiver_grant(key, video_id, owner)["url"]
+
+    def receiver_source(self, session, original, byte_range=None):
+        if original.startswith(f"{PREFIX}/session/{session.key}/"):
+            compact = COMPACT_SEGMENT_PATH.fullmatch(original)
+            path = SESSION_PATH.fullmatch(original)
+            if compact:
+                return self.compact_segment(*compact.groups(), session.cookie, byte_range)
+            if path:
+                return self.media(*path.groups(), session.cookie, byte_range)
+        raise ServiceError(404, "not_found")
 
     def receiver_media(self, key, secret, child, byte_range):
         with self.lock:
@@ -1110,19 +1190,13 @@ class MediaService:
             if not session or not session.receiver_secret or not secrets.compare_digest(session.receiver_secret, secret) or now >= min(session.receiver_deadline, session.receiver_idle):
                 raise ServiceError(403, "media_access_denied")
             session.receiver_idle = now + 300
-            cookie = session.cookie
-        original = f"{PREFIX}/session/{key}/{child}"
-        compact = COMPACT_SEGMENT_PATH.fullmatch(original)
-        path = SESSION_PATH.fullmatch(original)
-        if compact:
-            response = self.compact_segment(*compact.groups(), cookie, byte_range)
-        elif path:
-            response = self.media(*path.groups(), cookie, byte_range)
-        else:
-            raise ServiceError(404, "not_found")
+            master = session.receiver_master
+        response = Upstream(200, MIME_HLS, master) if child=="master.m3u8" else self.receiver_source(session, f"{PREFIX}/session/{key}/{child}", byte_range)
         if response.content_type == MIME_HLS:
             receiver = f"{PREFIX}/receiver/{key}/{secret}/"
             response = Upstream(response.status, response.content_type, response.body.replace(f"{PREFIX}/session/{key}/".encode(), receiver.encode()), response.content_range, response.history_delivery)
+        elif response.status == 200 and response.content_type in ("video/mp2t", "audio/mp2t") and packed_audio_format(response.body[:8192]) == "aac":
+            response = Upstream(response.status, "audio/aac", response.body, response.content_range, response.history_delivery)
         return response
 
     def record_media_delivery(self, key):
@@ -1377,7 +1451,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.endswith("/receiver"):
             if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
                 raise ServiceError(400, "invalid_session")
-            self.reply_json(200, {"url": self.server.service.receiver_url(session_id, video_id, owner)})
+            self.reply_json(200, self.server.service.receiver_grant(session_id, video_id, owner))
         elif self.path.endswith("/close"):
             if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
                 raise ServiceError(400, "invalid_session")

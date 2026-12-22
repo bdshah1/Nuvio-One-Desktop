@@ -437,6 +437,34 @@ class MediaTests(unittest.TestCase):
         with self.assertRaises(ServiceError):
             self.service.receiver_media(key, secret, child, None)
 
+    def test_cast_receiver_probes_ts_video_and_id3_packed_aac(self):
+        plain = b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nfragment.ts\n#EXT-X-ENDLIST\n"
+        packed = b"ID3\x04\x00\x00\x00\x00\x00\x01\x00\xff\xf1" + b"\x00"*300
+        def transport_fetch(url, limit, **kwargs):
+            if url == MASTER_URL:
+                return Upstream(200, MIME_HLS, MASTER)
+            if url.endswith("index.m3u8"):
+                return Upstream(200, MIME_HLS, plain)
+            return Upstream(200, "video/mp2t", packed if "/audio/" in url else (b"\x47"+b"\x00"*187)*3)
+        service=MediaService(resolver,transport_fetch,lambda:self.now)
+        _,session=service.open(VIDEO,OWNER)
+        master_before=session.get_master()
+        grant=service.receiver_grant(session.key,VIDEO,OWNER)
+        self.assertEqual((grant["videoFormat"],grant["audioFormat"]),("mpeg2_ts","aac"))
+        key,secret,child=grant["url"].removeprefix(PREFIX+"/receiver/").split("/",2)
+        root=service.receiver_media(key,secret,child,None).body.decode()
+        self.assertEqual(root.count("#EXT-X-STREAM-INF:"),1)
+        self.assertIn("854x480",root)
+        self.assertEqual(session.get_master(),master_before)
+        audio_uri=next(line.split('URI="')[1].split('"')[0] for line in root.splitlines() if line.startswith("#EXT-X-MEDIA:"))
+        audio=service.receiver_media(key,secret,audio_uri.rsplit("/",1)[-1],None).body.decode()
+        fragment=next(line.rsplit("/",1)[-1] for line in audio.splitlines() if line and not line.startswith("#"))
+        self.assertEqual(service.receiver_media(key,secret,fragment,None).content_type,"audio/aac")
+
+    def test_cast_receiver_detects_fragmented_mp4(self):
+        grant=self.service.receiver_grant(self.session.key,VIDEO,OWNER)
+        self.assertEqual((grant["videoFormat"],grant["audioFormat"]),("fmp4","fmp4"))
+
     def test_open_includes_only_valid_resolved_channel_id(self):
         self.assertNotIn("channelId", self.payload)
         channel_id = "UC" + "A" * 22

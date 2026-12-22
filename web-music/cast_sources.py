@@ -79,10 +79,15 @@ def factory(service, select_hls):
             video,profile=descriptor.get("video"),descriptor.get("profile")
             if not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) or type(profile) is not int or not 1<=profile<=6:
                 raise fault(400,"invalid_cast_source")
-            value=owner_call("/onetube/web/media/receiver",headers,{"profile":profile,"profileUuid":owner[1],"sessionId":sid,"videoId":video,"guest":"cast"})
+            value=owner_call("/onetube/web/media/receiver",headers,{"profile":profile,"profileUuid":owner[1],"sessionId":sid,"videoId":video,"guest":"cast"},timeout=45)
             url=value.get("url","");match=ONETUBE_CAST.fullmatch(url) if isinstance(url,str) else None
             if not match or match.group(1)!=sid:raise fault(502,"cast_source_unavailable")
-            return Source("application/vnd.apple.mpegurl",external=url,info={"hlsSegmentFormat":"fmp4","hlsVideoSegmentFormat":"fmp4"})
+            info={}
+            if value.get("audioFormat") in ("aac","ts","fmp4"):
+                info["hlsSegmentFormat"]=value["audioFormat"]
+            if value.get("videoFormat") in ("mpeg2_ts","fmp4"):
+                info["hlsVideoSegmentFormat"]=value["videoFormat"]
+            return Source("application/vnd.apple.mpegurl",external=url,info=info,live=value.get("live") is True)
         if kind == "music-file":
             job = service.download.status(owner,sid)
             if job.state!="ready" or job.kind!="music":raise fault(409,"cast_source_unavailable")
