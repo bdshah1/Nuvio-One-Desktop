@@ -60,10 +60,10 @@ class PersistentCastTests(unittest.TestCase):
     def setUp(self):
         self.device = Devices.__new__(Devices)
         self.device.library = Mock()
-        self.device.persistent = frozenset({DEVICE})
         self.device.connections = {}
         self.device.borrowed = {}
         self.device.retry_at = {}
+        self.device.device_locks = {}
         self.device.connection_lock = threading.Lock()
         self.device.prewarm_stop = threading.Event()
         self.device.prewarm_thread = None
@@ -133,12 +133,81 @@ class PersistentCastTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "cast_receiver_unavailable")
         self.device.library.get_chromecast_from_cast_info.assert_called_once()
 
-    def test_nonpersistent_receiver_connection_still_disconnects(self):
-        self.device.persistent = frozenset()
-        cast = self.device.connect(DEVICE)
-        self.device.release(DEVICE, cast)
-        self.cast.disconnect.assert_called_once_with(timeout=2)
-        self.assertFalse(self.device.connections)
+    def test_failed_initial_connection_can_retry_without_overlapping_sockets(self):
+        group = "speaker-group"
+        self.device.known.return_value[group] = SimpleNamespace(host="10.54.8.12", port=32100, cast_type="group")
+        for device, info in self.device.known.return_value.items():
+            with self.subTest(device=device):
+                cast = self.make_cast()
+                self.device.library.get_chromecast_from_cast_info.reset_mock()
+                self.device.library.get_chromecast_from_cast_info.side_effect = [OSError("connection failed"), cast]
+                with patch("cast_service.time.sleep"):
+                    self.assertIs(self.device.connect(device, "session-a"), cast)
+                self.assertEqual(self.device.library.get_chromecast_from_cast_info.call_count, 2)
+                self.device.library.get_chromecast_from_cast_info.assert_called_with(info, None, timeout=5, tries=None, retry_wait=2)
+                self.device.release(device, cast, "session-a")
+
+    def test_every_discovered_receiver_including_groups_reuses_connection(self):
+        audio, group = "audio-device", "speaker-group"
+        info = {DEVICE: self.info,
+                audio: SimpleNamespace(host="10.54.8.10", port=8009, cast_type="audio"),
+                group: SimpleNamespace(host="10.54.8.10", port=32100, cast_type="group")}
+        casts = {device: self.make_cast() for device in info}
+        self.device.known.return_value = info
+        self.device.library.get_chromecast_from_cast_info.side_effect = lambda item, *args, **kwargs: next(casts[key] for key, value in info.items() if value is item)
+        for device in info:
+            with self.subTest(device=device):
+                first = self.device.connect(device, "first")
+                self.device.release(device, first, "first")
+                second = self.device.connect(device, "second")
+                self.assertIs(first, casts[device])
+                self.assertIs(second, first)
+                self.device.release(device, second, "second")
+        self.assertEqual(self.device.library.get_chromecast_from_cast_info.call_count, 3)
+
+    def test_receiver_network_wait_does_not_block_another_receiver(self):
+        other = "another-receiver"
+        self.device.known.return_value[other] = SimpleNamespace(host="10.54.8.10", port=8009, cast_type="audio")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            with self.device.device_lock(DEVICE):
+                future = executor.submit(self.device.connect, other, "second")
+                self.assertIs(future.result(timeout=1), self.cast)
+
+    def test_group_coordinator_change_replaces_connection_after_release(self):
+        group = "speaker-group"
+        original = SimpleNamespace(host="10.54.8.12", port=32100, cast_type="group")
+        moved = SimpleNamespace(host="10.54.8.10", port=32200, cast_type="group")
+        self.device.known.return_value = {group: original}
+        cast = self.device.connect(group, "first")
+        self.device.known.return_value[group] = moved
+        with self.assertRaises(ServiceError) as error:
+            self.device.connect(group, "second")
+        self.assertEqual(error.exception.code, "cast_receiver_busy")
+        cast.disconnect.assert_not_called()
+        self.device.release(group, cast, "first")
+        replacement = self.make_cast()
+        def stopped(**kwargs):
+            cast.socket_client.is_alive.return_value = False
+        cast.disconnect.side_effect = stopped
+        self.device.library.get_chromecast_from_cast_info.return_value = replacement
+        self.assertIs(self.device.connect(group, "second"), replacement)
+        self.device.library.get_chromecast_from_cast_info.assert_called_with(moved, None, timeout=5, tries=None, retry_wait=2)
+
+    def test_prewarm_discovers_all_receivers_and_does_not_take_session_leases(self):
+        group = "speaker-group"
+        self.device.known.return_value[group] = SimpleNamespace(host="10.54.8.10", port=32100, cast_type="group")
+        self.device.library.get_chromecast_from_cast_info.side_effect = lambda *args, **kwargs: self.make_cast()
+        with patch.object(self.device.prewarm_stop, "wait", side_effect=lambda _: self.device.prewarm_stop.set()):
+            self.device.prewarm()
+        self.assertEqual(set(self.device.connections), {DEVICE, group})
+        self.assertFalse(self.device.borrowed)
+        self.assertEqual(self.device.library.get_chromecast_from_cast_info.call_count, 2)
+
+    def test_unknown_receiver_cannot_open_connection(self):
+        with self.assertRaises(ServiceError) as error:
+            self.device.connect("unknown", "first")
+        self.assertEqual(error.exception.code, "cast_receiver_unavailable")
+        self.device.library.get_chromecast_from_cast_info.assert_not_called()
 
 
 class CastTests(unittest.TestCase):
