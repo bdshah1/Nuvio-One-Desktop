@@ -32,6 +32,47 @@ class MusicTests(unittest.TestCase):
         self.assertIsNone(artwork.ref('https://127.0.0.1/image'))
         with self.assertRaises(ServiceError):artwork.get(song['artwork'].split('/')[-1]+'x')
 
+    def test_bollywood_editorial_collections_and_optional_label_failure(self):
+        from ytmusicapi.parsers.explore import CAROUSEL_TITLE, SECTION_LIST, SINGLE_COLUMN_TAB
+        from ytmusicapi.exceptions import YTMusicUserError
+        from catalog import ID
+
+        def nested(path, value):
+            for key in reversed(path):
+                value=[value] if key==0 else {key:value}
+            return value
+
+        client=Mock()
+        client.get_mood_categories.return_value={"Genres":[{"title":"Bollywood & Indian","params":"verified"}]}
+        featured={"musicCarouselShelfRenderer":nested(CAROUSEL_TITLE+["text"],"Featured playlists")}
+        community={"musicCarouselShelfRenderer":nested(CAROUSEL_TITLE+["text"],"Community playlists")}
+        client._send_request.return_value=nested(SINGLE_COLUMN_TAB+SECTION_LIST,[featured,community])
+        thumbnail=[{"url":"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]
+        editorial=[{"title":title,"playlistId":f"RDCLAKfixture{i}","thumbnails":thumbnail}
+                   for i,title in enumerate(("Bollywood Hitlist","New Music Hindi","'70s Bollywood","Bollywood Party","Bollywood Romance Hitlist","Punjabi Hits"))]
+        def get_playlist(playlist_id, limit):
+            self.assertEqual(limit,1)
+            self.assertRegex(playlist_id,ID)
+            if playlist_id.startswith("PL4OqLl4qvLkfn"):
+                raise YTMusicUserError("Unavailable playlist")
+            return {"title":"Label collection", "thumbnails":thumbnail}
+        client.get_playlist.side_effect=get_playlist
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        with patch("ytmusicapi.parsers.browsing.parse_mixed_content",return_value=[{"title":"Featured playlists","contents":editorial}]) as parse:
+            rows=catalog.page({"action":"bollywood"})["rows"]
+            self.assertEqual(catalog.page({"action":"bollywood"})["rows"],rows)
+            parse.assert_called_once_with([featured])
+        self.assertEqual([row["title"] for row in rows],["New & Trending","Classics","Moods"])
+        self.assertEqual([len(row["items"]) for row in rows],[3,3,2])
+        self.assertNotIn("Punjabi Hits",[card["title"] for row in rows for card in row["items"]])
+        self.assertTrue(all(card["artwork"] for row in rows for card in row["items"]))
+        client._send_request.assert_called_once_with("browse",{"browseId":"FEmusic_moods_and_genres_category","params":"verified"})
+        client._send_request.return_value={}
+        broken=Catalog(Artwork(),client_factory=lambda:client)
+        with self.assertRaises(ServiceError) as error:
+            broken.page({"action":"bollywood"})
+        self.assertEqual(error.exception.code,"catalog_unavailable")
+
     def test_catalog_accepts_larger_but_bounded_responses(self):
         from catalog import MAX_CATALOG_RESPONSE
         with patch("ytmusicapi.YTMusic", side_effect=lambda requests_session: requests_session):
