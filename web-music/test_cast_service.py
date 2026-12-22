@@ -161,6 +161,32 @@ class CastTests(unittest.TestCase):
         self.assertTrue(self.devices.app_running)
         self.assertEqual(self.controller.active(OWNER),[])
 
+    def test_disconnect_when_owned_media_channel_is_unresponsive(self):
+        self.devices.receiver.status.app_id = "CC1AD845"
+        session,_=self.local()
+        self.controller.start(session,0,True)
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="BUFFERING"
+        self.controller.status(session)
+        self.devices.media.update_status.side_effect=lambda **kw: kw["callback_function"](False,None)
+        self.controller.stop(session)
+        self.assertFalse(self.devices.app_running)
+        self.assertEqual(self.controller.active(OWNER),[])
+
+    def test_disconnect_unresponsive_channel_does_not_stop_replaced_media(self):
+        self.devices.receiver.status.app_id = "CC1AD845"
+        session,_=self.local()
+        self.controller.start(session,0,True)
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="PLAYING"
+        self.controller.status(session)
+        self.devices.media.status.content_id="https://example.invalid/foreign.mp4"
+        self.devices.media.update_status.side_effect=lambda **kw: kw["callback_function"](False,None)
+        with self.assertRaises(ServiceError):
+            self.controller.stop(session)
+        self.assertTrue(self.devices.app_running)
+        self.assertTrue(self.controller.active(OWNER)[0]["status"]["disconnectPending"])
+
     def test_phone_playlist_range_and_same_position_resume(self):
         items=[{"size":6,"title":"First","artist":"A","duration":20},{"size":8,"title":"Second","artist":"B","duration":20}]
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Phone playlist","source":{"kind":"local-music","localQueue":items}}, {})

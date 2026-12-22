@@ -159,6 +159,7 @@ class Session:
     native_window_start: int = 0
     receiver_app_session: str | None = None
     disconnect_pending: bool = False
+    disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
     lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -240,6 +241,9 @@ class Controller:
                         self.release(session)
                     elif session.started:
                         try:
+                            if session.disconnect_pending and time.monotonic()>=session.disconnect_retry_at:
+                                self.stop(session)
+                                continue
                             current=self.status(session, touch=False)
                             if current["state"] in ("finished", "disconnected") and time.monotonic()-session.touched>=15 and not session.disconnect_pending:
                                 self.stop(session)
@@ -836,14 +840,14 @@ class Controller:
             session.receiver_app_session = app_session
 
     @staticmethod
-    def confirmed_response(send, response_type):
+    def confirmed_response(send, response_type, timeout=5):
         done = threading.Event()
         responses = []
         def reply(ok, response):
             responses.append(response if ok else None)
             done.set()
         send(callback_function=reply)
-        if not done.wait(5) or not isinstance(responses[0], dict) or responses[0].get("type") != response_type:
+        if not done.wait(timeout) or not isinstance(responses[0], dict) or responses[0].get("type") != response_type:
             raise fault(503, "cast_stop_failed")
         return responses[0]
 
@@ -852,7 +856,11 @@ class Controller:
         if not cast or not session.started:
             return
         receiver = cast.socket_client.receiver_controller
-        response = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
+        try:
+            response = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
+        except Exception:
+            self.record(session, "disconnect_status_failed", channel="receiver")
+            raise
         applications = response.get("status", {}).get("applications", [])
         if not isinstance(applications, list):
             raise fault(503, "cast_stop_failed")
@@ -862,8 +870,21 @@ class Controller:
         app_session = app.get("sessionId")
         if not isinstance(app_session, str) or not app_session:
             raise fault(503, "cast_stop_failed")
-        media_response = self.confirmed_response(cast.media_controller.update_status, "MEDIA_STATUS")
-        rows = media_response.get("status")
+        try:
+            media_response = self.confirmed_response(cast.media_controller.update_status, "MEDIA_STATUS", timeout=3)
+            rows = media_response.get("status")
+        except Exception:
+            # A wedged Default Media Receiver can keep answering platform
+            # status while ignoring all media-channel requests. If the exact
+            # application session is still ours and the last media observation
+            # identifies our content, stopping that app is still possible.
+            cached = cast.media_controller.status
+            cached_content = getattr(cached, "content_id", None)
+            if session.receiver_app_session != app_session or not self.owns_media(session, cached_content):
+                self.record(session, "disconnect_status_failed", channel="media")
+                raise
+            rows = [{"media":{"contentId":cached_content}, "playerState":getattr(cached,"player_state",None)}]
+            self.record(session, "disconnect_media_channel_fallback")
         if not isinstance(rows, list):
             raise fault(503, "cast_stop_failed")
         owned = False
@@ -884,7 +905,12 @@ class Controller:
         session.receiver_app_session = app_session
         # Address the exact observed app session; using quit_app() alone
         # could target a newly launched app if the receiver changes meanwhile.
-        stopped = self.confirmed_response(lambda **kwargs: receiver.send_message({"type": "STOP", "sessionId": app_session}, **kwargs), "RECEIVER_STATUS")
+        try:
+            stopped = self.confirmed_response(lambda **kwargs: receiver.send_message({"type": "STOP", "sessionId": app_session}, **kwargs), "RECEIVER_STATUS")
+        except Exception:
+            self.record(session, "disconnect_status_failed", channel="app_stop")
+            # The command may have succeeded despite a lost acknowledgement.
+            stopped = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
         remaining = stopped.get("status", {}).get("applications", [])
         if not isinstance(remaining, list) or any(item.get("sessionId") == app_session for item in remaining):
             raise fault(503, "cast_stop_failed")
@@ -897,6 +923,7 @@ class Controller:
                 self.disconnect_receiver(session)
             except Exception:
                 session.disconnect_pending = True
+                session.disconnect_retry_at = time.monotonic() + 15
                 session.touched = time.monotonic()
                 self.record(session, "stop_failed")
                 raise fault(503, "cast_stop_failed") from None
