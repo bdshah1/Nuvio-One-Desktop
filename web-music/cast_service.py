@@ -146,6 +146,11 @@ class Radio:
     ready: list = field(default_factory=list)
     waiting_since: float = 0
     skipped_through: int = -1
+    append_failures: int = 0
+    append_retry_at: float = 0
+    advance_failures: int = 0
+    advance_retry_at: float = 0
+    consecutive_skips: int = 0
 
 
 def radio_station(value, queue):
@@ -612,9 +617,20 @@ class Controller:
 
     def schedule_radio(self,session):
         station=session.radio
-        if (not station or not session.loaded or session.closed or session.disconnect_pending or station.pending or station.ready
-                or len(station.tracks)-max(session.queue_offset,station.skipped_through)-1>RADIO_REFILL_AT
-                or len(station.tracks)>=RADIO_TRACK_LIMIT or time.monotonic()<station.retry_at):
+        if not station or not session.loaded or session.closed or session.disconnect_pending or station.pending:
+            return
+        if station.ready:
+            if session.source.online_queue and station.append_failures<3 and time.monotonic()>=station.append_retry_at:
+                station.pending=True
+                def retry_append():
+                    with session.lock:
+                        station.pending=False
+                        if not session.closed and not session.disconnect_pending and station.ready:
+                            self.publish_radio_tracks(session,station.ready)
+                threading.Thread(target=retry_append,daemon=True).start()
+            return
+        if (len(station.tracks)-max(session.queue_offset,station.skipped_through)-1>RADIO_REFILL_AT
+                or len(station.tracks)>=RADIO_TRACK_LIMIT or time.monotonic()<station.retry_at or station.consecutive_skips>=5):
             return
         station.pending=True
         history=[*station.recent,*(track["video"] for track in station.tracks)]
@@ -644,20 +660,28 @@ class Controller:
                     return
                 tracks=tracks[:RADIO_TRACK_LIMIT-len(station.tracks)]
                 station.failures=0
-                if session.source.online_queue:
-                    try:
-                        self.append_music(session,{"queue":tracks,"expectedLength":len(session.source.online_queue.tracks)},station=True)
-                    except Exception:
-                        # Keep these recommendations for an owned sequential
-                        # continuation if the receiver rejects queue extension.
-                        station.ready=tracks
-                        self.record(session,"radio_queue_append_deferred",tracks=len(tracks))
-                        return
-                else:
-                    session.queue.extend((track["video"],track["title"]) for track in tracks)
-                station.tracks.extend(tracks)
-                self.record(session,"radio_refilled",tracks=len(tracks))
+                self.publish_radio_tracks(session,tracks)
         threading.Thread(target=generate,daemon=True).start()
+
+    def publish_radio_tracks(self,session,tracks):
+        station=session.radio
+        if session.source.online_queue:
+            try:
+                self.append_music(session,{"queue":tracks,"expectedLength":len(session.source.online_queue.tracks)},station=True)
+            except Exception:
+                # A temporary receiver transition is retried. A receiver that
+                # rejects repeated inserts retains a sequential continuation.
+                station.ready=tracks
+                station.append_failures+=1
+                station.append_retry_at=time.monotonic()+3
+                self.record(session,"radio_queue_append_deferred",tracks=len(tracks),attempt=station.append_failures)
+                return
+        else:
+            session.queue.extend((track["video"],track["title"]) for track in tracks)
+        station.tracks.extend(tracks)
+        station.ready=[]
+        station.append_failures=0
+        self.record(session,"radio_refilled",tracks=len(tracks))
 
     def continue_radio(self,session,status):
         station=session.radio
@@ -673,17 +697,18 @@ class Controller:
             station.tracks.extend(station.ready);station.ready=[]
         if session.advancing:
             return True
-        start=max(session.queue_offset,station.skipped_through)+1
-        if start<len(station.tracks):
-            station.waiting_since=0
-            session.queue=[(track["video"],track["title"]) for track in station.tracks[start:]]
-            return self.advance(session)
-        if len(station.tracks)>=RADIO_TRACK_LIMIT:
-            return False
         now=time.monotonic()
         if not station.waiting_since:
             station.waiting_since=now
-        if now-station.waiting_since>=RADIO_WAIT_SECONDS:
+        if now-station.waiting_since>=RADIO_WAIT_SECONDS or station.consecutive_skips>=5:
+            return False
+        if now<station.advance_retry_at:
+            return True
+        start=max(session.queue_offset,station.skipped_through)+1
+        if start<len(station.tracks):
+            session.queue=[(track["video"],track["title"]) for track in station.tracks[start:]]
+            return self.advance(session)
+        if len(station.tracks)>=RADIO_TRACK_LIMIT:
             return False
         self.schedule_radio(session)
         return True
@@ -808,12 +833,26 @@ class Controller:
                     session.queue_offset=next_offset
                     if session.radio:
                         session.radio.waiting_since=0
+                        session.radio.advance_failures=0
+                        session.radio.advance_retry_at=0
+                        session.radio.consecutive_skips=0
                         if manual:session.radio.skipped_through=-1
-            except Exception:
+            except Exception as error:
                 with session.lock:
                     if session.radio:
-                        session.radio.skipped_through=next_offset
-                        self.record(session,"radio_skipped_unavailable",skippedOffset=next_offset)
+                        station=session.radio
+                        station.advance_failures+=1
+                        station.waiting_since=station.waiting_since or time.monotonic()
+                        transient=not isinstance(error,media.ServiceError) or error.status in (429,503,504)
+                        if transient and station.advance_failures<=3:
+                            station.advance_retry_at=time.monotonic()+min(15,2**station.advance_failures)
+                            self.record(session,"radio_source_retry",attempt=station.advance_failures)
+                        else:
+                            station.skipped_through=next_offset
+                            station.advance_failures=0
+                            station.consecutive_skips+=1
+                            station.advance_retry_at=time.monotonic()+2
+                            self.record(session,"radio_skipped_unavailable",skippedOffset=next_offset)
                     else:
                         session.queue.clear()
             finally:

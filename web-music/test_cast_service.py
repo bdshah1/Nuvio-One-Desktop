@@ -98,7 +98,7 @@ class CastTests(unittest.TestCase):
 
     def test_receiver_native_queue_keeps_all_tracks_and_stop_is_retryable(self):
         self.devices.receiver.status.app_id = "CC1AD845"
-        items = tuple((f"track{i:04}.m4a", "Ã°Å¸Å½Âµ" * 200, "Artist", 20) for i in range(500))
+        items = tuple((f"track{i:04}.m4a", "🎵" * 200, "Artist", 20) for i in range(500))
         source = Source("audio/mp4", entry=items[0][0], native_items=items, release=Mock())
         self.controller.source_for = lambda *_: source
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Playlist",
