@@ -191,6 +191,26 @@ class CastTests(unittest.TestCase):
         self.controller.release(session)
         release.assert_called_once()
 
+    def test_queue_load_failure_restores_original_grant_and_releases_new_source(self):
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        release = Mock()
+        session.next_music = Mock(return_value=Source(MIME_HLS, entry="next.m3u8", release=release))
+        session.queue = [("abcdefghijk", "Second")]
+        self.controller.start(session, 0, True)
+        original = session.url
+        self.devices.media.status.content_id = original
+        self.devices.media.status.player_state = "IDLE"
+        self.devices.media.status.idle_reason = "FINISHED"
+        self.devices.media.play_media.side_effect = OSError("fixture")
+        self.controller.status(session)
+        deadline = time.monotonic() + 3
+        while session.advancing and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(session.url, original)
+        self.assertEqual(session.queue_offset, 0)
+        release.assert_called_once()
+
     def test_format_retry_only_before_confirmed_playback(self):
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
         session = self.controller.owned(data["id"], OWNER)

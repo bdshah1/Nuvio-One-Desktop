@@ -157,7 +157,9 @@ class Controller:
             with self.lock:
                 sessions = list(self.sessions.values())
             for session in sessions:
-                with session.lock:
+                if not session.lock.acquire(blocking=False):
+                    continue
+                try:
                     if session.started and not session.closed:
                         m = session.cast.media_controller.status if session.cast else None
                         if session.advancing or (m and m.content_id == session.url and m.player_state in ("PLAYING", "PAUSED")):
@@ -169,6 +171,8 @@ class Controller:
                             self.status(session, touch=False)
                         except media.ServiceError:
                             pass
+                finally:
+                    session.lock.release()
 
     def close(self):
         self.stopped.set()
@@ -299,9 +303,14 @@ class Controller:
         session.source.fallback = None
         try:
             source = fallback()
+            prior, previous_url = session.source, session.url
             session.source = source
-            session.url = self.base + session.prefix + source.entry
-            self.load(session, session.last_position, True)
+            session.url = self.base + (source.external or session.prefix + source.entry)
+            try:
+                self.load(session, session.last_position, True)
+            except Exception:
+                session.source, session.url = prior, previous_url
+                raise
             return True
         except Exception:
             return False
@@ -324,16 +333,22 @@ class Controller:
                     if m.content_id not in (None, "", session.url) or m.player_state in ("PLAYING", "PAUSED"):
                         session.queue.clear()
                         return
-                    prior = session.source
+                    old = (session.source, session.receiver, session.url, session.title,
+                           session.last_position, session.last_duration, session.loaded)
                     session.source = source
-                    source = None
                     session.receiver = secrets.token_hex(32)
-                    session.url = self.base + session.prefix + session.source.entry
+                    session.url = self.base + (source.external or session.prefix + source.entry)
                     session.title = title
                     session.last_position = session.last_duration = 0
                     session.loaded = False
+                    try:
+                        self.load(session, 0, True)
+                    except Exception:
+                        (session.source, session.receiver, session.url, session.title,
+                         session.last_position, session.last_duration, session.loaded) = old
+                        raise
+                    prior, source = old[0], None
                     session.queue_offset += 1
-                    self.load(session, 0, True)
             except Exception:
                 with session.lock:
                     session.queue.clear()
