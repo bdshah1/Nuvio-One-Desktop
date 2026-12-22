@@ -460,7 +460,7 @@ class CastTests(unittest.TestCase):
     def test_onetube_load_uses_verified_segment_formats(self):
         sid="1"*32
         grant=f"/onetube/web/media/receiver/{sid}/{'2'*64}/master.m3u8"
-        with patch("cast_sources.owner_call",return_value={"url":grant,"audioFormat":"aac","videoFormat":"mpeg2_ts","live":False}):
+        with patch("cast_sources.owner_call",return_value={"url":grant,"audioFormat":"aac","videoFormat":"mpeg2_ts","live":True}):
             source=factory(None,None)(OWNER,{"kind":"onetube","id":sid,"video":"aqz-KE-bpKQ","profile":1},{})
         self.assertEqual(source.external,grant)
         self.assertEqual(source.info,{"hlsSegmentFormat":"aac","hlsVideoSegmentFormat":"mpeg2_ts"})
@@ -469,6 +469,19 @@ class CastTests(unittest.TestCase):
         session=self.controller.owned(prepared["id"],OWNER)
         self.controller.start(session,0,True)
         self.assertEqual(self.devices.media.play_media.call_args.kwargs["media_info"],source.info)
+
+    def test_onetube_vod_uses_independent_relay_grant(self):
+        sid="1"*32
+        grant="/iptv/cast/access/r2-11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222/a0.m3u8"
+        with patch("cast_sources.owner_call",return_value={"url":grant}) as call:
+            source=factory(None,None)(OWNER,{"kind":"onetube","id":sid,"video":"aqz-KE-bpKQ","profile":1},{})
+            self.assertEqual(call.call_args.args[0],"/iptv/cast/receiver")
+            self.assertEqual(call.call_args.args[2]["sourceKind"],"onetube")
+            self.assertEqual(call.call_args.args[2]["sessionId"],sid)
+            self.assertEqual(source.external,grant)
+            source.renew();source.release()
+            self.assertEqual(call.call_args.args[2],{"action":"release","grant":grant})
+            self.assertEqual(call.call_args.args[3],"r2")
 
     def test_network_startup_does_not_delay_confirmed_playback_or_explicit_error(self):
         prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie",

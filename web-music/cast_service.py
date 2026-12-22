@@ -178,6 +178,10 @@ class Session:
         # window before the receiver can fetch its first playable segment.
         return NETWORK_STARTUP_SECONDS if not self.source.native_items and self.kind in ("relay", "relay-vod", "onetube", "music") else RECEIVER_STARTUP_SECONDS
 
+    @property
+    def relay_movie(self):
+        return self.kind=="relay-vod" or (self.kind=="onetube" and bool(self.source.external and self.source.external.startswith("/iptv/cast/access/")))
+
 
 class Controller:
     def __init__(self, base, devices, owner_verifier, source_for):
@@ -552,7 +556,7 @@ class Controller:
             return False
 
     def retry_relay_movie(self, session, status):
-        if (session.kind != "relay-vod" or not session.started or not session.wants_playback or not session.cast
+        if (not session.relay_movie or not session.started or not session.wants_playback or not session.cast
                 or not session.cast.status or session.cast.status.app_id != "CC1AD845"
                 or (status and (status.content_id not in (None,"",session.url) or status.idle_reason in ("CANCELLED","INTERRUPTED","FINISHED")))):
             return False
@@ -689,7 +693,7 @@ class Controller:
             if not m or m.content_id != session.url:
                 if self.can_resume_file(session,m):return self.snapshot(session,"paused",session.last_position)
                 state = "loading" if not session.started or startup_pending else "disconnected"
-                if (session.kind=="relay-vod" and session.started and m and m.content_id and m.player_state in ("PLAYING","PAUSED")
+                if (session.relay_movie and session.started and m and m.content_id and m.player_state in ("PLAYING","PAUSED")
                         and time.monotonic()-session.started_at>=2):
                     state="disconnected"
                 if session.loaded and m and not m.content_id and m.player_state == "IDLE" and m.idle_reason == "FINISHED":
@@ -710,7 +714,7 @@ class Controller:
                 state = "loading"
             if state == "loading" and not session.loaded and session.startup_seconds == NETWORK_STARTUP_SECONDS and not startup_pending:
                 state = "disconnected"
-            if session.kind=="relay-vod":
+            if session.relay_movie:
                 now=time.monotonic()
                 if state=="playing":
                     session.relay_retry_at=0
@@ -733,7 +737,7 @@ class Controller:
                 return self.snapshot(session,"paused",session.last_position)
             if state in ("playing", "paused"):
                 session.loaded = True
-            if math.isfinite(position) and (session.kind!="relay-vod" or state in ("playing","paused")):
+            if math.isfinite(position) and (not session.relay_movie or state in ("playing","paused")):
                 session.last_position = position
             if math.isfinite(duration) and duration > 0:
                 session.last_duration = duration
@@ -803,7 +807,7 @@ class Controller:
                 session.relay_retry_at=0
                 m.pause()
             elif action == "seek" and not session.source.live and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 86400:
-                if session.kind=="relay-vod":
+                if session.relay_movie:
                     session.last_position=value
                     session.relay_last_motion=session.relay_sample_at=time.monotonic()
                     session.relay_progress=0

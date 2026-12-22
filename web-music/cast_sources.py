@@ -39,6 +39,18 @@ def owner_call(path, headers, fields, hint=None, timeout=8):
         raise fault(502, "cast_source_unavailable") from None
 
 
+def independent_relay_source(grant):
+    match=RELAY_CAST.fullmatch(grant) if isinstance(grant,str) else None
+    if not match or not match.group(3).startswith("a"):
+        raise fault(502,"cast_source_unavailable")
+    hint="r2" if match.group(1).startswith("r2-") else None
+    def release():
+        owner_call("/iptv/cast/receiver",{}, {"action":"release","grant":grant},hint)
+    def renew():
+        owner_call("/iptv/cast/receiver",{}, {"action":"renew","grant":grant},hint)
+    return Source(media.MIME_HLS,external=grant,release=release,renew=renew)
+
+
 def factory(service, select_hls):
     def source_for(owner, descriptor, headers):
         kind, sid = descriptor.get("kind"), descriptor.get("id")
@@ -53,16 +65,7 @@ def factory(service, select_hls):
             fields = {"action":"open","profile":profile,"profileId":owner[1],"url":url,"languages":languages}
             if track is not None: fields["track"] = track
             value = owner_call("/iptv/cast/receiver",headers,fields,slot,timeout=45)
-            grant=value.get("url","")
-            match=RELAY_CAST.fullmatch(grant) if isinstance(grant,str) else None
-            if not match or not match.group(3).startswith("a"):
-                raise fault(502,"cast_source_unavailable")
-            hint="r2" if match.group(1).startswith("r2-") else None
-            def release():
-                owner_call("/iptv/cast/receiver",{}, {"action":"release","grant":grant},hint)
-            def renew():
-                owner_call("/iptv/cast/receiver",{}, {"action":"renew","grant":grant},hint)
-            return Source(media.MIME_HLS,external=grant,release=release,renew=renew)
+            return independent_relay_source(value.get("url",""))
         if kind == "relay":
             name, profile = descriptor.get("name"), descriptor.get("profile")
             if not isinstance(sid,str) or not RELAY.fullmatch(sid) or not isinstance(name,str) or not RELAY_NAME.fullmatch(name) or type(profile) is not int or not 1 <= profile <= 6:
@@ -79,7 +82,9 @@ def factory(service, select_hls):
             video,profile=descriptor.get("video"),descriptor.get("profile")
             if not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) or type(profile) is not int or not 1<=profile<=6:
                 raise fault(400,"invalid_cast_source")
-            value=owner_call("/onetube/web/media/receiver",headers,{"profile":profile,"profileUuid":owner[1],"sessionId":sid,"videoId":video,"guest":"cast"},timeout=45)
+            value=owner_call("/iptv/cast/receiver",headers,{"action":"open","sourceKind":"onetube","profile":profile,"profileId":owner[1],"sessionId":sid,"videoId":video},"pool",timeout=60)
+            if value.get("live") is not True:
+                return independent_relay_source(value.get("url",""))
             url=value.get("url","");match=ONETUBE_CAST.fullmatch(url) if isinstance(url,str) else None
             if not match or match.group(1)!=sid:raise fault(502,"cast_source_unavailable")
             info={}

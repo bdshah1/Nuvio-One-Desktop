@@ -854,7 +854,7 @@ def build_master(body, source, session):
     return ("\n".join(header) + "\n").encode()
 
 
-def cast_master(master):
+def cast_master(master, relay=False):
     """Select a stable AVC/AAC rendition and its matching default audio."""
     lines = master.decode().splitlines()
     variants = []
@@ -872,7 +872,7 @@ def cast_master(master):
             audio_rows.append((line, attributes(line)))
     if not variants:
         raise upstream_error("no_browser_hls")
-    _, _, line, uri, attrs = min(variants, key=lambda item: (item[0]>720, item[1]>30, "mp4a.40.2" not in item[4].get("CODECS", ""), abs(720-item[0])))
+    _, _, line, uri, attrs = min(variants, key=lambda item: (item[0]>720, not relay and item[1]>30, "mp4a.40.2" not in item[4].get("CODECS", ""), abs(720-item[0])))
     group = attrs.get("AUDIO")
     matching = [(row, values) for row, values in audio_rows if values.get("TYPE")=="AUDIO" and values.get("GROUP-ID")==group]
     audio = next((item for item in matching if item[1].get("DEFAULT")=="YES"), matching[0] if matching else None)
@@ -1138,14 +1138,14 @@ class MediaService:
             session.last_used = now
             return session
 
-    def receiver_grant(self, key, video_id, owner):
+    def receiver_grant(self, key, video_id, owner, relay=False):
         with self.lock:
             now = self.clock()
             self.prune(now)
             session = self.sessions.get(key)
             if not session or session.owner != owner or session.video_id != video_id:
                 raise ServiceError(403, "profile_unverified")
-        master, video, audio = cast_master(session.get_master())
+        master, video, audio = cast_master(session.get_master(), relay=relay and session.is_live is not True)
         video_playlist = self.receiver_source(session, video).body
         video_format = "fmp4" if b"#EXT-X-MAP:" in video_playlist else "mpeg2_ts"
         audio_format = "fmp4" if video_format=="fmp4" else "ts"
@@ -1190,6 +1190,7 @@ class MediaService:
             if not session or not session.receiver_secret or not secrets.compare_digest(session.receiver_secret, secret) or now >= min(session.receiver_deadline, session.receiver_idle):
                 raise ServiceError(403, "media_access_denied")
             session.receiver_idle = now + 300
+            session.last_used = now
             master = session.receiver_master
         response = Upstream(200, MIME_HLS, master) if child=="master.m3u8" else self.receiver_source(session, f"{PREFIX}/session/{key}/{child}", byte_range)
         if response.content_type == MIME_HLS:
@@ -1198,6 +1199,21 @@ class MediaService:
         elif response.status == 200 and response.content_type in ("video/mp2t", "audio/mp2t") and packed_audio_format(response.body[:8192]) == "aac":
             response = Upstream(response.status, "audio/aac", response.body, response.content_range, response.history_delivery)
         return response
+
+    def release_receiver_grant(self, path):
+        match = RECEIVER_PATH.fullmatch(path) if isinstance(path, str) else None
+        if not match or match.group(3) != "master.m3u8":
+            raise ServiceError(400, "invalid_session")
+        key, secret, _ = match.groups()
+        with self.lock:
+            session = self.sessions.get(key)
+            if not session or not session.receiver_secret:
+                return
+            if not secrets.compare_digest(session.receiver_secret, secret):
+                raise ServiceError(403, "media_access_denied")
+            session.receiver_secret = ""
+            session.receiver_master = b""
+            session.receiver_deadline = session.receiver_idle = 0
 
     def record_media_delivery(self, key):
         with self.lock:
@@ -1412,7 +1428,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 or type(profile) is not int or not 1 <= profile <= 6
             ):
                 raise ValueError()
-            return video, profile, canonical_uuid(profile_uuid), data.get("sessionId")
+            return video, profile, canonical_uuid(profile_uuid), data.get("sessionId"), data.get("relay") is True
         except (ValueError, KeyError, TypeError):
             raise ServiceError(400, "invalid_video_or_guest") from None
 
@@ -1423,10 +1439,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == HISTORY_PROOF_PATH:
             self.history_proof_post()
             return
+        if self.path == "/internal/onetube/receiver-release":
+            self.server.service.release_receiver_grant(self.json_body().get("grant"))
+            self.reply_json(200,{"released":True})
+            return
         if self.path not in (PREFIX + "/open", PREFIX + "/segments", PREFIX + "/close", PREFIX + "/receiver"):
             raise ServiceError(404, "not_found")
         deadline = time.monotonic() + OPEN_SECONDS
-        video_id, profile, profile_uuid, session_id = self.input()
+        video_id, profile, profile_uuid, session_id, relay = self.input()
         owner = self.server.service.owner_verifier(
             self.headers.get("Authorization"), self.headers.get("apikey"), profile, profile_uuid
         )
@@ -1451,7 +1471,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.endswith("/receiver"):
             if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
                 raise ServiceError(400, "invalid_session")
-            self.reply_json(200, self.server.service.receiver_grant(session_id, video_id, owner))
+            self.reply_json(200, self.server.service.receiver_grant(session_id, video_id, owner, relay=relay))
         elif self.path.endswith("/close"):
             if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
                 raise ServiceError(400, "invalid_session")
