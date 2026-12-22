@@ -1,0 +1,287 @@
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from cast_audio import AudioTransport
+from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
+from cast_service import Controller, Source, serve
+from media_service import MIME_HLS, ServiceError, Upstream
+
+DEVICE = "00000000-0000-4000-8000-000000000001"
+OWNER = ("account", "profile")
+OTHER = ("account", "other")
+MARKER = "a" * 64
+
+
+class FakeDevices:
+    def __init__(self):
+        self.media = Mock()
+        self.media.status = SimpleNamespace(content_id=None, player_state="IDLE",
+                                           idle_reason=None, adjusted_current_time=0, duration=0)
+        self.receiver = Mock(is_idle=True, media_controller=self.media)
+
+    def list(self):
+        return [{"id": DEVICE, "name": "Fixture speaker", "kind": "audio"}]
+
+    def connect(self, device):
+        return self.receiver
+
+    def close(self):
+        pass
+
+
+class CastTests(unittest.TestCase):
+    def setUp(self):
+        self.devices = FakeDevices()
+        self.controller = Controller("http://10.54.8.11:8103", self.devices, lambda *_: OWNER,
+                                     lambda *_: Source(MIME_HLS, external="/iptv/cast/access/id/secret/index.m3u8"))
+        self.server = serve(self.controller, "127.0.0.1", 0, MARKER)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.controller.close)
+
+    def request(self, method, path, body=None, **headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=15)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            conn.close()
+
+    def local(self, size=CHUNK * 3 + 123):
+        prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture",
+                          "source": {"kind": "local", "size": size, "mime": "video/mp4"}}, {})
+        return self.controller.owned(prepared["id"], OWNER), prepared["sender"]
+
+    def test_http_control_and_owner(self):
+        request = json.dumps({"profile": 1, "profileUuid": DEVICE}).encode()
+        status, _, _ = self.request("POST", "/cast/web/devices", request, **{"Content-Type": "application/json"})
+        self.assertEqual(status, 403)
+        status, _, body = self.request("POST", "/cast/web/devices", request, **{
+            "Content-Type": "application/json", "X-Nuvio-Cast-LAN": MARKER})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["devices"][0]["id"], DEVICE)
+        session, _ = self.local()
+        with self.assertRaises(ServiceError):
+            self.controller.owned(session.id, OTHER)
+        with self.assertRaises(ServiceError):
+            self.controller.lookup({})
+        with self.assertRaises(ServiceError):
+            self.local()
+        self.controller.start(session, 9, True)
+        self.devices.media.play_media.assert_called_once()
+        self.devices.media.status.content_id = session.url
+        self.assertEqual(self.controller.status(session)["state"], "loading")
+        self.devices.media.status.player_state = "PLAYING"
+        self.devices.media.status.adjusted_current_time = 10
+        self.devices.media.status.duration = 15
+        self.assertEqual(self.controller.status(session), {"state": "playing", "position": 10, "duration": 15, "queueOffset": 0})
+        self.controller.command(session, "seek", 12)
+        self.devices.media.seek.assert_called_once_with(12)
+        self.devices.media.status.content_id = None
+        self.devices.media.status.player_state = "IDLE"
+        self.devices.media.status.idle_reason = "FINISHED"
+        self.assertEqual(self.controller.status(session)["position"], 15)
+        with self.assertRaises(ServiceError):
+            self.controller.command(session, "pause", None)
+
+    def test_byte_range_and_sender_isolation(self):
+        session, sender = self.local()
+        path = session.prefix + "file"
+        self.assertEqual(self.request("GET", path.replace(session.receiver, "b" * 64))[0], 403)
+        self.assertEqual(self.request("GET", "/cast/web/next/" + session.id,
+                                     **{"X-Nuvio-Cast-LAN": MARKER, "X-Nuvio-Cast-Sender": "b" * 64})[0], 403)
+        self.assertEqual(self.request("HEAD", path)[1]["Content-Length"], str(session.source.file.size))
+        self.assertEqual(self.request("GET", path, **{"Range": "bytes=9999999999-"})[0], 416)
+        headers = {"X-Nuvio-Cast-LAN": MARKER, "X-Nuvio-Cast-Sender": sender}
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(self.request, "GET", path, **{"Range": f"bytes={CHUNK-20}-{CHUNK+19}"})
+            for byte in (17, 29):
+                status, _, body = self.request("GET", "/cast/web/next/" + session.id, **headers)
+                self.assertEqual(status, 200)
+                chunk = json.loads(body)["request"]
+                self.assertIsNotNone(chunk)
+                route = f"/cast/web/chunk/{session.id}/{chunk['id']}"
+                status, _, _ = self.request("POST", route, bytes([byte]) * chunk["length"],
+                                          **{**headers, "Content-Type": "application/octet-stream"})
+                self.assertEqual(status, 200)
+            status, response, data = future.result(15)
+        self.assertEqual(status, 206)
+        self.assertEqual(response["Content-Range"], f"bytes {CHUNK-20}-{CHUNK+19}/{session.source.file.size}")
+        self.assertEqual(data, bytes([17]) * 20 + bytes([29]) * 20)
+        self.controller.release(session)
+        self.assertEqual(self.request("GET", path)[0], 410)
+        self.assertEqual(session.source.file.cached_bytes, 0)
+
+    def test_external_grant_is_scoped_and_revoked(self):
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        self.controller.authorize_external("/iptv/cast/access/id/secret/part.ts")
+        for bad in ("/iptv/cast/access/id/other/part.ts", "/iptv/cast/access/id/secret/../part.ts",
+                    "/iptv/cast/access/id/secret/part.ts?x=1"):
+            with self.assertRaises(ServiceError):
+                self.controller.authorize_external(bad)
+        self.controller.release(session)
+        with self.assertRaises(ServiceError):
+            self.controller.authorize_external("/iptv/cast/access/id/secret/part.ts")
+
+    def test_concurrent_prepare_reserves_owner_source_before_grant(self):
+        second = "00000000-0000-4000-8000-000000000002"
+        self.devices.list = lambda: [{"id": DEVICE}, {"id": second}]
+        entered, resume = threading.Event(), threading.Event()
+        def source_for(*args):
+            entered.set()
+            resume.wait(3)
+            return Source(MIME_HLS, external="/iptv/cast/access/id/secret/index.m3u8")
+        self.controller.source_for = Mock(side_effect=source_for)
+        def prepare(device):
+            return self.controller.prepare(OWNER, {"device": device, "title": "Fixture",
+                                     "source": {"kind": "relay", "id": "same"}}, {})
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            first = pool.submit(prepare, DEVICE)
+            self.assertTrue(entered.wait(2))
+            try:
+                with self.assertRaises(ServiceError):
+                    prepare(second)
+            finally:
+                resume.set()
+            first.result(3)
+        self.controller.source_for.assert_called_once()
+
+    def test_active_receiver_keeps_session_with_suspended_browser(self):
+        session, _ = self.local()
+        self.controller.start(session, 0, True)
+        self.devices.media.status.content_id = session.url
+        self.devices.media.status.player_state = "PAUSED"
+        session.touched = time.monotonic() - 301
+        deadline = time.monotonic() + 4
+        while session.expired() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(session.expired())
+
+    def test_online_queue_advances_without_browser_poll(self):
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        release = Mock()
+        session.next_music = Mock(return_value=Source(MIME_HLS, entry="second.m3u8", release=release))
+        session.queue = [("abcdefghijk", "Second")]
+        self.controller.start(session, 0, True)
+        original = session.url
+        self.devices.media.status.content_id = original
+        self.devices.media.status.player_state = "PLAYING"
+        self.controller.status(session)
+        self.devices.media.status.player_state = "IDLE"
+        self.devices.media.status.idle_reason = "FINISHED"
+        deadline = time.monotonic() + 4
+        while session.queue_offset == 0 and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(session.queue_offset, 1)
+        self.assertNotEqual(session.url, original)
+        session.next_music.assert_called_once_with("abcdefghijk")
+        self.controller.release(session)
+        release.assert_called_once()
+
+    def test_format_retry_only_before_confirmed_playback(self):
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        session.source.fallback = lambda: Source(MIME_HLS, entry="audio.m3u8")
+        self.controller.start(session, 2, True)
+        original = session.url
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.media.status.content_id = original
+        self.devices.media.status.idle_reason = "ERROR"
+        self.assertEqual(self.controller.status(session)["state"], "loading")
+        self.assertNotEqual(session.url, original)
+        self.assertEqual(self.devices.media.play_media.call_count, 2)
+
+    def test_busy_receiver_remains_untouched(self):
+        session, _ = self.local()
+        self.devices.receiver.is_idle = False
+        self.devices.receiver.status.app_id = "other"
+        self.devices.media.status.player_state = "PLAYING"
+        with self.assertRaises(ServiceError):
+            self.controller.start(session, 0, True)
+        self.devices.media.play_media.assert_not_called()
+        self.devices.media.stop.assert_not_called()
+
+
+class RangeTests(unittest.TestCase):
+    def test_ranges(self):
+        self.assertEqual(byte_range(None, 100), (0, 99, False))
+        self.assertEqual(byte_range("bytes=-25", 100), (75, 99, True))
+        self.assertEqual(byte_range("bytes=50-150", 100), (50, 99, True))
+        self.assertEqual(byte_range("bytes=50-", 100), (50, 99, True))
+        for header in ("bytes=100-", "bytes=40-30", "bytes=-0", "bytes=0-1,4-5"):
+            with self.assertRaises(ServiceError):
+                byte_range(header, 100)
+
+    def test_cache_is_bounded_and_same_chunk_is_shared(self):
+        source = RangeSource(20 * CHUNK)
+        self.addCleanup(source.close)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            for i in range(20):
+                first = pool.submit(source.read, i * CHUNK, 20)
+                second = pool.submit(source.read, i * CHUNK + 1, 20)
+                chunk = source.next()
+                self.assertEqual(chunk["offset"], i * CHUNK)
+                source.submit(chunk["id"], bytes([i]) * CHUNK)
+                self.assertEqual(first.result(3), bytes([i]) * 20)
+                self.assertEqual(second.result(3), bytes([i]) * 20)
+                self.assertLessEqual(source.cached_bytes, CACHE_BYTES)
+
+    def test_close_wakes_readers(self):
+        source = RangeSource(CHUNK)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            pending = pool.submit(source.read, 0, 1)
+            self.assertIsNotNone(source.next())
+            source.close()
+            with self.assertRaises(ServiceError):
+                pending.result(1)
+
+
+class AudioTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("MUSIC_TEST_FFMPEG") and os.getenv("MUSIC_TEST_FFPROBE"), "FFmpeg fixture")
+    def test_real_fmp4_aac_to_ts_and_seek(self):
+        ffmpeg = os.environ["MUSIC_TEST_FFMPEG"]
+        ffprobe = os.environ["MUSIC_TEST_FFPROBE"]
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                            "-t", "6", "-c:a", "aac", "-hls_time", "2", "-hls_segment_type", "fmp4",
+                            "-hls_playlist_type", "vod", "source.m3u8"], cwd=root, check=True, timeout=20)
+            manifest = (root / "source.m3u8").read_text()
+            prefix = "/fixture/"
+            manifest = manifest.replace('URI="', 'URI="' + prefix)
+            manifest = "\n".join(line if line.startswith("#") or not line else prefix + line
+                                 for line in manifest.splitlines())
+            def read(child, byte_range):
+                return Upstream(200, "audio/mp4", (root / child).read_bytes())
+            transport = AudioTransport(manifest.encode(), read, prefix, ffmpeg)
+            self.assertNotIn(b"EXT-X-MAP", transport.manifest)
+            self.assertIn(b"audio-2.ts", transport.manifest)
+            for index in (2, 0, 1):
+                body = transport.response(f"audio-{index}.ts", None, "/cast/").body
+                self.assertEqual(body[0], 0x47)
+                target = root / f"test-{index}.ts"
+                target.write_bytes(body)
+                value = subprocess.check_output([ffprobe, "-v", "error", "-show_streams", "-of", "json", str(target)], timeout=10)
+                stream = json.loads(value)["streams"][0]
+                self.assertEqual(stream["codec_name"], "aac")
+                self.assertGreaterEqual(float(stream["start_time"]), max(0, index * 2 - .2))
+                partial = transport.response(f"audio-{index}.ts", "bytes=0-187", "/cast/")
+                self.assertEqual(partial.status, 206)
+                self.assertEqual(partial.body, body[:188])
+
+
+if __name__ == "__main__":
+    unittest.main()

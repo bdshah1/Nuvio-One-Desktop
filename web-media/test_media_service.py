@@ -421,6 +421,22 @@ class MediaTests(unittest.TestCase):
         fragment = self.service.media(self.session.key, media_child, self.session.cookie, "bytes=2-3")
         self.assertEqual((fragment.status, fragment.body, fragment.content_range), (206, b"23", "bytes 2-3/10"))
 
+    def test_cast_receiver_capability_owner_rotation_and_expiry(self):
+        with self.assertRaises(ServiceError):
+            self.service.receiver_url(self.session.key, VIDEO, OTHER)
+        first = self.service.receiver_url(self.session.key, VIDEO, OWNER)
+        path = self.service.receiver_url(self.session.key, VIDEO, OWNER)
+        key, secret, child = path.removeprefix(PREFIX + "/receiver/").split("/", 2)
+        self.assertNotEqual(first, path)
+        with self.assertRaises(ServiceError):
+            self.service.receiver_media(key, first.split("/")[-2], child, None)
+        root = self.service.receiver_media(key, secret, child, None)
+        self.assertIn(path.rsplit("/", 1)[0].encode(), root.body)
+        self.assertNotIn((PREFIX + "/session/").encode(), root.body)
+        self.now += 301
+        with self.assertRaises(ServiceError):
+            self.service.receiver_media(key, secret, child, None)
+
     def test_open_includes_only_valid_resolved_channel_id(self):
         self.assertNotIn("channelId", self.payload)
         channel_id = "UC" + "A" * 22

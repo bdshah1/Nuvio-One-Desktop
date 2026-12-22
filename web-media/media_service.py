@@ -39,6 +39,7 @@ SESSION_PATH = re.compile(
 COMPACT_SEGMENT_PATH = re.compile(
     PREFIX + r"/session/([a-f0-9]{32})/segment/([a-f0-9]{32})/(\d{1,5})-([a-f0-9]{24})\.([a-z0-9]{1,5})"
 )
+RECEIVER_PATH = re.compile(PREFIX + r"/receiver/([a-f0-9]{32})/([a-f0-9]{64})/(.+)")
 BYTE_RANGE = re.compile(r"bytes=(\d{1,18})?-(\d{1,18})?")
 CONTENT_RANGE = re.compile(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)")
 JSON_LIMIT = 1024 * 1024
@@ -588,6 +589,9 @@ class Session:
     def __init__(self, video_id, owner, root, now, budget=None, duration_ms=None, is_live=None, profile=None):
         self.key = secrets.token_hex(16)
         self.cookie = secrets.token_hex(32)
+        self.receiver_secret = ""
+        self.receiver_deadline = 0
+        self.receiver_idle = 0
         self.handle_key = secrets.token_bytes(32)
         self.video_id = video_id
         self.owner = owner
@@ -1082,6 +1086,41 @@ class MediaService:
             session.last_used = now
             return session
 
+    def receiver_url(self, key, video_id, owner):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if not session or session.owner != owner or session.video_id != video_id:
+                raise ServiceError(403, "profile_unverified")
+            session.receiver_secret = secrets.token_hex(32)
+            session.receiver_deadline = min(session.expires_at, now + SESSION_TTL)
+            session.receiver_idle = now + 120
+            return f"{PREFIX}/receiver/{key}/{session.receiver_secret}/master.m3u8"
+
+    def receiver_media(self, key, secret, child, byte_range):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if not session or not session.receiver_secret or not secrets.compare_digest(session.receiver_secret, secret) or now >= min(session.receiver_deadline, session.receiver_idle):
+                raise ServiceError(403, "media_access_denied")
+            session.receiver_idle = now + 300
+            cookie = session.cookie
+        original = f"{PREFIX}/session/{key}/{child}"
+        compact = COMPACT_SEGMENT_PATH.fullmatch(original)
+        path = SESSION_PATH.fullmatch(original)
+        if compact:
+            response = self.compact_segment(*compact.groups(), cookie, byte_range)
+        elif path:
+            response = self.media(*path.groups(), cookie, byte_range)
+        else:
+            raise ServiceError(404, "not_found")
+        if response.content_type == MIME_HLS:
+            receiver = f"{PREFIX}/receiver/{key}/{secret}/"
+            response = Upstream(response.status, response.content_type, response.body.replace(f"{PREFIX}/session/{key}/".encode(), receiver.encode()), response.content_range, response.history_delivery)
+        return response
+
     def record_media_delivery(self, key):
         with self.lock:
             now = self.clock()
@@ -1306,7 +1345,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == HISTORY_PROOF_PATH:
             self.history_proof_post()
             return
-        if self.path not in (PREFIX + "/open", PREFIX + "/segments", PREFIX + "/close"):
+        if self.path not in (PREFIX + "/open", PREFIX + "/segments", PREFIX + "/close", PREFIX + "/receiver"):
             raise ServiceError(404, "not_found")
         deadline = time.monotonic() + OPEN_SECONDS
         video_id, profile, profile_uuid, session_id = self.input()
@@ -1331,6 +1370,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + ("; Secure" if secure else "")
             )
             self.reply_json(200, response, cookie)
+        elif self.path.endswith("/receiver"):
+            if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
+                raise ServiceError(400, "invalid_session")
+            self.reply_json(200, {"url": self.server.service.receiver_url(session_id, video_id, owner)})
         elif self.path.endswith("/close"):
             if not isinstance(session_id, str) or not re.fullmatch(r"[a-f0-9]{32}", session_id):
                 raise ServiceError(400, "invalid_session")
@@ -1374,6 +1417,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def get_media(self):
         if self.path == PREFIX + "/healthz":
             self.reply_json(200, {"ready": True})
+            return
+        receiver = RECEIVER_PATH.fullmatch(self.path)
+        if receiver:
+            response = self.server.service.receiver_media(*receiver.groups(), self.headers.get("Range"))
+            self.reply(response)
+            if response.history_delivery:
+                self.server.service.record_media_delivery(receiver.group(1))
             return
         cookie = media_cookie(self.headers.get_all("Cookie", []))
         compact = COMPACT_SEGMENT_PATH.fullmatch(self.path)

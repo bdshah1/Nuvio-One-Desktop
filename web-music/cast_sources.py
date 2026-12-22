@@ -1,0 +1,121 @@
+"""Resolve a Cast source from an owned existing session, never a user URL."""
+from dataclasses import replace
+import json
+import re
+import urllib.error
+import urllib.request
+
+import media_service as media
+from cast_service import Source, fault
+from cast_audio import AudioTransport
+
+JOB = re.compile(r"[a-f0-9]{32}")
+RELAY = re.compile(r"(?:r[2-9][0-9]?-)?[a-f0-9-]{36}")
+RELAY_NAME = re.compile(r"(?:index|a\d{1,2})\.m3u8")
+RELAY_CAST = re.compile(r"/iptv/cast/access/((?:r[2-9][0-9]?-)?[a-f0-9-]{36})/([a-f0-9-]{36})/((?:index|a\d{1,2})\.m3u8)")
+ONETUBE_CAST = re.compile(r"/onetube/web/media/receiver/([a-f0-9]{32})/([a-f0-9]{64})/master\.m3u8")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def owner_call(path, headers, fields, hint=None):
+    # The fixed private Web service is the existing owner router. Reject
+    # redirects so account authentication cannot be forwarded to another host.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    request_headers = {"Content-Type": "application/json", "Authorization": headers.get("Authorization", ""), "apikey": headers.get("apikey", "")}
+    if hint: request_headers["X-Nuvio-Relay"] = hint
+    request = urllib.request.Request("http://web:8080" + path, data=json.dumps(fields).encode(), headers=request_headers, method="POST")
+    try:
+        with opener.open(request, timeout=8) as response:
+            body = response.read(4097)
+            if len(body)>4096: raise ValueError()
+            return json.loads(body)
+    except urllib.error.HTTPError as e:
+        raise fault(e.code if e.code in (400,401,403,404,410,429,503) else 502, "cast_source_unavailable") from None
+    except (OSError, ValueError):
+        raise fault(502, "cast_source_unavailable") from None
+
+
+def factory(service, select_hls):
+    def source_for(owner, descriptor, headers):
+        kind, sid = descriptor.get("kind"), descriptor.get("id")
+        if kind == "relay":
+            name, profile = descriptor.get("name"), descriptor.get("profile")
+            if not isinstance(sid,str) or not RELAY.fullmatch(sid) or not isinstance(name,str) or not RELAY_NAME.fullmatch(name) or type(profile) is not int or not 1 <= profile <= 6:
+                raise fault(400,"invalid_cast_source")
+            hint = sid.split("-",1)[0] if sid.startswith("r") else None
+            value = owner_call("/iptv/cast/receiver",headers,{"profile":profile,"profileId":owner[1],"id":sid,"name":name},hint)
+            url=value.get("url","")
+            match=RELAY_CAST.fullmatch(url) if isinstance(url,str) else None
+            if not match or match.group(1)!=sid or match.group(3)!=name:raise fault(502,"cast_source_unavailable")
+            return Source("application/vnd.apple.mpegurl",external=url,live=name=="index.m3u8")
+        if not isinstance(sid, str) or not JOB.fullmatch(sid):
+            raise fault(400,"invalid_cast_source")
+        if kind == "onetube":
+            video,profile=descriptor.get("video"),descriptor.get("profile")
+            if not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) or type(profile) is not int or not 1<=profile<=6:
+                raise fault(400,"invalid_cast_source")
+            value=owner_call("/onetube/web/media/receiver",headers,{"profile":profile,"profileUuid":owner[1],"sessionId":sid,"videoId":video,"guest":"cast"})
+            url=value.get("url","");match=ONETUBE_CAST.fullmatch(url) if isinstance(url,str) else None
+            if not match or match.group(1)!=sid:raise fault(502,"cast_source_unavailable")
+            return Source("application/vnd.apple.mpegurl",external=url,info={"hlsSegmentFormat":"fmp4","hlsVideoSegmentFormat":"fmp4"})
+        if kind == "music-file":
+            job = service.download.status(owner,sid)
+            if job.state!="ready" or job.kind!="music":raise fault(409,"cast_source_unavailable")
+            def prepared(range_header):
+                result=service.download.read(sid,job.filename,job.secret,range_header)
+                return (*result,service.download.done)
+            return Source("audio/mp4",prepared=prepared)
+        if kind != "music":raise fault(400,"invalid_cast_source")
+        playback=service.playback
+        with playback.lock:
+            playback.prune(playback.clock());session=playback.sessions.get(sid)
+            if not session or session.owner!=owner:raise fault(403,"profile_unverified")
+        return music_source(owner, session)
+
+    def music_source(owner, session, owned=False):
+        playback=service.playback
+        sid=session.key
+        _,variant,audio=select_hls(session.get_master(),"music","standard")
+        root=audio or variant
+        entry=root.removeprefix(f"{media.PREFIX}/session/{sid}/")
+        if not re.fullmatch(r"[a-f0-9]{32}\.m3u8",entry):raise fault(422,"cast_source_unavailable")
+        def original_read(child,range_header):
+            original=f"{media.PREFIX}/session/{sid}/{child}"
+            compact=media.COMPACT_SEGMENT_PATH.fullmatch(original);match=media.SESSION_PATH.fullmatch(original)
+            if compact:response=playback.compact_segment(*compact.groups(),session.cookie,range_header)
+            elif match:response=playback.media(*match.groups(),session.cookie,range_header)
+            else:raise fault(404,"not_found")
+            return response
+        original_prefix=f"{media.PREFIX}/session/{sid}/"
+        manifest=original_read(entry,None)
+        if manifest.content_type!=media.MIME_HLS:
+            raise fault(422,"cast_source_unavailable")
+        fragmented = b"#EXT-X-MAP:" in manifest.body
+        def close():
+            if owned:
+                playback.close(sid, session.video_id, owner)
+        def next_music(video):
+            _, next_session = playback.open(video, owner, profile=session.profile)
+            try:
+                return music_source(owner, next_session, owned=True)
+            except Exception:
+                playback.close(next_session.key, video, owner)
+                raise
+        def fallback():
+            transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg)
+            return Source("application/vnd.apple.mpegurl",entry="audio.m3u8",read=transport.response,
+                          release=close if owned else None, next_music=next_music)
+        def read(child,range_header,receiver_prefix):
+            response=manifest if child==entry and range_header is None else original_read(child,range_header)
+            if response.content_type==media.MIME_HLS:
+                response=replace(response,body=response.body.replace(f"{media.PREFIX}/session/{sid}/".encode(),receiver_prefix.encode()))
+            return response
+        return Source("application/vnd.apple.mpegurl",entry=entry,read=read,
+                      info={"hlsSegmentFormat":"fmp4"} if fragmented else {},
+                      fallback=fallback if fragmented else None, release=close if owned else None,
+                      next_music=next_music)
+    return source_for

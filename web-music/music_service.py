@@ -437,6 +437,18 @@ def main():
     ffmpeg=os.environ.get("MUSIC_FFMPEG","ffmpeg");ffprobe=os.environ.get("MUSIC_FFPROBE","ffprobe")
     if not shutil.which(ffmpeg) or not shutil.which(ffprobe):raise ValueError("Missing media executables")
     service=MusicService(os.environ.get("MUSIC_STAGING","/downloads"),os.environ.get("MUSIC_LOCAL_LIBRARY"),ffmpeg,ffprobe,os.environ.get("MUSIC_AUTHORIZED_VIDEO_IDS","").split(","))
-    server((bind,int(os.environ.get("MUSIC_PORT","8102"))),service).serve_forever()
+    from cast_service import configured as configure_cast
+    from cast_sources import factory as cast_source_factory
+    cast=None
+    try:
+        cast=configure_cast(service.owner_verifier,cast_source_factory(service,select_hls))
+    except Exception:
+        # Cast is optional and must fail closed without interrupting Music.
+        print("LAN Cast initialization failed",flush=True)
+    try:
+        server((bind,int(os.environ.get("MUSIC_PORT","8102"))),service).serve_forever()
+    finally:
+        if cast:
+            cast.service.close();cast.shutdown();cast.server_close()
 
 if __name__=="__main__":main()
