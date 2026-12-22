@@ -25,6 +25,7 @@ MAX_REQUESTS = 256
 ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_load_failed",
                     "cast_source_unavailable", "cast_stop_failed", "resolver_busy", "resolver_timeout",
                     "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
+                    "no_browser_hls", "media_unavailable", "retained_music_expired", "profile_unverified",
                     "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed"))
 
 
@@ -58,6 +59,7 @@ class Preset:
     device: str
     video: str
     title: str
+    retained_id: str | None = None
 
     @classmethod
     def from_row(cls, row):
@@ -65,10 +67,12 @@ class Preset:
             grant = cls(uuid_for(row["grant_id"]),
                         (uuid_for(row["account_id"]), uuid_for(row["profile_uuid"])),
                         row["profile_index"], uuid_for(row["receiver_id"]),
-                        row["video_id"], row["title"])
+                        row["video_id"], row["title"], row.get("retained_id"))
             if (type(grant.profile) is not int or not 1 <= grant.profile <= 6
                     or not isinstance(grant.video, str) or not media.VIDEO_ID.fullmatch(grant.video)
-                    or not isinstance(grant.title, str) or not 1 <= len(grant.title) <= 200):
+                    or not isinstance(grant.title, str) or not 1 <= len(grant.title) <= 200
+                    or (grant.retained_id is not None and
+                        (not isinstance(grant.retained_id, str) or not re.fullmatch(r"[a-f0-9]{32}", grant.retained_id)))):
                 raise ValueError()
             return grant
         except (KeyError, TypeError, ValueError, media.ServiceError):
@@ -227,11 +231,24 @@ class Voice:
         session = None
         succeeded = False
         try:
-            data = {"device": preset.device, "title": preset.title,
-                    "source": {"kind": "music", "id": preset.id.replace("-", ""),
-                               "profile": preset.profile, "video": preset.video}}
-            prepared = self.controller.prepare(preset.owner, data, {}, source_for=lambda owner, descriptor, headers:
-                self.source_for(owner, descriptor, headers, voice=True, deadline=deadline-70))
+            if preset.retained_id:
+                descriptor = {"kind": "music-retained", "id": preset.retained_id,
+                              "retainedQueue": [{"id": preset.retained_id, "title": preset.title}]}
+                prepare_source = self.source_for
+            else:
+                descriptor = {"kind": "music", "id": preset.id.replace("-", ""),
+                              "profile": preset.profile, "video": preset.video}
+                def prepare_source(owner, description, headers):
+                    source_deadline = min(deadline-70, time.monotonic()+65)
+                    try:
+                        return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
+                    except media.ServiceError as error:
+                        if error.code not in ("no_browser_hls", "media_unavailable", "cast_source_unavailable") or time.monotonic()+5 >= source_deadline:
+                            raise
+                        self.wait(1)
+                        return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
+            data = {"device": preset.device, "title": preset.title, "source": descriptor}
+            prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
             session = self.controller.owned(prepared["id"], preset.owner)
             session.voice_owned = True
             job.session = session.id

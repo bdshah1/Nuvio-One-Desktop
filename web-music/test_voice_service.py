@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 import uuid
+from dataclasses import replace
 from unittest.mock import Mock
 
 from cast_service import Controller, Source, serve
@@ -184,6 +185,26 @@ class VoiceTests(unittest.TestCase):
         self.assertNotEqual(first["jobId"], second["jobId"])
         self.assertEqual(self.terminal(second)["state"], "playing")
         self.assertEqual(self.devices.media.play_media.call_count, 2)
+
+    def test_retained_preset_uses_existing_profile_owned_queue(self):
+        preset=replace(PRESET,retained_id="b"*32)
+        self.authority.return_value=preset
+        self.authority.side_effect=None
+        self.source.return_value=Source("audio/mp4",entry="track0001.m4a",
+            native_items=(("track0001.m4a","Fixture song","",180),),release=self.release)
+        self.devices.media.status.media_session_id=1
+
+        def queue(message,inc_session_id,callback_function):
+            self.playing(message["items"][0]["media"]["contentId"])
+            callback_function(True,{})
+
+        self.devices.media.send_message.side_effect=queue
+        job=self.voice.submit(AUTH,self.body())
+        self.assertEqual(self.terminal(job)["state"],"playing")
+        self.assertEqual(self.source.call_args.args[0],PRESET.owner)
+        self.assertEqual(self.source.call_args.args[1]["kind"],"music-retained")
+        self.assertEqual(self.source.call_args.args[1]["id"],preset.retained_id)
+        self.assertFalse(self.source.call_args.kwargs)
 
     def test_stale_job_after_restart_is_terminal(self):
         self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + str(uuid.uuid4()))[0], 404)
