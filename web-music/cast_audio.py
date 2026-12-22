@@ -17,10 +17,11 @@ MAX_CACHE = 4 * 1024 * 1024
 
 
 class AudioTransport:
-    def __init__(self, manifest, read, prefix, ffmpeg, packed=False):
+    def __init__(self, manifest, read, prefix, ffmpeg, packed=False, muxed_ts=False):
         self.read = read
         self.ffmpeg = ffmpeg
         self.packed = packed
+        self.muxed_ts = muxed_ts
         self.segments = []
         self.lock = threading.Lock()
         self.cache = OrderedDict()
@@ -35,7 +36,7 @@ class AudioTransport:
         for line in lines:
             if line.startswith("#EXT-X-MAP:"):
                 attrs = media.attributes(line)
-                if packed or set(attrs) != {"URI"}:
+                if packed or muxed_ts or set(attrs) != {"URI"}:
                     raise media.ServiceError(422, "cast_audio_format")
                 init = self.child(attrs["URI"], prefix)
             elif packed and line.startswith("#EXTINF:"):
@@ -47,7 +48,7 @@ class AudioTransport:
             elif line.startswith(("#EXT-X-BYTERANGE", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT")):
                 raise media.ServiceError(422, "cast_audio_format")
             elif line and not line.startswith("#"):
-                if (not packed and init is None) or (packed and duration is None) or len(self.segments) >= 10000:
+                if (not packed and not muxed_ts and init is None) or (packed and duration is None) or len(self.segments) >= 10000:
                     raise media.ServiceError(422, "cast_audio_format")
                 self.segments.append((init, self.child(line, prefix), offset))
                 if packed:
@@ -87,6 +88,10 @@ class AudioTransport:
                     source=self.fragment(data)
                     input_args=["-f","aac","-i","pipe:0"]
                     timing=["-output_ts_offset",str(offset)]
+                elif self.muxed_ts:
+                    source=self.fragment(data)
+                    input_args=["-f","mpegts","-copyts","-i","pipe:0"]
+                    timing=[]
                 else:
                     source=self.fragment(init)+self.fragment(data)
                     input_args=["-f","mp4","-copyts","-i","pipe:0"]

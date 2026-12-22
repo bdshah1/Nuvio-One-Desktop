@@ -40,6 +40,17 @@ def fault(status, code):
     return media.ServiceError(status, code)
 
 
+def music_queue_items(items, limit=MAX_QUEUE):
+    if (not isinstance(items,list) or len(items)>limit or
+            any(not isinstance(item,dict) or not isinstance(item.get("video"),str) or not media.VIDEO_ID.fullmatch(item["video"])
+                or not isinstance(item.get("title"),str) or not 1<=len(item["title"])<=200
+                or not isinstance(item.get("artist",""),str) or len(item.get("artist",""))>200
+                or type(item.get("duration",0)) not in (int,float) or not math.isfinite(item.get("duration",0))
+                or not 0<=item.get("duration",0)<=86400 for item in items)):
+        raise fault(400,"invalid_cast_queue")
+    return [{"video":item["video"],"title":item["title"],"artist":item.get("artist",""),"duration":item.get("duration",0)} for item in items]
+
+
 def private_host(value):
     try:
         address = ipaddress.IPv4Address(value)
@@ -115,6 +126,9 @@ class Source:
     native_items: tuple = ()
     prepared_items: dict = field(default_factory=dict)
     file_entries: dict = field(default_factory=dict)
+    online_queue: object = None
+    warm: object = None
+    available: object = None
 
 
 @dataclass
@@ -157,6 +171,7 @@ class Session:
     file_waiting: bool = False
     failed_file_bases: set = field(default_factory=set)
     native_window_start: int = 0
+    preloaded_tracks: set = field(default_factory=set)
     receiver_app_session: str | None = None
     disconnect_pending: bool = False
     disconnect_retry_at: float = 0
@@ -176,7 +191,7 @@ class Session:
     def startup_seconds(self):
         # Relay video and online Music may need an upstream request or encoder
         # window before the receiver can fetch its first playable segment.
-        return NETWORK_STARTUP_SECONDS if not self.source.native_items and self.kind in ("relay", "relay-vod", "onetube", "music") else RECEIVER_STARTUP_SECONDS
+        return NETWORK_STARTUP_SECONDS if (not self.source.native_items or self.source.online_queue) and self.kind in ("relay", "relay-vod", "onetube", "music") else RECEIVER_STARTUP_SECONDS
 
     @property
     def relay_movie(self):
@@ -317,10 +332,8 @@ class Controller:
             raise fault(400, "invalid_cast_request")
         if device not in {item["id"] for item in self.devices.list()}:
             raise fault(404, "cast_receiver_unavailable")
-        queue = descriptor.get("queue", [])
-        if (not isinstance(queue, list) or len(queue) > MAX_QUEUE or (queue and descriptor.get("kind") != "music")
-                or any(not isinstance(item, dict) or not isinstance(item.get("video"), str) or not media.VIDEO_ID.fullmatch(item["video"])
-                       or not isinstance(item.get("title"), str) or not 1 <= len(item["title"]) <= 200 for item in queue)):
+        queue = music_queue_items(descriptor.get("queue",[]))
+        if queue and descriptor.get("kind")!="music":
             raise fault(400, "invalid_cast_queue")
         kind, identifier = descriptor.get("kind"), descriptor.get("id")
         if not isinstance(kind, str):
@@ -362,9 +375,11 @@ class Controller:
                 file.prefetch(0)
                 source = Source("audio/mp4",entry=native_items[0][0],file=file,file_entries=entries,native_items=tuple(native_items))
             else:
-                source = self.source_for(owner, descriptor, headers)
+                source = self.source_for(owner, {**descriptor,"title":title,"queue":queue} if kind=="music" else descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind)
-            if source.native_items:
+            if source.online_queue:
+                session.max_lifetime=MAX_MUSIC_SECONDS
+            elif source.native_items:
                 session.max_lifetime=max(MAX_SECONDS,min(MAX_MUSIC_SECONDS,sum(item[3] for item in source.native_items)+3600))
             elif kind=="music" and queue:
                 session.max_lifetime=MAX_MUSIC_SECONDS
@@ -448,8 +463,12 @@ class Controller:
 
     def load(self, session, position, autoplay):
         if session.source.native_items:
-            self.load_native_queue(session, position, autoplay)
-            return
+            try:
+                self.load_native_queue(session, position, autoplay)
+                return
+            except media.ServiceError:
+                if not session.source.online_queue or session.queue_offset!=0:raise
+                self.sequential_music(session)
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
             current_time=None if session.source.live else position, autoplay=autoplay,
             stream_type="LIVE" if session.source.live else "BUFFERED", media_info=session.source.info)
@@ -458,28 +477,18 @@ class Controller:
         session.relay_last_motion = session.relay_sample_at = session.started_at
         session.wants_playback = autoplay
 
+    def sequential_music(self,session):
+        session.source=session.source.online_queue.sequential_fallback()
+        session.url=self.base+session.prefix+session.source.entry
+        self.record(session,"receiver_queue_fallback")
+
     def load_native_queue(self, session, position, autoplay):
         # Prepared audio is independently readable for every queue item, even
         # when the phone is suspended. Keep each Cast message below 64 KiB.
-        items = []
         session.native_window_start=session.queue_offset
-        for entry, title, artist, duration in session.source.native_items[session.native_window_start:]:
-            metadata = {"metadataType": 3, "title": title, "artist": artist}
-            items.append({"media": {"contentId": self.base + session.prefix + entry,
-                "contentType": session.source.mime, "streamType": "BUFFERED",
-                "duration": duration, "metadata": metadata}, "autoplay": True,
-                "startTime": 0, "preloadTime": 4})
+        items=self.native_queue_items(session,session.native_window_start)
         controller = session.cast.media_controller
         session.url=items[0]["media"]["contentId"]
-        def send(message):
-            completed = threading.Event()
-            accepted = []
-            def reply(ok, response):
-                accepted.append(ok)
-                completed.set()
-            controller.send_message(message, inc_session_id=True, callback_function=reply)
-            if not completed.wait(8) or not accepted[0]:
-                raise fault(503, "cast_load_failed")
 
         session.started = True
         session.started_at = session.touched = time.monotonic()
@@ -496,16 +505,54 @@ class Controller:
             size += item_size
         first = batches[0]
         first[0]["autoplay"] = autoplay and len(batches) == 1
-        send({"type": "QUEUE_LOAD", "items": first, "startIndex": 0,
+        self.send_queue_message(session,{"type": "QUEUE_LOAD", "items": first, "startIndex": 0,
             "repeatMode": "REPEAT_OFF", "currentTime": position, "autoplay": first[0]["autoplay"]})
         if len(batches) > 1:
             media_session = controller.status.media_session_id
             if media_session is None:
                 raise fault(503, "cast_load_failed")
             for batch in batches[1:]:
-                send({"type": "QUEUE_INSERT", "mediaSessionId": media_session, "items": batch})
+                self.send_queue_message(session,{"type": "QUEUE_INSERT", "mediaSessionId": media_session, "items": batch})
             if autoplay:
                 controller.play()
+
+    def native_queue_items(self,session,start):
+        items=[]
+        for entry,title,artist,duration in session.source.native_items[start:]:
+            media_info={"contentId":self.base+session.prefix+entry,"contentType":session.source.mime,"streamType":"BUFFERED",
+                        "metadata":{"metadataType":3,"title":title,"artist":artist},**session.source.info}
+            if duration>0:media_info["duration"]=duration
+            items.append({"media":media_info,"autoplay":True,"startTime":0,"preloadTime":30 if session.source.online_queue else 4})
+        return items
+
+    def send_queue_message(self,session,message):
+        completed=threading.Event();accepted=[]
+        def reply(ok,response):
+            accepted.append(ok);completed.set()
+        session.cast.media_controller.send_message(message,inc_session_id=True,callback_function=reply)
+        if not completed.wait(8) or not accepted[0]:raise fault(503,"cast_load_failed")
+
+    def append_music(self,session,data):
+        tracks=music_queue_items(data.get("queue"),40)
+        expected=data.get("expectedLength")
+        if not tracks or type(expected) is not int:raise fault(400,"invalid_cast_queue")
+        with session.lock:
+            queue=session.source.online_queue
+            if not queue or session.closed or not session.loaded:raise fault(409,"cast_not_owned")
+            count=len(queue.tracks)
+            if 1<=expected<count and expected+len(tracks)==count and queue.tracks[expected:]==tracks:
+                return {"queueLength":count}
+            if expected!=count or count+len(tracks)>MAX_QUEUE+1:raise fault(409,"invalid_cast_queue")
+            status=self.update_native_queue(session)
+            if not status or status.content_id!=session.url or getattr(status,"media_session_id",None) is None:raise fault(409,"cast_not_owned")
+            queue.append(tracks);session.source.native_items=queue.items()
+            try:
+                message={"type":"QUEUE_INSERT","mediaSessionId":status.media_session_id,"items":self.native_queue_items(session,count)}
+                if len(json.dumps(message).encode())>48*1024:raise fault(400,"invalid_cast_queue")
+                self.send_queue_message(session,message)
+            except Exception:
+                queue.truncate(count);session.source.native_items=queue.items();raise
+            return {"queueLength":len(queue.tracks)}
 
     def update_native_queue(self, session):
         status = session.cast.media_controller.status if session.cast else None
@@ -530,6 +577,8 @@ class Controller:
                 if status.player_state in ("PLAYING", "PAUSED", "BUFFERING"):
                     session.loaded = session.loaded or status.player_state in ("PLAYING", "PAUSED")
                     session.native_last_active = session.touched = time.monotonic()
+                    if session.source.online_queue and session.source.online_queue.activate(index,session.last_duration-session.last_position):
+                        self.record(session,"music_queue_preload",nextOffset=index+1)
                 break
         return status
 
@@ -652,6 +701,9 @@ class Controller:
                   "queueOffset": session.queue_offset}
         if session.source.native_items:
             result["queueLength"] = len(session.source.native_items)
+            if session.source.online_queue:
+                upcoming=[index for index in session.preloaded_tracks if index>session.queue_offset]
+                if upcoming:result["preloadedOffset"]=min(upcoming)
         if waiting:
             result["waitingForDevice"]=True
         volume = getattr(session.cast.status, "volume_level", None) if session.cast else None
@@ -684,7 +736,11 @@ class Controller:
                     return self.snapshot(session, "finished", session.last_duration)
                 if self.can_resume_file(session,m):
                     return self.snapshot(session,"paused",session.last_position)
-                recent = time.monotonic() - max(session.native_last_active, session.started_at) < RECEIVER_STARTUP_SECONDS
+                if (session.source.online_queue and session.queue_offset==0 and not session.loaded and m and m.idle_reason=="ERROR"
+                        and self.owns_media(session,m.content_id)):
+                    self.sequential_music(session);self.load(session,session.last_position,True)
+                    return self.snapshot(session,"loading",session.last_position)
+                recent = time.monotonic() - max(session.native_last_active, session.started_at) < session.startup_seconds
                 state = "loading" if recent and (not m or not m.content_id or m.content_id == session.url) else "disconnected"
                 return self.snapshot(session, state, session.last_position)
             if session.advancing:
@@ -833,7 +889,10 @@ class Controller:
     def owns_media(session, content_id):
         if not isinstance(content_id, str) or not content_id:
             return False
-        return content_id == session.url or (bool(session.source.native_items) and content_id.startswith(session.url.rsplit("/", 1)[0] + "/"))
+        if content_id==session.url:return True
+        if not session.source.native_items:return False
+        base,sep,_=session.url.partition(session.prefix)
+        return bool(sep) and any(content_id==base+session.prefix+item[0] for item in session.source.native_items)
 
     def remember_receiver_app(self, session):
         cast = session.cast
@@ -1003,7 +1062,7 @@ class Handler(media.Handler):
         action = self.path.removeprefix(CONTROL + "/")
         # Loaded Music catalogs and likes can contain up to 500 items. The
         # complete validated metadata queue is sent before playback begins.
-        data = self.json_body(MAX_PREPARE_BODY if action == "prepare" else 4096)
+        data = self.json_body(MAX_PREPARE_BODY if action in ("prepare","append") else 4096)
         profile = data.get("profile")
         if type(profile) is not int or not 1 <= profile <= 6:
             raise fault(403, "profile_unverified")
@@ -1018,6 +1077,7 @@ class Handler(media.Handler):
             self.reply_json(200, controller.prepare(owner, data, self.headers))
             return
         session = controller.owned(data.get("id"), owner)
+        if action=="append":self.reply_json(200,controller.append_music(session,data));return
         if action == "reconnect":
             self.reply_json(200,controller.reconnect_sender(session));return
         if action == "start": controller.start(session, data.get("position", 0), data.get("autoplay", True))
@@ -1086,6 +1146,14 @@ class Handler(media.Handler):
             self.prepared_file(session)
         else:
             response = source.read(match.group(3), self.headers.get("Range"), session.prefix)
+            if source.online_queue and response.status in (200,206) and not match.group(3).endswith(".m3u8"):
+                track=re.match(r"track(\d{4})/",match.group(3))
+                if track:
+                    index=int(track.group(1))
+                    with session.lock:
+                        if index>session.queue_offset and index not in session.preloaded_tracks:
+                            session.preloaded_tracks.add(index)
+                            controller.record(session,"music_receiver_preloaded",nextOffset=index)
             self.send_response(response.status);self.cors();self.send_header("Content-Type", response.content_type)
             self.send_header("Content-Length", str(len(response.body)))
             if response.content_range:

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from cast_audio import AudioTransport
 from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Source, serve
-from cast_sources import factory
+from cast_sources import OnlineMusicQueue,factory
 from media_service import MIME_HLS, ServiceError, Upstream
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -137,6 +137,67 @@ class CastTests(unittest.TestCase):
         self.controller.stop(session)
         self.assertFalse(self.devices.app_running)
         source.release.assert_called_once()
+
+    def test_online_hls_queue_preloads_and_appends_without_reloading(self):
+        first={"video":"abcdefghijk","title":"First","artist":"Artist","duration":60}
+        second={"video":"bcdefghijkl","title":"Second","artist":"Artist","duration":61}
+        third={"video":"cdefghijklm","title":"Third","artist":"Artist","duration":62}
+        def manifest(child,range_header,prefix):
+            return Upstream(200,MIME_HLS,("#EXTM3U\n"+prefix+"audio-0.ts\n").encode())
+        upcoming=Source(MIME_HLS,entry="audio.m3u8",read=Mock(side_effect=manifest),info={"hlsSegmentFormat":"ts"},release=Mock(),warm=Mock())
+        first_source=Source(MIME_HLS,entry="audio.m3u8",read=manifest,info={"hlsSegmentFormat":"ts"},next_music=Mock(return_value=upcoming))
+        online=OnlineMusicQueue(first,[second],first_source)
+        source=Source(MIME_HLS,entry=online.entry(0),info={"hlsSegmentFormat":"ts"},native_items=online.items(),read=online.read,release=online.close,online_queue=online,next_music=first_source.next_music)
+        self.controller.source_for=lambda *_:source
+        self.devices.receiver.status.app_id="CC1AD845"
+        self.devices.media.status.media_session_id=123
+        messages=[]
+        def send(message,inc_session_id,callback_function):
+            messages.append(message)
+            if message["type"]=="QUEUE_LOAD":
+                self.devices.media.status.content_id=message["items"][0]["media"]["contentId"]
+                self.devices.media.status.player_state="PLAYING"
+                self.devices.media.status.duration=60
+            callback_function(True,{})
+        self.devices.media.send_message.side_effect=send
+        data=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Radio","source":{"kind":"music","id":"fixture","queue":[second]}},{})
+        session=self.controller.owned(data["id"],OWNER)
+        self.controller.start(session,0,True)
+        self.assertEqual(messages[0]["type"],"QUEUE_LOAD")
+        self.assertEqual(messages[0]["items"][1]["preloadTime"],30)
+        self.assertEqual(messages[0]["items"][1]["media"]["hlsSegmentFormat"],"ts")
+        self.assertEqual(self.controller.status(session)["queueLength"],2)
+        deadline=time.monotonic()+3
+        while not upcoming.warm.called and time.monotonic()<deadline:time.sleep(.02)
+        upcoming.warm.assert_called_once()
+        response=source.read("track0001/index.m3u8",None,session.prefix)
+        self.assertIn((session.prefix+"track0001/audio-0.ts").encode(),response.body)
+        first_source.next_music.assert_called_once_with(second["video"],force_ts=True)
+        self.assertEqual(self.controller.append_music(session,{"queue":[third],"expectedLength":2}),{"queueLength":3})
+        self.assertEqual(messages[-1]["type"],"QUEUE_INSERT")
+        self.assertEqual(self.controller.append_music(session,{"queue":[third],"expectedLength":2}),{"queueLength":3})
+        self.assertEqual(len(messages),2)
+        self.devices.media.status.content_id=self.controller.base+session.prefix+online.entry(1)
+        self.assertEqual(self.controller.status(session)["queueOffset"],1)
+        self.assertTrue(self.controller.owns_media(session,self.controller.base+session.prefix+online.entry(2)))
+        self.controller.stop(session)
+        self.assertTrue(online.closed)
+
+    def test_online_queue_rejecting_native_commands_uses_sequential_playback(self):
+        first=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},next_music=Mock())
+        track={"video":"abcdefghijk","title":"First"}
+        next_track={"video":"bcdefghijkl","title":"Next"}
+        online=OnlineMusicQueue(track,[next_track],first)
+        source=Source(MIME_HLS,entry=online.entry(0),native_items=online.items(),online_queue=online,next_music=first.next_music,read=online.read,release=online.close)
+        self.controller.source_for=lambda *_:source
+        self.devices.media.send_message.side_effect=lambda *args,**kwargs:kwargs["callback_function"](False,{})
+        data=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Radio","source":{"kind":"music","id":"fixture","queue":[next_track]}},{})
+        session=self.controller.owned(data["id"],OWNER)
+        self.controller.start(session,0,True)
+        self.assertIs(session.source,first)
+        self.devices.media.play_media.assert_called_once()
+        self.assertEqual(session.queue,[(next_track["video"],next_track["title"])])
+        self.assertTrue(online.closed)
 
     def test_disconnect_idle_owned_app_and_protect_foreign_media(self):
         self.devices.receiver.status.app_id = "CC1AD845"

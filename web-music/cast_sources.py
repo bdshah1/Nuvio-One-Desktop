@@ -1,7 +1,11 @@
 """Resolve a Cast source from an owned existing session, never a user URL."""
 from dataclasses import replace
+from collections import OrderedDict
+from concurrent.futures import Future, TimeoutError
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -14,6 +18,121 @@ RELAY = re.compile(r"(?:r[2-9][0-9]?-)?[a-f0-9-]{36}")
 RELAY_NAME = re.compile(r"(?:index|a\d{1,2})\.m3u8")
 RELAY_CAST = re.compile(r"/iptv/cast/access/((?:r[2-9][0-9]?-)?[a-f0-9-]{36})/([a-f0-9-]{36})/((?:index|a\d{1,2})\.m3u8)")
 ONETUBE_CAST = re.compile(r"/onetube/web/media/receiver/([a-f0-9]{32})/([a-f0-9]{64})/master\.m3u8")
+MUSIC_QUEUE_PATH = re.compile(r"track([0-9]{4})/([a-zA-Z0-9._/-]{1,96})")
+
+
+class OnlineMusicQueue:
+    """Stable HLS URLs for the receiver queue, with only three resolved tracks."""
+    def __init__(self, first, upcoming, source):
+        self.tracks=[first,*upcoming]
+        self.open_track=source.next_music
+        self.initial=source
+        ready=Future();ready.set_result(source)
+        self.sources=OrderedDict([(0,ready)])
+        self.lock=threading.RLock()
+        self.current=0
+        self.closed=False
+        self.warm_attempts={}
+
+    @staticmethod
+    def entry(index):
+        return f"track{index:04d}/index.m3u8"
+
+    def items(self):
+        return tuple((self.entry(i),track["title"],track.get("artist",""),track.get("duration") or 0)
+                     for i,track in enumerate(self.tracks))
+
+    def append(self,tracks):
+        with self.lock:self.tracks.extend(tracks)
+
+    def truncate(self,count):
+        with self.lock:
+            del self.tracks[count:]
+            removed=[self.sources.pop(index) for index in list(self.sources) if index>=count]
+            for future in removed:
+                if not future.done():future.set_exception(fault(410,"cast_ended"))
+        for future in removed:
+            if future.done() and not future.exception():self.release_source(future.result())
+
+    @staticmethod
+    def release_source(source):
+        if source.release:
+            try:source.release()
+            except Exception:pass
+
+    def get(self,index):
+        evicted=None
+        with self.lock:
+            if self.closed or not 0<=index<len(self.tracks):raise fault(404,"not_found")
+            future=self.sources.get(index)
+            if future and future.done():
+                cached=future.result()
+                if cached.available and not cached.available():
+                    evicted=self.sources.pop(index).result();future=None
+            opening=future is None
+            if opening:
+                if len(self.sources)>=3:
+                    victim=next((i for i,entry in self.sources.items() if i!=self.current and entry.done()),None)
+                    if victim is None:raise fault(429,"cast_source_busy")
+                    evicted=self.sources.pop(victim).result()
+                future=Future();self.sources[index]=future
+            else:self.sources.move_to_end(index)
+            track=self.tracks[index]
+        if evicted:self.release_source(evicted)
+        if opening:
+            source=None
+            try:
+                source=self.open_track(track["video"],force_ts=True)
+                if source.info.get("hlsSegmentFormat")!="ts":raise fault(422,"cast_source_unavailable")
+                with self.lock:
+                    if self.closed or self.sources.get(index) is not future:raise fault(410,"cast_ended")
+                    future.set_result(source);source=None
+            except Exception as error:
+                with self.lock:
+                    if self.sources.get(index) is future:self.sources.pop(index)
+                    if not future.done():future.set_exception(error if isinstance(error,media.ServiceError) else fault(503,"cast_source_unavailable"))
+            finally:
+                if source:self.release_source(source)
+        try:return future.result(timeout=65)
+        except TimeoutError:raise fault(504,"cast_source_unavailable") from None
+
+    def read(self,child,range_header,prefix):
+        match=MUSIC_QUEUE_PATH.fullmatch(child)
+        if not match or any(part in ("",".","..") for part in match.group(2).split("/")):raise fault(404,"not_found")
+        index=int(match.group(1));source=self.get(index)
+        entry=source.entry if match.group(2)=="index.m3u8" else match.group(2)
+        return source.read(entry,range_header,prefix+f"track{index:04d}/")
+
+    def activate(self,index,remaining):
+        with self.lock:
+            self.current=index
+            if index>0:self.initial=None
+            upcoming=index+1
+            if (self.closed or not 0<=remaining<=75 or upcoming>=len(self.tracks)
+                    or upcoming in self.sources or time.monotonic()-self.warm_attempts.get(upcoming,-1000)<20):return
+            self.warm_attempts[upcoming]=time.monotonic()
+        def warm():
+            try:
+                source=self.get(upcoming)
+                if source.warm:source.warm()
+            except media.ServiceError:pass
+        threading.Thread(target=warm,daemon=True).start()
+        return True
+
+    def close(self,preserve_initial=False):
+        with self.lock:
+            self.closed=True
+            futures=list(self.sources.values());self.sources.clear()
+            for future in futures:
+                if not future.done():future.set_exception(fault(410,"cast_ended"))
+        for future in futures:
+            if future.done() and not future.exception():
+                source=future.result()
+                if not preserve_initial or source is not self.initial:self.release_source(source)
+
+    def sequential_fallback(self):
+        self.close(preserve_initial=True)
+        return self.initial
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -129,9 +248,22 @@ def factory(service, select_hls):
         with playback.lock:
             playback.prune(playback.clock());session=playback.sessions.get(sid)
             if not session or session.owner!=owner:raise fault(403,"profile_unverified")
+        upcoming=descriptor.get("queue",[])
+        if upcoming:
+            try:
+                initial=music_source(owner,session,force_ts=True)
+                if initial.info.get("hlsSegmentFormat")!="ts":raise fault(422,"cast_source_unavailable")
+                first={"video":session.video_id,"title":descriptor.get("title","Music"),"duration":initial.info.get("duration",0)}
+                queue=OnlineMusicQueue(first,upcoming,initial)
+                return Source(media.MIME_HLS,entry=queue.entry(0),read=queue.read,info={"hlsSegmentFormat":"ts"},
+                              native_items=queue.items(),release=queue.close,next_music=initial.next_music,online_queue=queue)
+            except media.ServiceError:
+                # A source that cannot form the finite audio queue can still
+                # use the ordinary receiver's sequential player.
+                pass
         return music_source(owner, session)
 
-    def music_source(owner, session, owned=False):
+    def music_source(owner, session, owned=False, force_ts=False):
         playback=service.playback
         sid=session.key
         _,variant,audio=select_hls(session.get_master(),"music","standard")
@@ -167,17 +299,24 @@ def factory(service, select_hls):
         def close():
             if owned:
                 playback.close(sid, session.video_id, owner)
-        def next_music(video):
+        def available():
+            with playback.lock:
+                now=playback.clock()
+                return (playback.sessions.get(sid) is session and getattr(session,"expires_at",now+1)>now
+                        and getattr(session,"last_used",now)+media.SESSION_IDLE>now)
+        def next_music(video,force_ts=False):
             _, next_session = playback.open(video, owner, profile=session.profile)
             try:
-                return music_source(owner, next_session, owned=True)
+                return music_source(owner, next_session, owned=True,force_ts=force_ts)
             except Exception:
                 playback.close(next_session.key, video, owner)
                 raise
         def fallback():
-            transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg,packed=audio_format=="aac")
+            transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg,packed=audio_format=="aac",muxed_ts=not audio and not fragmented)
+            def warm():
+                for index in range(min(2,len(transport.segments))):transport.segment(index)
             return Source("application/vnd.apple.mpegurl",entry="audio.m3u8",read=transport.response,
-                          info={"hlsSegmentFormat":"ts",**duration},release=close if owned else None, next_music=next_music)
+                          info={"hlsSegmentFormat":"ts",**duration},release=close if owned else None, next_music=next_music,warm=warm,available=available)
         def read(child,range_header,receiver_prefix):
             response=manifest if child==entry and range_header is None else original_read(child,range_header)
             if response.content_type==media.MIME_HLS:
@@ -188,10 +327,13 @@ def factory(service, select_hls):
         # Some receivers accept a packed AAC LOAD but expose only the current
         # fragment's duration. Remux finite packed audio into a seekable TS
         # rendition before LOAD, preserving its playlist and track timeline.
+        if force_ts:
+            if b"#EXT-X-ENDLIST" not in manifest.body:raise fault(422,"cast_source_unavailable")
+            if fragmented or audio_format=="aac" or not audio:return fallback()
         if audio_format=="aac" and b"#EXT-X-ENDLIST" in manifest.body:
             return fallback()
         return Source("application/vnd.apple.mpegurl",entry=entry,read=read,
                       info=info,
                       fallback=fallback if fragmented else None, release=close if owned else None,
-                      next_music=next_music)
+                      next_music=next_music,available=available)
     return source_for
