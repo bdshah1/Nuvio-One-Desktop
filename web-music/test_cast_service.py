@@ -9,11 +9,12 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cast_audio import AudioTransport
 from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Source, serve
+from cast_sources import factory
 from media_service import MIME_HLS, ServiceError, Upstream
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -367,7 +368,7 @@ class CastTests(unittest.TestCase):
         self.assertEqual(self.devices.media.play_media.call_args.args[:2], (session.url, MIME_HLS))
 
     def test_network_sources_allow_sixty_seconds_to_start(self):
-        for kind in ("relay", "onetube", "music"):
+        for kind in ("relay", "relay-vod", "onetube", "music"):
             with self.subTest(kind=kind):
                 prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Remote media",
                     "source": {"kind": kind, "id": "fixture"}}, {})
@@ -411,6 +412,43 @@ class CastTests(unittest.TestCase):
         self.devices.media.status.content_id = None
         session.started_at = time.monotonic() - 26
         self.assertEqual(self.controller.status(session)["state"], "disconnected")
+
+    def test_independent_relay_source_is_opened_and_released_with_its_own_grant(self):
+        grant="/iptv/cast/access/r2-11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222/a1.m3u8"
+        headers={"Authorization":"fixture","apikey":"fixture"}
+        with patch("cast_sources.owner_call",return_value={"url":grant}) as call:
+            source=factory(Mock(),Mock())(OWNER,{"kind":"relay-vod","url":"https://example.org/movie.mp4","profile":1,"track":1,"slot":"r2"},headers)
+            self.assertEqual(source.external,grant)
+            self.assertEqual(call.call_args.args[2]["action"],"open")
+            self.assertEqual(call.call_args.kwargs["timeout"],45)
+            source.renew()
+            call.assert_called_with("/iptv/cast/receiver",{}, {"action":"renew","grant":grant},"r2")
+            source.release()
+            call.assert_called_with("/iptv/cast/receiver",{}, {"action":"release","grant":grant},"r2")
+
+    def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
+        prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})
+        session=self.controller.owned(prepared["id"],OWNER)
+        self.controller.start(session,94.2,True)
+        self.devices.receiver.status.app_id="CC1AD845"
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="IDLE"
+        self.devices.media.status.idle_reason="ERROR"
+        for attempt in range(1,4):
+            session.relay_retry_grace=0
+            status=self.controller.status(session)
+            self.assertEqual((status["state"],status["position"]),("loading",94.2))
+            self.assertEqual(session.relay_retries,attempt)
+            session.relay_retry_at=time.monotonic()-1
+            self.assertEqual(self.controller.status(session)["state"],"loading")
+            self.assertEqual(self.devices.media.play_media.call_args.kwargs["current_time"],94.2)
+        session.relay_retry_grace=0
+        self.assertEqual(self.controller.status(session)["state"],"disconnected")
+        self.assertEqual(self.devices.media.play_media.call_count,4)
+        self.devices.media.status.content_id="foreign media"
+        self.devices.media.status.player_state="PLAYING"
+        session.started_at-=3
+        self.assertEqual(self.controller.status(session)["state"],"disconnected")
 
     def test_fresh_default_receiver_status_protects_active_playback(self):
         self.devices.receiver.is_idle = False

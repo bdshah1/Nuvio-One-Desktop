@@ -21,7 +21,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def owner_call(path, headers, fields, hint=None):
+def owner_call(path, headers, fields, hint=None, timeout=8):
     # The fixed private Web service is the existing owner router. Reject
     # redirects so account authentication cannot be forwarded to another host.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -29,7 +29,7 @@ def owner_call(path, headers, fields, hint=None):
     if hint: request_headers["X-Nuvio-Relay"] = hint
     request = urllib.request.Request("http://web:8084" + path, data=json.dumps(fields).encode(), headers=request_headers, method="POST")
     try:
-        with opener.open(request, timeout=8) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = response.read(4097)
             if len(body)>4096: raise ValueError()
             return json.loads(body)
@@ -42,6 +42,27 @@ def owner_call(path, headers, fields, hint=None):
 def factory(service, select_hls):
     def source_for(owner, descriptor, headers):
         kind, sid = descriptor.get("kind"), descriptor.get("id")
+        if kind == "relay-vod":
+            url, profile = descriptor.get("url"), descriptor.get("profile")
+            languages, track = descriptor.get("languages", []), descriptor.get("track")
+            slot = descriptor.get("slot")
+            if (not isinstance(url,str) or not 1 <= len(url) <= 12000 or type(profile) is not int or not 1 <= profile <= 6
+                    or not isinstance(languages,list) or len(languages)>8 or any(not isinstance(lang,str) or len(lang)>32 for lang in languages)
+                    or (track is not None and (type(track) is not int or not 0 <= track < 16)) or slot not in (None,"r1","r2")):
+                raise fault(400,"invalid_cast_source")
+            fields = {"action":"open","profile":profile,"profileId":owner[1],"url":url,"languages":languages}
+            if track is not None: fields["track"] = track
+            value = owner_call("/iptv/cast/receiver",headers,fields,slot,timeout=45)
+            grant=value.get("url","")
+            match=RELAY_CAST.fullmatch(grant) if isinstance(grant,str) else None
+            if not match or not match.group(3).startswith("a"):
+                raise fault(502,"cast_source_unavailable")
+            hint="r2" if match.group(1).startswith("r2-") else None
+            def release():
+                owner_call("/iptv/cast/receiver",{}, {"action":"release","grant":grant},hint)
+            def renew():
+                owner_call("/iptv/cast/receiver",{}, {"action":"renew","grant":grant},hint)
+            return Source(media.MIME_HLS,external=grant,release=release,renew=renew)
         if kind == "relay":
             name, profile = descriptor.get("name"), descriptor.get("profile")
             if not isinstance(sid,str) or not RELAY.fullmatch(sid) or not isinstance(name,str) or not RELAY_NAME.fullmatch(name) or type(profile) is not int or not 1 <= profile <= 6:
