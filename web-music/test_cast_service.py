@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from cast_audio import AudioTransport
 from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
-from cast_service import Controller, Source, serve
+from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,factory
 from media_service import MIME_HLS, ServiceError, Upstream
 
@@ -46,11 +46,99 @@ class FakeDevices:
     def list(self):
         return [{"id": DEVICE, "name": "Fixture speaker", "kind": "audio"}]
 
-    def connect(self, device):
+    def connect(self, device, lease=None):
         return self.receiver
+
+    def release(self, device, cast, lease=None):
+        disconnect(cast)
 
     def close(self):
         pass
+
+
+class PersistentCastTests(unittest.TestCase):
+    def setUp(self):
+        self.device = Devices.__new__(Devices)
+        self.device.library = Mock()
+        self.device.persistent = frozenset({DEVICE})
+        self.device.connections = {}
+        self.device.borrowed = {}
+        self.device.retry_at = {}
+        self.device.connection_lock = threading.Lock()
+        self.device.prewarm_stop = threading.Event()
+        self.device.prewarm_thread = None
+        self.device.browser = Mock()
+        self.info = SimpleNamespace(host="10.54.8.12", port=8009, cast_type="cast")
+        self.device.known = Mock(return_value={DEVICE: self.info})
+        self.cast = self.make_cast()
+        self.device.library.get_chromecast_from_cast_info.return_value = self.cast
+        self.addCleanup(self.device.close)
+
+    @staticmethod
+    def make_cast():
+        cast = Mock()
+        cast.socket_client.is_alive.return_value = True
+        cast.socket_client.is_stopped = False
+        cast.socket_client.is_connected = True
+        cast.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](True, {"type":"RECEIVER_STATUS", "status":{}})
+        return cast
+
+    def test_reuses_one_connection_with_fresh_status_between_sessions(self):
+        first = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, first, "session-a")
+        second = self.device.connect(DEVICE, "session-b")
+        self.assertIs(first, second)
+        self.device.library.get_chromecast_from_cast_info.assert_called_once()
+        self.cast.socket_client.receiver_controller.update_status.assert_called_once()
+        self.cast.disconnect.assert_not_called()
+        self.device.release(DEVICE, second, "session-b")
+
+    def test_stale_release_cannot_end_new_session_lease(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, cast, "session-a")
+        self.device.connect(DEVICE, "session-b")
+        self.device.release(DEVICE, cast, "session-a")
+        with self.assertRaises(ServiceError) as error:
+            self.device.connect(DEVICE, "session-c")
+        self.assertEqual(error.exception.code, "cast_receiver_busy")
+        self.cast.disconnect.assert_not_called()
+
+    def test_failed_status_does_not_destroy_live_connection(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, cast, "session-a")
+        self.cast.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](False, None)
+        with self.assertRaises(ServiceError) as error:
+            self.device.connect(DEVICE, "session-b")
+        self.assertEqual(error.exception.code, "cast_receiver_unavailable")
+        self.assertNotIn(DEVICE, self.device.borrowed)
+        self.device.library.get_chromecast_from_cast_info.assert_called_once()
+        self.cast.disconnect.assert_not_called()
+
+    def test_stopped_connection_recreated_after_thread_exits(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, cast, "session-a")
+        cast.socket_client.is_stopped = True
+        cast.socket_client.is_alive.return_value = False
+        replacement = self.make_cast()
+        self.device.library.get_chromecast_from_cast_info.return_value = replacement
+        self.assertIs(self.device.connect(DEVICE, "session-b"), replacement)
+        cast.disconnect.assert_called_once_with(timeout=7)
+
+    def test_stopped_but_alive_connection_is_not_replaced(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, cast, "session-a")
+        cast.socket_client.is_stopped = True
+        with self.assertRaises(ServiceError) as error:
+            self.device.connect(DEVICE, "session-b")
+        self.assertEqual(error.exception.code, "cast_receiver_unavailable")
+        self.device.library.get_chromecast_from_cast_info.assert_called_once()
+
+    def test_nonpersistent_receiver_connection_still_disconnects(self):
+        self.device.persistent = frozenset()
+        cast = self.device.connect(DEVICE)
+        self.device.release(DEVICE, cast)
+        self.cast.disconnect.assert_called_once_with(timeout=2)
+        self.assertFalse(self.device.connections)
 
 
 class CastTests(unittest.TestCase):

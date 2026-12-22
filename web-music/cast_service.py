@@ -65,14 +65,26 @@ def private_host(value):
 
 class Devices:
     """Use PyChromecast's existing unicast discovery, including group updates."""
-    def __init__(self, hosts, allowed=None):
+    def __init__(self, hosts, allowed=None, persistent=()):
         import pychromecast
         from pychromecast.discovery import CastBrowser, SimpleCastListener
         self.library = pychromecast
         self.hosts = frozenset(hosts)
         self.allowed = frozenset(allowed) if allowed is not None else None
+        self.persistent = frozenset(persistent)
+        if self.allowed is not None and not self.persistent <= self.allowed:
+            raise ValueError("Persistent Cast receiver is not allowlisted")
+        self.connections = {}
+        self.borrowed = {}
+        self.retry_at = {}
+        self.connection_lock = threading.Lock()
+        self.prewarm_stop = threading.Event()
+        self.prewarm_thread = None
         self.browser = CastBrowser(SimpleCastListener(lambda *_: None), None, list(hosts))
         self.browser.start_discovery()
+        if self.persistent:
+            self.prewarm_thread = threading.Thread(target=self.prewarm, name="cast-prewarm", daemon=True)
+            self.prewarm_thread.start()
 
     def known(self):
         # Never return a device address or accept one from the browser.
@@ -83,10 +95,24 @@ class Devices:
         return [{"id": key, "name": info.friendly_name, "kind": info.cast_type or "cast"}
                 for key, info in sorted(self.known().items(), key=lambda item: item[1].friendly_name)]
 
-    def connect(self, device):
+    def connect(self, device, lease=None):
         info = self.known().get(device)
         if not info:
             raise fault(404, "cast_receiver_unavailable")
+        if device in self.persistent and info.cast_type != "group":
+            with self.connection_lock:
+                if self.prewarm_stop.is_set():
+                    raise fault(503, "cast_receiver_unavailable")
+                if not lease:
+                    raise ValueError("Persistent connection requires a session lease")
+                if device in self.borrowed:
+                    raise fault(409, "cast_receiver_busy")
+                cast = self.persistent_connection(device, info, refresh=True)
+                self.borrowed[device] = lease
+                return cast
+        return self.open_connection(info)
+
+    def open_connection(self, info):
         # Known hosts were discovered by the OSS host browser, which resolves
         # the current group coordinator and control port rather than pinning it.
         for attempt in range(2):
@@ -101,14 +127,116 @@ class Devices:
                     time.sleep(0.25)
         raise fault(503, "cast_receiver_unavailable")
 
+    @staticmethod
+    def running(cast):
+        client = cast.socket_client
+        return client.is_alive() and not client.is_stopped
+
+    @staticmethod
+    def refresh(cast):
+        # An already-connected receiver may continue accepting commands while
+        # refusing new TCP sessions. Require a fresh platform acknowledgement,
+        # but do not discard a live socket merely because this request times out.
+        ready = threading.Event()
+        responses = []
+
+        def reply(ok, response):
+            responses.append(response if ok else None)
+            ready.set()
+
+        try:
+            deadline = time.monotonic() + 3
+            while Devices.running(cast) and not cast.socket_client.is_connected and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not Devices.running(cast) or not cast.socket_client.is_connected:
+                raise fault(503, "cast_receiver_unavailable")
+            cast.socket_client.receiver_controller.update_status(callback_function=reply)
+            if not ready.wait(5):
+                raise fault(503, "cast_receiver_unavailable")
+            response = responses[0]
+            if not isinstance(response, dict) or response.get("type") != "RECEIVER_STATUS" or not isinstance(response.get("status"), dict):
+                raise fault(503, "cast_receiver_unavailable")
+        except media.ServiceError:
+            raise
+        except Exception:
+            raise fault(503, "cast_receiver_unavailable") from None
+
+    def persistent_connection(self, device, info, refresh=False):
+        cached = self.connections.get(device)
+        if cached:
+            previous_info, cast = cached
+            if self.running(cast) and (previous_info.host, previous_info.port) == (info.host, info.port):
+                if refresh:
+                    try:
+                        self.refresh(cast)
+                    except media.ServiceError:
+                        print(json.dumps({"castConnection":"persistent_refresh_failed"}), flush=True)
+                        raise
+                    print(json.dumps({"castConnection":"persistent_reused"}), flush=True)
+                return cast
+            disconnect(cast, timeout=7)
+            if cast.socket_client.is_alive():
+                raise fault(503, "cast_receiver_unavailable")
+            self.connections.pop(device)
+        self.retry_at[device] = time.monotonic() + 60
+        cast = None
+        try:
+            cast = self.library.get_chromecast_from_cast_info(info, None, timeout=5, tries=1, retry_wait=30)
+            # Retain even a failed-initialization object until its thread has
+            # stopped, so retries cannot create overlapping receiver sockets.
+            self.connections[device] = (info, cast)
+            cast.wait(timeout=6)
+            print(json.dumps({"castConnection":"persistent_connected"}), flush=True)
+            return cast
+        except Exception:
+            disconnect(cast, timeout=7)
+            print(json.dumps({"castConnection":"persistent_connect_failed"}), flush=True)
+            raise fault(503, "cast_receiver_unavailable") from None
+
+    def prewarm(self):
+        while not self.prewarm_stop.is_set():
+            known = self.known()
+            for device in self.persistent:
+                info = known.get(device)
+                if not info or info.cast_type == "group":
+                    continue
+                with self.connection_lock:
+                    if (self.prewarm_stop.is_set() or device in self.borrowed
+                            or time.monotonic() < self.retry_at.get(device, 0)):
+                        continue
+                    try:
+                        self.persistent_connection(device, info)
+                    except media.ServiceError:
+                        pass
+                    self.retry_at[device] = time.monotonic() + 60
+            self.prewarm_stop.wait(2)
+
+    def release(self, device, cast, lease=None):
+        if cast and device in self.persistent:
+            with self.connection_lock:
+                cached = self.connections.get(device)
+                if cached and cached[1] is cast:
+                    if self.borrowed.get(device) == lease:
+                        self.borrowed.pop(device, None)
+                    return
+        disconnect(cast)
+
     def close(self):
+        self.prewarm_stop.set()
+        if self.prewarm_thread:
+            self.prewarm_thread.join(timeout=10)
+        with self.connection_lock:
+            for _, cast in self.connections.values():
+                disconnect(cast, timeout=7)
+            self.connections.clear()
+            self.borrowed.clear()
         self.browser.stop_discovery()
 
 
-def disconnect(cast):
+def disconnect(cast, timeout=2):
     if cast:
         try:
-            cast.disconnect(timeout=2)
+            cast.disconnect(timeout=timeout)
         except Exception:
             pass
 
@@ -482,7 +610,7 @@ class Controller:
             if session.closed or session.started:
                 raise fault(409, "cast_already_started")
             try:
-                cast = self.devices.connect(session.device)
+                cast = self.devices.connect(session.device, session.id)
                 session.cast = cast
                 if not cast.is_idle:
                     self.check_receiver_available(cast)
@@ -1266,7 +1394,7 @@ class Controller:
                     # Bounded expiry and service shutdown still release local
                     # resources. Explicit Stop retains ownership for retries.
                     self.record(session, "disconnect_cleanup_failed")
-            disconnect(session.cast)
+            self.devices.release(session.device, session.cast, session.id)
             if session.source.release:
                 try:session.source.release()
                 except Exception:pass
@@ -1511,14 +1639,15 @@ def configured(owner_verifier, source_for, radio_tracks=None):
     hosts = [host.strip() for host in os.environ.get("MUSIC_CAST_HOSTS", "").split(",") if host.strip()]
     secret_file = os.environ.get("MUSIC_CAST_INGRESS_KEY_FILE", "")
     allowed = {value.strip() for value in os.environ.get("MUSIC_CAST_DEVICES", "").split(",") if value.strip()}
+    persistent = {value.strip() for value in os.environ.get("MUSIC_CAST_PERSISTENT_DEVICES", "").split(",") if value.strip()}
     accounts = {value.strip() for value in os.environ.get("MUSIC_CAST_ACCOUNTS", "").split(",") if value.strip()}
-    if not base and not hosts and not secret_file and not allowed and not accounts:
+    if not base and not hosts and not secret_file and not allowed and not accounts and not persistent:
         return None
     ingress_key = Path(secret_file).read_text(encoding="ascii").strip() if secret_file else ""
     if (not base or not hosts or len(hosts) > 64 or any(not private_host(host) for host in hosts)
             or not SECRET.fullmatch(ingress_key) or not accounts or not allowed or len(allowed) > 64):
         raise ValueError("Incomplete LAN Cast configuration")
-    if any(media.canonical_uuid(value) != value for value in accounts | allowed):
+    if any(media.canonical_uuid(value) != value for value in accounts | allowed) or not persistent <= allowed:
         raise ValueError("Invalid Cast account or device configuration")
 
     def verify(*args):
@@ -1527,7 +1656,7 @@ def configured(owner_verifier, source_for, radio_tracks=None):
             raise fault(403, "cast_account_denied")
         return owner
 
-    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks)
+    controller = Controller(base, Devices(hosts, allowed, persistent), verify, source_for, radio_tracks)
     voice = None
     if os.environ.get("MUSIC_VOICE_ENABLED") == "1":
         try:
