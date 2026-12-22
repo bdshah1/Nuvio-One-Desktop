@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import time
+import threading
 from urllib.parse import urlsplit
 
 from media_service import ServiceError, VIDEO_ID, PinnedHttps, upstream_error
@@ -72,6 +73,8 @@ class Catalog:
         self.artwork = artwork
         self.local_tracks = local_tracks
         self.client_factory = client_factory or self.new_client
+        self._bollywood_cache = None
+        self._bollywood_lock = threading.Lock()
 
     @staticmethod
     def new_client():
@@ -127,7 +130,28 @@ class Catalog:
         if not isinstance(items,list): return {"title":title,"items":[]}
         return {"title":text(title,120),"items":[card for x in items[:100] if (card:=self.card(x,kind)) is not None]}
 
-    def bollywood(self, client):
+    def bollywood(self):
+        from ytmusicapi.exceptions import YTMusicError
+        cached=self._bollywood_cache
+        if cached and time.monotonic()<cached[0]:
+            return cached[1]
+        if not self._bollywood_lock.acquire(False):
+            if cached:
+                return cached[1]
+            raise ServiceError(429, "catalog_busy")
+        try:
+            cached=self._bollywood_cache
+            if cached and time.monotonic()<cached[0]:
+                return cached[1]
+            page=self.bollywood_feed(self.client_factory())
+            self._bollywood_cache=(time.monotonic()+300,page)
+            return page
+        except (OSError, YTMusicError, KeyError, TypeError, IndexError, ValueError):
+            raise upstream_error("catalog_unavailable") from None
+        finally:
+            self._bollywood_lock.release()
+
+    def bollywood_feed(self, client):
         from ytmusicapi.exceptions import YTMusicError
         from ytmusicapi.parsers.browsing import parse_mixed_content
         from ytmusicapi.parsers.explore import CAROUSEL_TITLE, SECTION_LIST, SINGLE_COLUMN_TAB, nav
@@ -175,7 +199,7 @@ class Catalog:
                 card=self.card({**playlist, "playlistId":playlist_id, "author":publisher}, "playlist")
                 if card:
                     destination.append(card)
-            except (ServiceError, OSError, YTMusicError, KeyError, IndexError, ValueError):
+            except (ServiceError, OSError, YTMusicError, KeyError, TypeError, IndexError, ValueError):
                 # An unavailable supplemental collection should not hide the genre.
                 continue
 
@@ -188,6 +212,7 @@ class Catalog:
     def page(self,data):
         action=data.get("action")
         if action=="local": return {"rows":[{"title":"Your music","items":self.local_tracks()}]}
+        if action=="bollywood": return self.bollywood()
         client=self.client_factory()
         if action=="search":
             query=text(data.get("query"),120)
@@ -211,8 +236,6 @@ class Catalog:
                 releases=client.get_explore().get("new_releases",[])
                 rows=[self.shelf("New releases",releases,"album")]
             return {"rows":rows}
-        if action=="bollywood":
-            return self.bollywood(client)
         if action=="explore":
             result=client.get_explore()
             rows=[self.shelf("New releases",result.get("new_releases"),"album")]

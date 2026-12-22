@@ -57,14 +57,21 @@ class MusicTests(unittest.TestCase):
                 raise YTMusicUserError("Unavailable playlist")
             return {"title":"Label collection", "thumbnails":thumbnail}
         client.get_playlist.side_effect=get_playlist
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
         with patch("ytmusicapi.parsers.browsing.parse_mixed_content",return_value=[{"title":"Featured playlists","contents":editorial}]) as parse:
-            rows=Catalog(Artwork(),client_factory=lambda:client).page({"action":"bollywood"})["rows"]
+            rows=catalog.page({"action":"bollywood"})["rows"]
+            self.assertEqual(catalog.page({"action":"bollywood"})["rows"],rows)
             parse.assert_called_once_with([featured])
         self.assertEqual([row["title"] for row in rows],["New & Trending","Classics","Moods"])
         self.assertEqual([len(row["items"]) for row in rows],[3,3,2])
         self.assertNotIn("Punjabi Hits",[card["title"] for row in rows for card in row["items"]])
         self.assertTrue(all(card["artwork"] for row in rows for card in row["items"]))
         client._send_request.assert_called_once_with("browse",{"browseId":"FEmusic_moods_and_genres_category","params":"verified"})
+        client._send_request.return_value={}
+        broken=Catalog(Artwork(),client_factory=lambda:client)
+        with self.assertRaises(ServiceError) as error:
+            broken.page({"action":"bollywood"})
+        self.assertEqual(error.exception.code,"catalog_unavailable")
 
     def test_catalog_accepts_larger_but_bounded_responses(self):
         from catalog import MAX_CATALOG_RESPONSE
