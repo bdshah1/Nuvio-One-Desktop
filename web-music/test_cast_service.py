@@ -98,7 +98,7 @@ class CastTests(unittest.TestCase):
 
     def test_receiver_native_queue_keeps_all_tracks_and_stop_is_retryable(self):
         self.devices.receiver.status.app_id = "CC1AD845"
-        items = tuple((f"track{i:04}.m4a", "🎵" * 200, "Artist", 20) for i in range(500))
+        items = tuple((f"track{i:04}.m4a", "Ã°Å¸Å½Âµ" * 200, "Artist", 20) for i in range(500))
         source = Source("audio/mp4", entry=items[0][0], native_items=items, release=Mock())
         self.controller.source_for = lambda *_: source
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Playlist",
@@ -192,6 +192,60 @@ class CastTests(unittest.TestCase):
         self.devices.media.queue_next.assert_called_once()
         self.controller.stop(session)
         self.assertTrue(online.closed)
+
+    def test_radio_refills_with_sender_absent_and_recovers_queue_rejection(self):
+        first={"video":"abcdefghijk","title":"First","artist":"Artist","duration":60}
+        second={"video":"bcdefghijkl","title":"Second","artist":"Artist","duration":61}
+        third={"video":"cdefghijklm","title":"Third","artist":"Artist","duration":62}
+        fourth={"video":"defghijklmn","title":"Fourth","artist":"Artist","duration":63}
+        subsequent=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},release=Mock())
+        first_source=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},next_music=Mock(return_value=subsequent))
+        online=OnlineMusicQueue(first,[second],first_source)
+        source=Source(MIME_HLS,entry=online.entry(0),info={"hlsSegmentFormat":"ts"},native_items=online.items(),read=online.read,
+                      release=online.close,online_queue=online,next_music=first_source.next_music)
+        self.controller.source_for=lambda *_:source
+        self.controller.radio_tracks=Mock(side_effect=[[third],[fourth]])
+        self.devices.receiver.status.app_id="CC1AD845"
+        self.devices.media.status.media_session_id=123
+        messages=[]
+        def send(message,inc_session_id,callback_function):
+            messages.append(message)
+            if message["type"]=="QUEUE_LOAD":
+                self.devices.media.status.content_id=message["items"][0]["media"]["contentId"]
+                self.devices.media.status.player_state="PLAYING"
+                self.devices.media.status.duration=60
+            callback_function(len(messages)<3,{})
+        self.devices.media.send_message.side_effect=send
+        prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Radio","source":{"kind":"music","id":"fixture","queue":[second],
+            "radio":{"title":"My station","seedIds":[first["video"]],"current":first}}},{})
+        session=self.controller.owned(prepared["id"],OWNER)
+        self.controller.start(session,0,True)
+        # No sender status/append invocation. The relay's janitor alone
+        # appends a fresh batch, then keeps material after receiver rejection.
+        deadline=time.monotonic()+7
+        while not session.radio.ready and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(session.radio.tracks,[first,second,third])
+        self.assertEqual(session.radio.ready,[fourth])
+        self.assertEqual([message["type"] for message in messages],["QUEUE_LOAD","QUEUE_INSERT","QUEUE_INSERT"])
+        self.assertIn(second["video"],self.controller.radio_tracks.call_args_list[0].args[1])
+        with self.assertRaises(ServiceError):
+            self.controller.append_music(session,{"queue":[fourth],"expectedLength":3})
+        self.devices.media.status.content_id=self.controller.base+session.prefix+online.entry(2)
+        self.devices.media.status.player_state="IDLE"
+        self.devices.media.status.idle_reason="FINISHED"
+        deadline=time.monotonic()+5
+        while session.queue_offset!=3 and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(session.queue_offset,3)
+        self.assertEqual(session.title,"Fourth")
+        self.assertTrue(online.closed)
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="PLAYING"
+        self.devices.media.status.idle_reason=None
+        status=self.controller.status(session,touch=False)
+        self.assertEqual(status["radioQueue"]["tracks"][-1],fourth)
+        self.assertEqual(status["queueOffset"],3)
+        self.controller.stop(session)
+        self.assertTrue(session.closed)
 
     def test_expired_warmed_music_source_reopens_the_same_track(self):
         track={"video":"abcdefghijk","title":"First"}
@@ -633,6 +687,32 @@ class CastTests(unittest.TestCase):
         self.assertEqual(finite.info,{"hlsSegmentFormat":"ts","duration":5})
         self.assertEqual(finite.entry,"audio.m3u8")
         self.assertIn(b"audio-0.ts",finite.read(finite.entry,None,receiver_prefix).body)
+
+    def test_radio_initial_source_survives_browser_release(self):
+        from media_service import PREFIX
+        browser_id,relay_id="a"*32,"b"*32
+        video="abcdefghijk"
+        entry="c"*32+".m3u8"
+        child="d"*32+".ts"
+        browser=SimpleNamespace(key=browser_id,owner=OWNER,video_id=video,profile=1)
+        relay=SimpleNamespace(key=relay_id,owner=OWNER,video_id=video,profile=1,cookie="relay-cookie",get_master=lambda:b"master",duration_ms=5000)
+        prefix=f"{PREFIX}/session/{relay_id}/"
+        packed=b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf1"+b"fixture"
+        manifest=f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n#EXT-X-ENDLIST\n".encode()
+        playback=SimpleNamespace(lock=threading.RLock(),prune=Mock(),clock=lambda:0,sessions={browser_id:browser,relay_id:relay},
+                                 open=Mock(return_value=({},relay)),close=Mock(),media=Mock())
+        def read(sid,name,cookie,range_header):
+            self.assertEqual((sid,cookie),(relay_id,"relay-cookie"))
+            return Upstream(200,MIME_HLS,manifest) if name==entry else Upstream(200,"video/mp2t",packed)
+        playback.media.side_effect=read
+        source_for=factory(SimpleNamespace(playback=playback,download=SimpleNamespace(ffmpeg="ffmpeg")),lambda *_:(480,"variant",prefix+entry))
+        descriptor={"kind":"music","id":browser_id,"queue":[],"title":"Radio","radio":{"current":{"video":video,"title":"First"}}}
+        source=source_for(OWNER,descriptor,{})
+        playback.open.assert_called_once_with(video,OWNER,profile=1)
+        del playback.sessions[browser_id]
+        self.assertIn(b"audio-0.ts",source.read("track0000/index.m3u8",None,"/fixture/").body)
+        source.release()
+        playback.close.assert_called_once_with(relay_id,video,OWNER)
 
     def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})
