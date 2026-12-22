@@ -157,6 +157,8 @@ class Session:
     file_waiting: bool = False
     failed_file_bases: set = field(default_factory=set)
     native_window_start: int = 0
+    receiver_app_session: str | None = None
+    disconnect_pending: bool = False
     max_lifetime: float = MAX_SECONDS
     lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -213,7 +215,7 @@ class Controller:
         for session in sessions:
             try:
                 status = self.status(session, touch=False)
-                if status["state"] in ("finished", "disconnected"):
+                if status["state"] in ("finished", "disconnected") and not session.receiver_app_session and not session.disconnect_pending:
                     continue
                 result.append({"id":session.id, "title":session.title,
                     "device": devices.get(session.device, {"id":session.device,"name":"Home receiver","kind":"cast"}),
@@ -239,6 +241,9 @@ class Controller:
                     elif session.started:
                         try:
                             current=self.status(session, touch=False)
+                            if current["state"] in ("finished", "disconnected") and time.monotonic()-session.touched>=15 and not session.disconnect_pending:
+                                self.stop(session)
+                                continue
                             if (session.source.renew and current["state"] in ("playing","paused","loading")
                                     and time.monotonic()-session.source_renewed_at>=30):
                                 session.source_renewed_at=time.monotonic()
@@ -654,6 +659,11 @@ class Controller:
                 raise fault(410, "cast_ended")
             if touch:
                 session.touched = time.monotonic()
+            self.remember_receiver_app(session)
+            if session.disconnect_pending:
+                result = self.snapshot(session, "paused", session.last_position)
+                result["disconnectPending"] = True
+                return result
             if session.source.native_items:
                 m = self.update_native_queue(session)
                 if m and m.content_id == session.url:
@@ -769,6 +779,8 @@ class Controller:
 
     def command(self, session, action, value):
         with session.lock:
+            if session.disconnect_pending:
+                raise fault(409, "cast_stop_failed")
             if session.source.native_items:
                 self.update_native_queue(session)
             if (action == "play" and session.cast and session.cast.media_controller.status.player_state != "PLAYING"
@@ -808,16 +820,86 @@ class Controller:
             session.touched = time.monotonic()
             self.record(session, "receiver_command", action=action)
 
+    @staticmethod
+    def owns_media(session, content_id):
+        if not isinstance(content_id, str) or not content_id:
+            return False
+        return content_id == session.url or (bool(session.source.native_items) and content_id.startswith(session.url.rsplit("/", 1)[0] + "/"))
+
+    def remember_receiver_app(self, session):
+        cast = session.cast
+        if not cast or not cast.status or cast.status.app_id != "CC1AD845":
+            return
+        app_session = getattr(cast.status, "session_id", None)
+        current = cast.media_controller.status
+        if not session.receiver_app_session and isinstance(app_session, str) and app_session and current and self.owns_media(session, current.content_id):
+            session.receiver_app_session = app_session
+
+    @staticmethod
+    def confirmed_response(send, response_type):
+        done = threading.Event()
+        responses = []
+        def reply(ok, response):
+            responses.append(response if ok else None)
+            done.set()
+        send(callback_function=reply)
+        if not done.wait(5) or not isinstance(responses[0], dict) or responses[0].get("type") != response_type:
+            raise fault(503, "cast_stop_failed")
+        return responses[0]
+
+    def disconnect_receiver(self, session):
+        cast = session.cast
+        if not cast or not session.started:
+            return
+        receiver = cast.socket_client.receiver_controller
+        response = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
+        applications = response.get("status", {}).get("applications", [])
+        if not isinstance(applications, list):
+            raise fault(503, "cast_stop_failed")
+        app = next((item for item in applications if item.get("appId") == "CC1AD845"), None)
+        if not app:
+            return
+        app_session = app.get("sessionId")
+        if not isinstance(app_session, str) or not app_session:
+            raise fault(503, "cast_stop_failed")
+        media_response = self.confirmed_response(cast.media_controller.update_status, "MEDIA_STATUS")
+        rows = media_response.get("status")
+        if not isinstance(rows, list):
+            raise fault(503, "cast_stop_failed")
+        owned = False
+        for row in rows:
+            content = (row.get("media") or {}).get("contentId")
+            extended = row.get("extendedStatus") or {}
+            pending_content = (extended.get("media") or {}).get("contentId")
+            if pending_content and not self.owns_media(session, pending_content):
+                return
+            if self.owns_media(session, content):
+                owned = True
+            elif row.get("playerState") != "IDLE" or content:
+                # The app may have been reused by a different sender. Never
+                # terminate that sender's media, even on the same receiver.
+                return
+        if not owned and session.receiver_app_session != app_session:
+            return
+        session.receiver_app_session = app_session
+        # Address the exact observed app session; using quit_app() alone
+        # could target a newly launched app if the receiver changes meanwhile.
+        stopped = self.confirmed_response(lambda **kwargs: receiver.send_message({"type": "STOP", "sessionId": app_session}, **kwargs), "RECEIVER_STATUS")
+        remaining = stopped.get("status", {}).get("applications", [])
+        if not isinstance(remaining, list) or any(item.get("sessionId") == app_session for item in remaining):
+            raise fault(503, "cast_stop_failed")
+
     def stop(self, session):
         with session.lock:
             if session.source.native_items:
                 self.update_native_queue(session)
-            if session.cast and session.cast.media_controller.status.content_id == session.url:
-                try:
-                    session.cast.media_controller.stop()
-                except Exception:
-                    self.record(session, "stop_failed")
-                    raise fault(503, "cast_stop_failed") from None
+            try:
+                self.disconnect_receiver(session)
+            except Exception:
+                session.disconnect_pending = True
+                session.touched = time.monotonic()
+                self.record(session, "stop_failed")
+                raise fault(503, "cast_stop_failed") from None
             self.record(session, "stop_confirmed")
             self.release(session, stop_receiver=False)
 
@@ -831,9 +913,13 @@ class Controller:
             self.record(session, "released")
             if session.source.file:
                 session.source.file.close()
-            if stop_receiver and session.cast and session.cast.media_controller.status.content_id == session.url:
-                try: session.cast.media_controller.stop()
-                except Exception: pass
+            if stop_receiver and session.cast:
+                try:
+                    self.disconnect_receiver(session)
+                except Exception:
+                    # Bounded expiry and service shutdown still release local
+                    # resources. Explicit Stop retains ownership for retries.
+                    self.record(session, "disconnect_cleanup_failed")
             disconnect(session.cast)
             if session.source.release:
                 try:session.source.release()

@@ -29,6 +29,19 @@ class FakeDevices:
         self.media.status = SimpleNamespace(content_id=None, player_state="IDLE",
                                            idle_reason=None, adjusted_current_time=0, duration=0)
         self.receiver = Mock(is_idle=True, media_controller=self.media)
+        self.receiver.status = SimpleNamespace(app_id=None, session_id="fixture-app", volume_level=None, volume_muted=None)
+        self.app_running = True
+        self.receiver.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](True, self.receiver_status())
+        self.media.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](True, {"type":"MEDIA_STATUS", "status": [{"media":{"contentId":self.media.status.content_id}, "playerState":self.media.status.player_state}] if self.media.status.content_id else []})
+        self.receiver.socket_client.receiver_controller.send_message.side_effect = self.stop_app
+
+    def receiver_status(self):
+        return {"type":"RECEIVER_STATUS", "status":{"applications":[{"appId":self.receiver.status.app_id,"sessionId":self.receiver.status.session_id}] if self.app_running else []}}
+
+    def stop_app(self, message, callback_function):
+        assert message == {"type":"STOP", "sessionId":self.receiver.status.session_id}
+        self.app_running = False
+        callback_function(True, self.receiver_status())
 
     def list(self):
         return [{"id": DEVICE, "name": "Fixture speaker", "kind": "audio"}]
@@ -84,6 +97,7 @@ class CastTests(unittest.TestCase):
             self.controller.command(session, "mute", 1)
 
     def test_receiver_native_queue_keeps_all_tracks_and_stop_is_retryable(self):
+        self.devices.receiver.status.app_id = "CC1AD845"
         items = tuple((f"track{i:04}.m4a", "🎵" * 200, "Artist", 20) for i in range(500))
         source = Source("audio/mp4", entry=items[0][0], native_items=items, release=Mock())
         self.controller.source_for = lambda *_: source
@@ -112,14 +126,40 @@ class CastTests(unittest.TestCase):
         self.assertEqual(self.controller.status(session)["queueLength"], 500)
         self.controller.command(session, "next", None)
         self.devices.media.queue_next.assert_called_once()
-        self.devices.media.stop.side_effect = OSError("fixture interrupted")
+        stop_app = self.devices.receiver.socket_client.receiver_controller.send_message
+        stop_app.side_effect = OSError("fixture interrupted")
         with self.assertRaises(ServiceError):
             self.controller.stop(session)
         self.assertIs(self.controller.owned(session.id, OWNER), session)
         source.release.assert_not_called()
-        self.devices.media.stop.side_effect = None
+        self.assertTrue(self.controller.active(OWNER)[0]["status"]["disconnectPending"])
+        stop_app.side_effect = self.devices.stop_app
         self.controller.stop(session)
+        self.assertFalse(self.devices.app_running)
         source.release.assert_called_once()
+
+    def test_disconnect_idle_owned_app_and_protect_foreign_media(self):
+        self.devices.receiver.status.app_id = "CC1AD845"
+        session,_ = self.local()
+        self.controller.start(session,0,True)
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="PLAYING"
+        self.controller.status(session)
+        self.devices.media.status.content_id=None
+        self.devices.media.status.player_state="IDLE"
+        self.controller.stop(session)
+        self.assertFalse(self.devices.app_running)
+        self.assertEqual(self.controller.active(OWNER),[])
+        self.devices.app_running=True
+        session,_ = self.local()
+        self.controller.start(session,0,True)
+        self.devices.media.status.content_id=session.url
+        self.devices.media.status.player_state="PLAYING"
+        self.controller.status(session)
+        self.devices.media.status.content_id="https://example.invalid/foreign.mp4"
+        self.controller.stop(session)
+        self.assertTrue(self.devices.app_running)
+        self.assertEqual(self.controller.active(OWNER),[])
 
     def test_phone_playlist_range_and_same_position_resume(self):
         items=[{"size":6,"title":"First","artist":"A","duration":20},{"size":8,"title":"Second","artist":"B","duration":20}]
