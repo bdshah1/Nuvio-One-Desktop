@@ -128,15 +128,12 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(select_hls(data,'music','standard'),(360,'/small.m3u8','/audio.m3u8'))
         self.assertEqual(select_hls(data,'onetube','720'),(720,'/large.m3u8','/audio.m3u8'))
 
-    def test_offline_availability(self):
+    def test_finite_source_validation(self):
         video="abcdefghijk"
         info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","availability":"public"}
         self.assertEqual(validate_source(info,video),10)
         self.assertEqual(validate_source({**info,"license":"Creative Commons Attribution"},video),10)
         self.assertEqual(validate_source({**info,"license":None,"availability":"unlisted"},video),10)
-        for availability in ("private","premium_only","subscriber_only","needs_auth"):
-            with self.assertRaises(ServiceError) as error:validate_source({**info,"availability":availability},video)
-            self.assertEqual(error.exception.status,403)
         for changed in ({"id":"otherVideo1"},{"is_live":True},{"duration":0},{"duration":float("inf")}):
             with self.assertRaises(ServiceError):validate_source({**info,**changed},video)
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,9 +151,10 @@ class MusicTests(unittest.TestCase):
         info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","availability":"public","formats":[valid,denied]}
         with tempfile.TemporaryDirectory() as tmp, patch("youtube_download.yt_dlp.YoutubeDL") as ydl:
             base=Path(tmp);client=ydl.return_value.__enter__.return_value
-            client.extract_info.side_effect=lambda *args,**kwargs:{**info,"availability":"private"}
-            with self.assertRaises(ServiceError) as error:fetch(video,"music",480,base,10000)
-            self.assertEqual(error.exception.status,403)
+            from yt_dlp.utils import DownloadError
+            client.extract_info.side_effect=DownloadError("Private video")
+            with self.assertRaises(DownloadError) as error:fetch(video,"music",480,base,10000)
+            self.assertEqual(download_error(error.exception).status,403)
             client.process_ie_result.assert_not_called()
             client.extract_info.side_effect=lambda *args,**kwargs:{**info}
             for kind in ("music","onetube"):

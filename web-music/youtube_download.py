@@ -27,8 +27,6 @@ def validate_source(info, video_id):
         live = False
     if live_status not in (None, "not_live", "was_live") or live is not False or type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 14400:
         raise ServiceError(422, "finite_media_required")
-    if info.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
-        raise ServiceError(403, "youtube_source_unavailable")
     return float(duration)
 
 
@@ -117,8 +115,8 @@ def fetch(video_id, kind, height, directory, limit):
     }
     with yt_dlp.YoutubeDL(options) as downloader:
         downloader.format_selector = separate_selector(downloader.format_selector, limit)
-        # Extract once and validate the exact, accessible recording before
-        # yt-dlp starts any media transfer.
+        # Let yt-dlp resolve access, then validate the exact finite recording
+        # before it starts media transfer.
         info = downloader.extract_info("https://www.youtube.com/watch?v=" + video_id, download=False, process=False)
         duration = validate_source(info, video_id)
         info["formats"] = supported_formats(info.get("formats", []))
