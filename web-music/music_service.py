@@ -26,6 +26,7 @@ from catalog import Artwork, Catalog, text
 PREFIX = "/music/web"
 PLAY_PREFIX = PREFIX + "/play"
 JOB_ID = re.compile(r"[a-f0-9]{32}")
+SOURCE_NAME = re.compile(r"source\.[A-Za-z0-9_-]{1,64}\.(mp4|m4a|webm|mkv|ts|aac|opus)")
 FILE_PATH = re.compile(PREFIX + r"/download/file/([a-f0-9]{32})/(audio\.m4a|video\.mp4)")
 ART_PATH = re.compile(PREFIX + r"/artwork/([A-Za-z0-9_-]{24,2048})")
 THUMB_PATH = re.compile(PREFIX+r"/thumbnail/([A-Za-z0-9_-]{11})")
@@ -222,33 +223,43 @@ class DownloadService:
                                      creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         except OSError:
             raise fault(503,"youtube_download_unavailable") from None
-        deadline=time.monotonic()+1800
+        deadline=time.monotonic()+3600
+        last_progress=time.monotonic();previous=0
         try:
             while process.poll() is None:
                 if job.cancelled.wait(.2):
                     raise fault(409,"cancelled")
-                if time.monotonic()>deadline:
-                    raise fault(504,"preparation_timeout")
+                now=time.monotonic()
+                if now>deadline:
+                    raise fault(422,"download_time_limit")
                 staged=0
                 for path in directory.iterdir():
                     try:staged+=path.stat().st_size
                     except FileNotFoundError:pass
-                if staged>limit:
+                if staged>=limit:
                     raise fault(422,"source_too_large")
+                if staged!=previous:
+                    last_progress=now;previous=staged
+                elif now-last_progress>90:
+                    raise fault(504,"preparation_timeout")
             raw=process.communicate()[0]
+            if process.returncode==-getattr(signal,"SIGXFSZ",999):
+                raise fault(422,"source_too_large")
             if process.returncode or len(raw)>2048:
                 raise fault(503,"youtube_download_unavailable")
             result=json.loads(raw)
             if "error" in result:
                 raise fault(result["status"],result["error"])
-            name=result["filename"]
-            if not re.fullmatch(r"source\.(mp4|m4a|webm|mkv|ts|aac|opus)",name):
+            names=result["filenames"]
+            if not isinstance(names,list) or len(names) not in ((1,) if job.kind=="music" else (1,2)) or not all(isinstance(name,str) and SOURCE_NAME.fullmatch(name) for name in names) or len(set(names))!=len(names):
                 raise fault(422,"invalid_media")
-            path=directory/name
-            if not path.is_file() or path.is_symlink() or not 0<path.stat().st_size<=limit:
+            paths=[directory/name for name in names]
+            if any(not path.is_file() or path.is_symlink() or path.stat().st_size<=0 for path in paths):
                 raise fault(422,"invalid_media")
+            if sum(path.stat().st_size for path in paths)>=limit:
+                raise fault(422,"source_too_large")
             duration=duration_of({"format":{"duration":result["duration"]}})
-            return path,duration
+            return paths,duration
         except (OSError,ValueError,KeyError,TypeError):
             raise fault(503,"youtube_download_unavailable") from None
         finally:
@@ -267,18 +278,30 @@ class DownloadService:
             if job.provider=="local":
                 source=self.library.files().get(job.source_id)
                 if source is None:raise fault(404,"source_unavailable")
+                sources=[source]
             else:
                 staging=job.directory/"source"
                 staging.mkdir()
-                source,expected=self.download_source(job,staging)
-            info=run_probe(source,self.ffprobe)
-            actual=duration_of(info)
-            if expected is not None and abs(actual-expected)>max(2,expected*.015):
-                raise fault(422,"invalid_media")
+                sources,expected=self.download_source(job,staging)
+            inputs=[];probed=[]
+            for source in sources:
+                info=run_probe(source,self.ffprobe)
+                actual=duration_of(info)
+                if expected is not None and abs(actual-expected)>max(2,expected*.015):
+                    raise fault(422,"invalid_media")
+                videos=[s for s in info.get("streams",[]) if s.get("codec_type")=="video" and not s.get("disposition",{}).get("attached_pic")]
+                probed.append((source,videos,actual))
+            if len(probed)==2:
+                # The downloader may return audio first. Keep the video in
+                # input zero and the separate audio track in input one.
+                probed.sort(key=lambda item:not item[1])
+                if not probed[0][1] or probed[1][1]:
+                    raise fault(422,"invalid_media")
+            for source,_,_ in probed:
+                inputs.extend(["-protocol_whitelist","file","-i",str(source)])
+            audio_index="1:a:0" if len(probed)==2 else "0:a:0"
+            _,videos,actual=probed[0]
             job.duration=expected if expected is not None else actual
-            inputs=["-protocol_whitelist","file","-i",str(source)]
-            audio_index="0:a:0"
-            videos=[s for s in info.get("streams",[]) if s.get("codec_type")=="video" and not s.get("disposition",{}).get("attached_pic")]
             height=videos[0].get("height",0) if videos else 0
             if job.kind=="music":
                 kbps=QUALITIES[job.quality];cap=min(MAX_AUDIO,math.ceil(job.duration*kbps*1000/8*1.20)+262144)
