@@ -16,12 +16,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 
 FROM base AS tested
 COPY web-media/resolve.py web-media/media_service.py ./
-COPY web-music/catalog.py web-music/music_service.py web-music/spotify_import.py web-music/test_music_service.py ./
+COPY web-music/catalog.py web-music/youtube_download.py web-music/music_service.py web-music/spotify_import.py web-music/test_music_service.py ./
 USER 65532:65532
 RUN MUSIC_TEST_FFMPEG=ffmpeg MUSIC_TEST_FFPROBE=ffprobe python -m unittest -v test_music_service
 
 FROM base AS runtime
-COPY --from=tested /app/resolve.py /app/media_service.py /app/catalog.py /app/music_service.py /app/spotify_import.py ./
+COPY --from=tested /app/resolve.py /app/media_service.py /app/catalog.py /app/youtube_download.py /app/music_service.py /app/spotify_import.py ./
 USER 65532:65532
 EXPOSE 8102
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
