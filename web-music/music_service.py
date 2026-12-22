@@ -122,9 +122,9 @@ class Job:
         return {"id":self.id,"state":self.state,"duration":self.duration,"seconds":self.duration if self.state=="ready" else 0,"bytes":self.bytes,"subtitle":False,"error":self.error,"mode":self.mode,"retryable":self.retryable,"retryAfter":5,"filename":self.filename,"mime":"audio/mp4" if self.kind=="music" else "video/mp4"}
 
 class DownloadService:
-    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe", authorized=()):
+    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe"):
         self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True)
-        self.library=library; self.ffmpeg=ffmpeg; self.ffprobe=ffprobe; self.authorized={x.strip() for x in authorized if media.VIDEO_ID.fullmatch(x.strip())}
+        self.library=library; self.ffmpeg=ffmpeg; self.ffprobe=ffprobe
         self.lock=threading.RLock(); self.jobs={}; self.preparing=threading.BoundedSemaphore(1)
         self.closed=threading.Event(); self.download_times=[]
         # This directory must be exclusively assigned to this service instance.
@@ -214,7 +214,7 @@ class DownloadService:
             raise fault(429,"relay_busy")
         script=Path(__file__).with_name("youtube_download.py")
         height=VIDEO_QUALITIES[job.quality][0] if job.kind=="onetube" else 480
-        command=[sys.executable,"-I",str(script),job.source_id,job.kind,str(height),str(directory),str(limit),"1" if job.source_id in self.authorized else "0"]
+        command=[sys.executable,"-I",str(script),job.source_id,job.kind,str(height),str(directory),str(limit)]
         if job.cancelled.is_set():
             raise fault(409,"cancelled")
         try:
@@ -375,12 +375,12 @@ class DownloadService:
         with self.lock:job.readers-=1;self.prune()
 
 class MusicService:
-    def __init__(self,root,local_root=None,ffmpeg="ffmpeg",ffprobe="ffprobe",authorized=(),owner_verifier=media.verify_home_owner):
+    def __init__(self,root,local_root=None,ffmpeg="ffmpeg",ffprobe="ffprobe",owner_verifier=media.verify_home_owner):
         self.owner_verifier=owner_verifier;self.art=Artwork();self.library=LocalLibrary(local_root,ffprobe)
         self.catalog=Catalog(self.art,local_tracks=self.library.tracks)
         self.public_catalog=Catalog(self.art)
         self.local_accounts={x.strip() for x in os.environ.get("MUSIC_LOCAL_ACCOUNTS","").split(",") if x.strip()}
-        self.download=DownloadService(root,self.library,ffmpeg,ffprobe,authorized)
+        self.download=DownloadService(root,self.library,ffmpeg,ffprobe)
         self.playback=media.MediaService()
         self.catalog_slots=threading.BoundedSemaphore(2);self.art_slots=threading.BoundedSemaphore(4)
 
@@ -509,7 +509,7 @@ def main():
     if bind not in ("127.0.0.1","0.0.0.0"):raise ValueError("Invalid bind")
     ffmpeg=os.environ.get("MUSIC_FFMPEG","ffmpeg");ffprobe=os.environ.get("MUSIC_FFPROBE","ffprobe")
     if not shutil.which(ffmpeg) or not shutil.which(ffprobe):raise ValueError("Missing media executables")
-    service=MusicService(os.environ.get("MUSIC_STAGING","/downloads"),os.environ.get("MUSIC_LOCAL_LIBRARY"),ffmpeg,ffprobe,os.environ.get("MUSIC_AUTHORIZED_VIDEO_IDS","").split(","))
+    service=MusicService(os.environ.get("MUSIC_STAGING","/downloads"),os.environ.get("MUSIC_LOCAL_LIBRARY"),ffmpeg,ffprobe)
     from cast_service import configured as configure_cast
     from cast_sources import factory as cast_source_factory
     cast=None
