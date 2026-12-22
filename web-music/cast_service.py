@@ -30,7 +30,8 @@ LOCAL_IDLE_SECONDS = 1800
 MAX_SECONDS = 8 * 3600
 MAX_MUSIC_SECONDS = 48 * 3600
 CLIENT_EVENTS = frozenset(("system_enabled", "system_disabled", "system_audio_paused", "system_audio_playing",
-    "system_pause_suppressed", "system_resume_suppressed", "system_action", "foreground_restored", "status_retry"))
+    "system_pause_suppressed", "system_resume_suppressed", "system_action", "system_recovery_attempt", "system_recovery_failed",
+    "foreground_restored", "status_retry"))
 
 
 def fault(status, code):
