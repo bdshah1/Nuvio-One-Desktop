@@ -22,6 +22,7 @@ import uuid
 
 import media_service as media
 from catalog import Artwork, Catalog, text
+from retained_music import MusicRetention
 
 PREFIX = "/music/web"
 PLAY_PREFIX = PREFIX + "/play"
@@ -124,7 +125,7 @@ class Job:
         return {"id":self.id,"state":self.state,"duration":self.duration,"seconds":self.duration if self.state=="ready" else 0,"bytes":self.bytes,"subtitle":False,"error":self.error,"mode":self.mode,"retryable":self.retryable,"retryAfter":5,"filename":self.filename,"mime":"audio/mp4" if self.kind=="music" else "video/mp4"}
 
 class DownloadService:
-    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe"):
+    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe", retain_limit=0):
         self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True)
         self.library=library; self.ffmpeg=ffmpeg; self.ffprobe=ffprobe
         self.lock=threading.RLock(); self.jobs={}; self.preparing=threading.BoundedSemaphore(1)
@@ -134,6 +135,7 @@ class DownloadService:
             import fcntl
             self.staging_lock=(self.root/".music.lock").open("a+b")
             fcntl.flock(self.staging_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        self.retention=MusicRetention(self.root,retain_limit)
         for path in self.root.iterdir():
             if re.fullmatch(r"job-[a-f0-9]{32}",path.name) and path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
         self.janitor_thread=threading.Thread(target=self.janitor,daemon=True)
@@ -145,6 +147,7 @@ class DownloadService:
 
     def prune(self):
         now=time.time()
+        self.retention.prune()
         for job in list(self.jobs.values()):
             if job.touched+TTL<now or (job.state=="failed" and job.failed_at+300<now): job.cancelled.set()
             if job.cancelled.is_set() and job.state!="preparing" and not job.readers:
@@ -194,9 +197,13 @@ class DownloadService:
 
     def release(self,owner,job_id,finish=False):
         with self.lock:
+            if finish and (receipt:=self.retention.receipt(owner,job_id)):
+                return receipt
             job=self.owned(owner,job_id)
             if finish and job.state!="ready":raise fault(409,"job_not_ready")
+            receipt=self.retention.retain(job) if finish else None
             job.cancelled.set();job.cookie_until=0;self.prune()
+            return receipt
 
     def download_source(self, job, directory):
         now=time.monotonic()
@@ -384,7 +391,9 @@ class MusicService:
         self.catalog=Catalog(self.art,local_tracks=self.library.tracks)
         self.public_catalog=Catalog(self.art)
         self.local_accounts={x.strip() for x in os.environ.get("MUSIC_LOCAL_ACCOUNTS","").split(",") if x.strip()}
-        self.download=DownloadService(root,self.library,ffmpeg,ffprobe)
+        retain_limit=int(os.environ.get("MUSIC_RETAIN_BYTES","0"))
+        if not 0<=retain_limit<=8*1024**3:raise ValueError("Invalid Music retention limit")
+        self.download=DownloadService(root,self.library,ffmpeg,ffprobe,retain_limit)
         self.playback=media.MediaService()
         self.catalog_slots=threading.BoundedSemaphore(2);self.art_slots=threading.BoundedSemaphore(4)
 
@@ -453,7 +462,7 @@ class Handler(media.Handler):
             finally:service.catalog_slots.release()
             return
         action=self.path.removeprefix(PREFIX+"/download/")
-        if not self.path.startswith(PREFIX+"/download/") or action not in ("start","status","cancel","finish"):raise fault(404,"not_found")
+        if not self.path.startswith(PREFIX+"/download/") or action not in ("start","status","cancel","finish","retained-remove"):raise fault(404,"not_found")
         if action=="start":
             if data.get("provider")=="local" and owner[0] not in service.local_accounts:raise fault(403,"source_unavailable")
             job=service.download.start(owner,data);self.reply_json(200,job.snapshot());return
@@ -464,7 +473,10 @@ class Handler(media.Handler):
                 age=max(180,min(TTL,int(job.duration)+300))
                 cookie=f"{COOKIE}={job.secret}; HttpOnly; SameSite=Strict; Path={PREFIX}/download/file/{job.id}/; Max-Age={age}{secure}"
             self.reply_json(200,job.snapshot(),cookie);return
-        service.download.release(owner,data.get("id"),finish=action=="finish");self.reply_json(200,{"ok":True})
+        if action=="retained-remove":
+            service.download.retention.delete(owner,data.get("id"));self.reply_json(200,{"ok":True});return
+        receipt=service.download.release(owner,data.get("id"),finish=action=="finish")
+        self.reply_json(200,{"ok":True,**({"retainedMusicId":receipt} if receipt else {})})
 
     def get_media(self):
         service=self.server.service

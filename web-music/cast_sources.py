@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 
 import media_service as media
-from cast_service import Source, fault
+from cast_service import MAX_QUEUE, Source, fault
 from cast_audio import AudioTransport
 
 JOB = re.compile(r"[a-f0-9]{32}")
@@ -69,6 +69,30 @@ def factory(service, select_hls):
                 result=service.download.read(sid,job.filename,job.secret,range_header)
                 return (*result,service.download.done)
             return Source("audio/mp4",prepared=prepared)
+        if kind == "music-retained":
+            queue = descriptor.get("retainedQueue")
+            if (not isinstance(queue, list) or not 1 <= len(queue) <= MAX_QUEUE
+                    or any(not isinstance(item, dict) or not isinstance(item.get("id"), str) or not JOB.fullmatch(item["id"])
+                           or not isinstance(item.get("title"), str) or not 1 <= len(item["title"]) <= 200
+                           or not isinstance(item.get("artist", ""), str) or len(item.get("artist", "")) > 200 for item in queue)
+                    or queue[0]["id"] != sid):
+                raise fault(400, "invalid_cast_queue")
+            retention = service.download.retention
+            artifacts, release = retention.lease_many(owner, [item["id"] for item in queue])
+            try:
+                prepared = {}
+                native = []
+                for index, item in enumerate(queue):
+                    artifact = artifacts[item["id"]]
+                    entry = f"track{index+1:04}.m4a"
+                    def read(range_header, artifact=artifact):
+                        return retention.read(artifact, range_header)
+                    prepared[entry] = read
+                    native.append((entry, item["title"], item.get("artist", ""), artifact.duration))
+                return Source("audio/mp4", entry=native[0][0], prepared_items=prepared, native_items=tuple(native), release=release)
+            except Exception:
+                release()
+                raise
         if kind != "music":raise fault(400,"invalid_cast_source")
         playback=service.playback
         with playback.lock:

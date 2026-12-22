@@ -18,6 +18,7 @@ from media_service import ServiceError,Upstream,PREFIX as MEDIA_PREFIX,MIME_HLS
 from music_service import DownloadService,LocalLibrary,MusicService,select_hls,run_probe,server
 from spotify_import import import_tracks,match_score,metadata_worker,spotdl_tracks,spotify_url
 from youtube_download import validate_source,fetch,supported_formats,separate_selector,download_error
+from retained_music import MusicRetention
 
 class CatalogFixture:
     def search(self,query,filter=None,limit=25):
@@ -25,6 +26,30 @@ class CatalogFixture:
                 {"resultType":"album","title":"Record","browseId":"MPREalbum","artists":[{"name":"Artist"}]}]
 
 class MusicTests(unittest.TestCase):
+    def test_retained_download_is_exact_owned_and_pinned_until_queue_releases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            retention=MusicRetention(root,limit=1024,profile_limit=1024,reserve=0)
+            owner=("account","profile")
+            original=root/"original.m4a"
+            original.write_bytes(b"0123456789")
+            job=SimpleNamespace(id="a"*32,owner=owner,state="ready",kind="music",purpose="download",bytes=10,duration=20,file=original)
+            self.assertEqual(retention.retain(job),job.id)
+            self.assertTrue(os.path.samefile(original,retention.entries[job.id].file))
+            original.unlink()
+            with self.assertRaises(ServiceError):retention.lease_many(("account","other"),[job.id])
+            entries,release=retention.lease_many(owner,[job.id,job.id])
+            entry=entries[job.id]
+            self.assertEqual(entry.leases,1)
+            retention.delete(owner,job.id)
+            self.assertTrue(entry.file.exists())
+            self.assertIsNone(retention.receipt(owner,job.id))
+            item,file,start,end,partial,done=retention.read(entry,"bytes=2-5")
+            self.assertTrue(partial);self.assertEqual(file.read(end-start+1),b"2345")
+            file.close();done(item)
+            release();release()
+            self.assertFalse(entry.file.exists())
+
     def test_catalog_and_proxy_reference(self):
         artwork=Artwork();catalog=Catalog(artwork,client_factory=CatalogFixture)
         page=catalog.page({"action":"search","query":"Sample","kind":"all"})

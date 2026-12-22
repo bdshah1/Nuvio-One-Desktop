@@ -82,6 +82,83 @@ class CastTests(unittest.TestCase):
         with self.assertRaises(ServiceError):
             self.controller.command(session, "mute", 1)
 
+    def test_receiver_native_queue_keeps_all_tracks_and_stop_is_retryable(self):
+        items = tuple((f"track{i:04}.m4a", "🎵" * 200, "Artist", 20) for i in range(500))
+        source = Source("audio/mp4", entry=items[0][0], native_items=items, release=Mock())
+        self.controller.source_for = lambda *_: source
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Playlist",
+            "source": {"kind": "music-retained", "id": "fixture"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        self.devices.media.status.media_session_id = 123
+        messages = []
+        def send(message, inc_session_id, callback_function):
+            messages.append(message)
+            self.assertLess(len(json.dumps(message).encode()), 64 * 1024)
+            if message["type"] == "QUEUE_LOAD":
+                self.devices.media.status.content_id = message["items"][0]["media"]["contentId"]
+                self.devices.media.status.player_state = "PAUSED"
+            callback_function(True, {})
+        self.devices.media.send_message.side_effect = send
+        self.controller.start(session, 0, True)
+        self.assertEqual(messages[0]["type"], "QUEUE_LOAD")
+        self.assertFalse(messages[0]["autoplay"])
+        self.assertTrue(all(message["type"] == "QUEUE_INSERT" for message in messages[1:]))
+        self.assertEqual(sum(len(message["items"]) for message in messages), 500)
+        self.devices.media.play.assert_called_once()
+        self.devices.media.status.content_id = self.controller.base + session.prefix + items[7][0]
+        self.devices.media.status.player_state = "PLAYING"
+        self.assertEqual(self.controller.status(session)["queueOffset"], 7)
+        self.assertEqual(self.controller.status(session)["queueLength"], 500)
+        self.controller.command(session, "next", None)
+        self.devices.media.queue_next.assert_called_once()
+        self.devices.media.stop.side_effect = OSError("fixture interrupted")
+        with self.assertRaises(ServiceError):
+            self.controller.stop(session)
+        self.assertIs(self.controller.owned(session.id, OWNER), session)
+        source.release.assert_not_called()
+        self.devices.media.stop.side_effect = None
+        self.controller.stop(session)
+        source.release.assert_called_once()
+
+    def test_phone_playlist_range_and_same_position_resume(self):
+        items=[{"size":6,"title":"First","artist":"A","duration":20},{"size":8,"title":"Second","artist":"B","duration":20}]
+        prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Phone playlist","source":{"kind":"local-music","localQueue":items}}, {})
+        session=self.controller.owned(prepared["id"],OWNER)
+        # Read-ahead serves a bounded chunk spanning adjacent private files.
+        chunk=session.source.file.next()
+        self.assertEqual((chunk["offset"],chunk["length"]),(0,14))
+        session.source.file.submit(chunk["id"],b"ABCDEFabcdefgh")
+        status,headers,body=self.request("GET",session.prefix+"track0002.m4a",**{"Range":"bytes=2-5"})
+        self.assertEqual((status,body),(206,b"cdef"))
+        self.assertEqual(headers["Content-Range"],"bytes 2-5/8")
+        self.assertEqual(self.request("GET",session.prefix+"track0003.m4a")[0],404)
+        self.devices.media.status.media_session_id=123
+        messages=[]
+        def send(message,inc_session_id,callback_function):
+            messages.append(message)
+            self.devices.media.status.content_id=message["items"][0]["media"]["contentId"]
+            self.devices.media.status.player_state="PLAYING"
+            callback_function(True,{})
+        self.devices.media.send_message.side_effect=send
+        self.controller.start(session,0,True)
+        self.devices.media.status.content_id=self.controller.base+session.prefix+"track0002.m4a"
+        self.devices.media.status.adjusted_current_time=7
+        self.controller.status(session)
+        self.devices.media.status.player_state="IDLE"
+        self.devices.media.status.idle_reason="ERROR"
+        session.file_waiting=True
+        state=self.controller.status(session)
+        self.assertTrue(state["waitingForDevice"])
+        self.assertEqual((state["state"],state["position"],state["queueOffset"]),("paused",7,1))
+        self.assertEqual(self.controller.active(OTHER),[])
+        self.assertEqual(self.controller.active(OWNER)[0]["id"],session.id)
+        sender=self.controller.reconnect_sender(session)
+        self.assertNotEqual(sender["sender"],prepared["sender"])
+        self.assertEqual(sender["size"],14)
+        self.controller.command(session,"play",None)
+        self.assertEqual(messages[-1]["currentTime"],7)
+        self.assertTrue(messages[-1]["items"][0]["media"]["contentId"].endswith("track0002.m4a"))
+
     def test_http_control_and_owner(self):
         request = json.dumps({"profile": 1, "profileUuid": DEVICE}).encode()
         status, _, _ = self.request("POST", "/cast/web/devices", request, **{"Content-Type": "application/json"})

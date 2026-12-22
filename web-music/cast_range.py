@@ -15,6 +15,7 @@ from media_service import ServiceError
 CHUNK = 1024 * 1024
 CACHE_BYTES = 16 * CHUNK
 MAX_REQUESTS = 4
+LOOKAHEAD_BYTES = 4 * CHUNK
 RANGE = re.compile(r"bytes=(\d{0,12})-(\d{0,12})")
 
 
@@ -48,8 +49,10 @@ class Request:
 
 
 class RangeSource:
-    def __init__(self, size):
+    def __init__(self, size, lookahead=0):
         self.size = size
+        self.lookahead = min(max(0, lookahead), CACHE_BYTES // 2)
+        self.next_window = None
         self.changed = threading.Condition()
         self.cache = OrderedDict()
         self.cached_bytes = 0
@@ -67,6 +70,26 @@ class RangeSource:
     def live(self):
         if self.closed:
             raise ServiceError(410, "cast_ended")
+
+    def prefetch(self, offset):
+        if not self.lookahead:
+            return
+        with self.changed:
+            self.live()
+            start = max(0, offset // CHUNK * CHUNK)
+            self.next_window = (start, min(self.size, start+self.lookahead))
+            self.changed.notify_all()
+
+    def schedule_prefetch(self):
+        if self.next_window is None:
+            return
+        start, end = self.next_window
+        for offset in range(start, end, CHUNK):
+            if len(self.pending) >= MAX_REQUESTS:
+                break
+            if offset in self.cache or offset in self.pending:
+                continue
+            self.pending[offset] = Request(secrets.token_hex(16), offset, min(CHUNK, self.size-offset))
 
     def read(self, offset, count):
         if offset < 0 or count < 1 or offset + count > self.size or count > CHUNK - offset % CHUNK:
@@ -112,6 +135,7 @@ class RangeSource:
         with self.changed:
             self.live()
             while True:
+                self.schedule_prefetch()
                 now = time.monotonic()
                 request = next((r for r in self.pending.values() if now - r.delivered >= 2), None)
                 if request:

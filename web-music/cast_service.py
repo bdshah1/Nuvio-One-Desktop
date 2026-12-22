@@ -1,6 +1,7 @@
 """Nuvio's private LAN Cast controller. No Home Assistant or browser Cast SDK."""
 from dataclasses import dataclass, field
 import ipaddress
+import json
 import math
 import os
 import re
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 
 import media_service as media
-from cast_range import CHUNK, RangeSource, byte_range
+from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -25,7 +26,11 @@ MAX_QUEUE = 500
 MAX_PREPARE_BODY = 512 * 1024
 FIRST_USE = 120
 IDLE_SECONDS = 300
+LOCAL_IDLE_SECONDS = 1800
 MAX_SECONDS = 8 * 3600
+MAX_MUSIC_SECONDS = 48 * 3600
+CLIENT_EVENTS = frozenset(("system_enabled", "system_disabled", "system_audio_paused", "system_audio_playing",
+    "system_pause_suppressed", "system_resume_suppressed", "system_action", "foreground_restored", "status_retry"))
 
 
 def fault(status, code):
@@ -103,6 +108,9 @@ class Source:
     info: dict = field(default_factory=dict)
     fallback: object = None
     next_music: object = None
+    native_items: tuple = ()
+    prepared_items: dict = field(default_factory=dict)
+    file_entries: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -129,6 +137,14 @@ class Session:
     advancing: bool = False
     next_music: object = None
     closed: bool = False
+    native_last_active: float = 0
+    kind: str = "unknown"
+    last_logged_state: tuple | None = None
+    last_client_events: dict = field(default_factory=dict)
+    file_waiting: bool = False
+    failed_file_bases: set = field(default_factory=set)
+    native_window_start: int = 0
+    max_lifetime: float = MAX_SECONDS
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
@@ -137,7 +153,8 @@ class Session:
 
     def expired(self):
         now = time.monotonic()
-        return self.closed or now - self.created > MAX_SECONDS or now - self.touched > (IDLE_SECONDS if self.started else FIRST_USE)
+        idle = LOCAL_IDLE_SECONDS if self.source.file else IDLE_SECONDS
+        return self.closed or now - self.created > self.max_lifetime or now - self.touched > (idle if self.started else FIRST_USE)
 
 
 class Controller:
@@ -153,6 +170,39 @@ class Controller:
         self.janitor = threading.Thread(target=self.reap, daemon=True)
         self.janitor.start()
 
+    @staticmethod
+    def record(session, event, **fields):
+        # Keep diagnostics correlated without account IDs, source IDs,
+        # capability URLs, receiver addresses, or arbitrary client content.
+        print(json.dumps({"cast": session.id[:8], "kind": session.kind, "event": event,
+            "queueOffset": session.queue_offset, **fields}, separators=(",", ":")), flush=True)
+
+    def client_event(self, session, event):
+        if not isinstance(event, str) or event not in CLIENT_EVENTS:
+            raise fault(400, "invalid_cast_event")
+        with session.lock:
+            now = time.monotonic()
+            if now - session.last_client_events.get(event, 0) >= .1:
+                session.last_client_events[event] = now
+                self.record(session, event, origin="sender")
+
+    def active(self, owner):
+        with self.lock:
+            sessions = [session for session in self.sessions.values() if session.owner == owner and not session.expired()]
+        devices = {item["id"]: item for item in self.devices.list()}
+        result = []
+        for session in sessions:
+            try:
+                status = self.status(session, touch=False)
+                if status["state"] in ("finished", "disconnected"):
+                    continue
+                result.append({"id":session.id, "title":session.title,
+                    "device": devices.get(session.device, {"id":session.device,"name":"Home receiver","kind":"cast"}),
+                    "status":status, "localSource":bool(session.source.file)})
+            except media.ServiceError:
+                pass
+        return result
+
     def reap(self):
         while not self.stopped.wait(2):
             with self.lock:
@@ -167,7 +217,7 @@ class Controller:
                             session.touched = time.monotonic()
                     if session.expired():
                         self.release(session)
-                    elif session.started and (session.queue or session.source.fallback):
+                    elif session.started:
                         try:
                             self.status(session, touch=False)
                         except media.ServiceError:
@@ -204,6 +254,15 @@ class Controller:
             raise fault(403, "cast_access_denied")
         return session
 
+    def reconnect_sender(self, session):
+        with session.lock:
+            if not session.source.file or session.closed:
+                raise fault(409,"cast_not_owned")
+            session.sender=secrets.token_hex(32)
+            session.touched=time.monotonic()
+            self.record(session,"sender_reconnected")
+            return {"sender":session.sender,"size":session.source.file.size}
+
     def receiver_session(self, key, token):
         session = self.lookup(key)
         if not secrets.compare_digest(session.receiver, token):
@@ -239,9 +298,34 @@ class Controller:
                 if type(size) is not int or not 1 <= size <= 4 * 1024**3 or mime not in ("audio/mp4", "video/mp4"):
                     raise fault(400, "invalid_cast_file")
                 source = Source(mime, file=RangeSource(size))
+            elif kind == "local-music":
+                items = descriptor.get("localQueue")
+                if (not isinstance(items, list) or not 1<=len(items)<=MAX_QUEUE
+                        or any(not isinstance(item, dict) or type(item.get("size")) is not int or not 1<=item["size"]<=4*1024**3
+                               or not isinstance(item.get("title"), str) or not 1<=len(item["title"])<=200
+                               or not isinstance(item.get("artist", ""), str) or len(item.get("artist", ""))>200
+                               or type(item.get("duration")) not in (int,float) or not math.isfinite(item["duration"]) or not 0<item["duration"]<=86400 for item in items)):
+                    raise fault(400,"invalid_cast_queue")
+                entries = {}
+                native_items = []
+                offset = 0
+                for index, item in enumerate(items):
+                    entry = f"track{index+1:04}.m4a"
+                    entries[entry] = (offset, item["size"])
+                    native_items.append((entry, item["title"], item.get("artist", ""), item["duration"]))
+                    offset += item["size"]
+                if offset>32*1024**3:
+                    raise fault(400,"invalid_cast_queue")
+                file = RangeSource(offset, lookahead=LOOKAHEAD_BYTES)
+                file.prefetch(0)
+                source = Source("audio/mp4",entry=native_items[0][0],file=file,file_entries=entries,native_items=tuple(native_items))
             else:
                 source = self.source_for(owner, descriptor, headers)
-            session = Session(owner, device, title, source, source_key=source_key)
+            session = Session(owner, device, title, source, source_key=source_key, kind=kind)
+            if source.native_items:
+                session.max_lifetime=max(MAX_SECONDS,min(MAX_MUSIC_SECONDS,sum(item[3] for item in source.native_items)+3600))
+            elif kind=="music" and queue:
+                session.max_lifetime=MAX_MUSIC_SECONDS
             if source.next_music:
                 session.queue = [(item["video"], item["title"]) for item in queue]
                 session.next_music = source.next_music
@@ -251,6 +335,7 @@ class Controller:
                     raise fault(503, "cast_unavailable")
                 self.sessions[session.id] = session
                 inserted = True
+            self.record(session, "prepared")
             return {"id": session.id, "sender": session.sender if source.file else None}
         finally:
             with self.lock:
@@ -283,16 +368,92 @@ class Controller:
             try:
                 session.last_position = position
                 self.load(session, position, autoplay)
+                self.record(session, "started")
             except Exception:
                 self.release(session)
                 raise fault(503, "cast_load_failed") from None
 
     def load(self, session, position, autoplay):
+        if session.source.native_items:
+            self.load_native_queue(session, position, autoplay)
+            return
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
             current_time=None if session.source.live else position, autoplay=autoplay,
             stream_type="LIVE" if session.source.live else "BUFFERED", media_info=session.source.info)
         session.started = True
         session.started_at = session.touched = time.monotonic()
+
+    def load_native_queue(self, session, position, autoplay):
+        # Prepared audio is independently readable for every queue item, even
+        # when the phone is suspended. Keep each Cast message below 64 KiB.
+        items = []
+        session.native_window_start=session.queue_offset
+        for entry, title, artist, duration in session.source.native_items[session.native_window_start:]:
+            metadata = {"metadataType": 3, "title": title, "artist": artist}
+            items.append({"media": {"contentId": self.base + session.prefix + entry,
+                "contentType": session.source.mime, "streamType": "BUFFERED",
+                "duration": duration, "metadata": metadata}, "autoplay": True,
+                "startTime": 0, "preloadTime": 4})
+        controller = session.cast.media_controller
+        session.url=items[0]["media"]["contentId"]
+        def send(message):
+            completed = threading.Event()
+            accepted = []
+            def reply(ok, response):
+                accepted.append(ok)
+                completed.set()
+            controller.send_message(message, inc_session_id=True, callback_function=reply)
+            if not completed.wait(8) or not accepted[0]:
+                raise fault(503, "cast_load_failed")
+
+        session.started = True
+        session.started_at = session.touched = time.monotonic()
+        # Start the first page paused until all of the remaining pages have
+        # been acknowledged. A partially loaded large playlist never starts.
+        batches = [[]]
+        size = 0
+        for item in items:
+            item_size = len(json.dumps(item).encode("utf-8")) + 2
+            if size + item_size > 48 * 1024:
+                batches.append([])
+                size = 0
+            batches[-1].append(item)
+            size += item_size
+        first = batches[0]
+        first[0]["autoplay"] = autoplay and len(batches) == 1
+        send({"type": "QUEUE_LOAD", "items": first, "startIndex": 0,
+            "repeatMode": "REPEAT_OFF", "currentTime": position, "autoplay": first[0]["autoplay"]})
+        if len(batches) > 1:
+            media_session = controller.status.media_session_id
+            if media_session is None:
+                raise fault(503, "cast_load_failed")
+            for batch in batches[1:]:
+                send({"type": "QUEUE_INSERT", "mediaSessionId": media_session, "items": batch})
+            if autoplay:
+                controller.play()
+
+    def update_native_queue(self, session):
+        status = session.cast.media_controller.status if session.cast else None
+        prefix = self.base + session.prefix
+        if status and isinstance(status.content_id, str) and status.content_id.startswith(prefix):
+            entry = status.content_id.removeprefix(prefix)
+            for index, item in enumerate(session.source.native_items):
+                if item[0] != entry:
+                    continue
+                session.queue_offset = index
+                session.title = item[1]
+                session.url = status.content_id
+                duration = status.duration or item[3]
+                position = status.adjusted_current_time or 0
+                if type(duration) in (float, int) and math.isfinite(duration) and duration>0:
+                    session.last_duration = duration
+                if type(position) in (float, int) and math.isfinite(position) and position>=0:
+                    session.last_position = position
+                if status.player_state in ("PLAYING", "PAUSED", "BUFFERING"):
+                    session.loaded = session.loaded or status.player_state in ("PLAYING", "PAUSED")
+                    session.native_last_active = session.touched = time.monotonic()
+                break
+        return status
 
     def retry_format(self, session, m):
         # A browser-compatible rendition may still fail on an older receiver.
@@ -367,8 +528,17 @@ class Controller:
         return True
 
     def snapshot(self, session, state, position):
+        waiting=bool(session.file_waiting and session.source.file and state=="paused")
+        current = (state, session.queue_offset, waiting)
+        if session.last_logged_state != current:
+            session.last_logged_state = current
+            self.record(session, "receiver_state", state=state, position=round(position, 1), waitingForDevice=waiting)
         result = {"state": state, "position": position, "duration": session.last_duration,
                   "queueOffset": session.queue_offset}
+        if session.source.native_items:
+            result["queueLength"] = len(session.source.native_items)
+        if waiting:
+            result["waitingForDevice"]=True
         volume = getattr(session.cast.status, "volume_level", None) if session.cast else None
         if type(volume) in (int, float) and math.isfinite(volume) and 0 <= volume <= 1:
             result["volume"] = volume
@@ -383,10 +553,25 @@ class Controller:
                 raise fault(410, "cast_ended")
             if touch:
                 session.touched = time.monotonic()
+            if session.source.native_items:
+                m = self.update_native_queue(session)
+                if m and m.content_id == session.url:
+                    state = {"PLAYING": "playing", "PAUSED": "paused", "BUFFERING": "loading"}.get(m.player_state)
+                    if state:
+                        if state=="loading" and session.file_waiting:return self.snapshot(session,"paused",session.last_position)
+                        return self.snapshot(session, state, session.last_position)
+                if m and m.player_state == "IDLE" and m.idle_reason == "FINISHED" and session.queue_offset == len(session.source.native_items)-1:
+                    return self.snapshot(session, "finished", session.last_duration)
+                if self.can_resume_file(session,m):
+                    return self.snapshot(session,"paused",session.last_position)
+                recent = time.monotonic() - max(session.native_last_active, session.started_at) < 25
+                state = "loading" if recent and (not m or not m.content_id or m.content_id == session.url) else "disconnected"
+                return self.snapshot(session, state, session.last_position)
             if session.advancing:
                 return self.snapshot(session, "loading", session.last_position)
             m = session.cast.media_controller.status if session.cast else None
             if not m or m.content_id != session.url:
+                if self.can_resume_file(session,m):return self.snapshot(session,"paused",session.last_position)
                 state = "loading" if not session.started or (not session.loaded and time.monotonic() - session.started_at < 25) else "disconnected"
                 if session.loaded and m and not m.content_id and m.player_state == "IDLE" and m.idle_reason == "FINISHED":
                     state = "finished"
@@ -404,6 +589,8 @@ class Controller:
                 state = "loading"
             if state == "disconnected" and self.retry_format(session, m):
                 return self.snapshot(session, "loading", session.last_position)
+            if state in ("loading","disconnected") and self.can_resume_file(session,m):
+                return self.snapshot(session,"paused",session.last_position)
             if state in ("playing", "paused"):
                 session.loaded = True
             if math.isfinite(position):
@@ -414,14 +601,56 @@ class Controller:
                 state = "loading"
             return self.snapshot(session, state, session.last_duration if state == "finished" else session.last_position)
 
+    def can_resume_file(self, session, status):
+        if not session.source.file or not session.file_waiting or not session.cast:
+            return False
+        # An interrupted byte source can be retried only on the released or
+        # still-owned receiver application. Never replace another user's app.
+        if status and status.content_id not in (None,"",session.url):
+            return False
+        if status and status.idle_reason in ("CANCELLED","INTERRUPTED"):
+            return False
+        return bool(session.cast.is_idle or getattr(session.cast.status,"app_id",None)=="CC1AD845")
+
+    def resume_file(self, session):
+        with session.lock:
+            if session.closed or not session.started:raise fault(409,"cast_not_owned")
+            if session.source.native_items:
+                status=self.update_native_queue(session)
+            else:
+                status=session.cast.media_controller.status if session.cast else None
+            if not self.can_resume_file(session,status):raise fault(409,"cast_not_owned")
+            if (session.source.native_items and status and status.player_state=="IDLE" and status.idle_reason=="FINISHED"
+                    and session.queue_offset<len(session.source.native_items)-1):
+                session.queue_offset+=1
+                session.last_position=0
+            try:
+                self.load(session,session.last_position,True)
+                session.file_waiting=False
+                session.failed_file_bases.clear()
+                self.record(session,"device_source_resumed")
+            except Exception:
+                raise fault(503,"cast_source_waiting") from None
+
     def command(self, session, action, value):
         with session.lock:
+            if session.source.native_items:
+                self.update_native_queue(session)
+            if action=="play" and session.file_waiting and session.source.file and session.cast and session.cast.media_controller.status.player_state!="PLAYING":
+                self.resume_file(session)
+                return
             if not session.cast or session.closed or session.cast.media_controller.status.content_id != session.url:
                 raise fault(409, "cast_not_owned")
             m = session.cast.media_controller
             if action == "play": m.play()
             elif action == "pause": m.pause()
             elif action == "seek" and not session.source.live and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 86400: m.seek(value)
+            elif action == "next" and session.source.native_items and session.queue_offset < len(session.source.native_items)-1: m.queue_next()
+            elif action == "previous" and session.source.native_items and session.queue_offset > 0:
+                if session.queue_offset==session.native_window_start:
+                    session.queue_offset-=1
+                    self.load_native_queue(session,0,m.status.player_state=="PLAYING")
+                else:m.queue_prev()
             elif action == "volume" and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1:
                 session.cast.set_volume(value)
                 if value > 0 and getattr(session.cast.status, "volume_muted", False) is True:
@@ -430,15 +659,32 @@ class Controller:
                 session.cast.set_volume_muted(value)
             else: raise fault(400, "invalid_cast_action")
             session.touched = time.monotonic()
+            self.record(session, "receiver_command", action=action)
 
-    def release(self, session):
+    def stop(self, session):
+        with session.lock:
+            if session.source.native_items:
+                self.update_native_queue(session)
+            if session.cast and session.cast.media_controller.status.content_id == session.url:
+                try:
+                    session.cast.media_controller.stop()
+                except Exception:
+                    self.record(session, "stop_failed")
+                    raise fault(503, "cast_stop_failed") from None
+            self.record(session, "stop_confirmed")
+            self.release(session, stop_receiver=False)
+
+    def release(self, session, stop_receiver=True):
         with session.lock:
             if session.closed:
                 return
+            if session.source.native_items:
+                self.update_native_queue(session)
             session.closed = True
+            self.record(session, "released")
             if session.source.file:
                 session.source.file.close()
-            if session.cast and session.cast.media_controller.status.content_id == session.url:
+            if stop_receiver and session.cast and session.cast.media_controller.status.content_id == session.url:
                 try: session.cast.media_controller.stop()
                 except Exception: pass
             disconnect(session.cast)
@@ -496,15 +742,21 @@ class Handler(media.Handler):
         if action == "devices":
             self.reply_json(200, {"devices": controller.devices.list()})
             return
+        if action == "active":
+            self.reply_json(200, {"sessions":controller.active(owner)})
+            return
         if action == "prepare":
             self.reply_json(200, controller.prepare(owner, data, self.headers))
             return
         session = controller.owned(data.get("id"), owner)
+        if action == "reconnect":
+            self.reply_json(200,controller.reconnect_sender(session));return
         if action == "start": controller.start(session, data.get("position", 0), data.get("autoplay", True))
-        elif action == "stop": controller.release(session)
+        elif action == "stop": controller.stop(session)
         elif action == "status":
             self.reply_json(200, controller.status(session));return
-        elif action in ("play", "pause", "seek", "volume", "mute"): controller.command(session, action, data.get("value"))
+        elif action == "event": controller.client_event(session, data.get("event"))
+        elif action in ("play", "pause", "seek", "volume", "mute", "next", "previous"): controller.command(session, action, data.get("value"))
         else: raise fault(404, "not_found")
         self.reply_json(200, {"ok": True})
 
@@ -549,8 +801,17 @@ class Handler(media.Handler):
         source = session.source
         session.touched = time.monotonic()
         if source.file:
-            if match.group(3) != "file": raise fault(404, "not_found")
-            self.local_file(session)
+            if source.file_entries:
+                location=source.file_entries.get(match.group(3))
+                if location is None:raise fault(404,"not_found")
+                self.local_file(session,*location)
+            else:
+                if match.group(3) != "file": raise fault(404, "not_found")
+                self.local_file(session)
+        elif source.prepared_items:
+            prepared = source.prepared_items.get(match.group(3))
+            if prepared is None: raise fault(404, "not_found")
+            self.prepared_file(session, prepared)
         elif source.prepared:
             if match.group(3) != "file": raise fault(404, "not_found")
             self.prepared_file(session)
@@ -563,8 +824,9 @@ class Handler(media.Handler):
             self.end_headers()
             if self.command != "HEAD": self.wfile.write(response.body)
 
-    def prepared_file(self, session):
-        job, file, start, end, partial, done = session.source.prepared(self.headers.get("Range"))
+    def prepared_file(self, session, prepared=None):
+        reader = prepared or session.source.prepared
+        job, file, start, end, partial, done = reader(self.headers.get("Range"))
         try:
             size = end - start + 1
             self.send_response(206 if partial else 200);self.cors();self.send_header("Content-Type", session.source.mime)
@@ -581,25 +843,41 @@ class Handler(media.Handler):
         finally:
             file.close();done(job)
 
-    def local_file(self, session):
+    def local_file(self, session, base=0, size=None):
         source = session.source.file
-        try: start, end, partial = byte_range(self.headers.get("Range"), source.size)
+        size=source.size if size is None else size
+        try: start, end, partial = byte_range(self.headers.get("Range"), size)
         except media.ServiceError:
-            self.send_response(416);self.cors();self.send_header("Content-Range", f"bytes */{source.size}");self.send_header("Content-Length", "0");self.end_headers();return
+            self.send_response(416);self.cors();self.send_header("Content-Range", f"bytes */{size}");self.send_header("Content-Length", "0");self.end_headers();return
         # Request the first chunk before committing response headers, so that a
         # sleeping sender yields a retryable failure instead of invalid bytes.
         cursor = start
-        first = None if self.command == "HEAD" else source.read(cursor, min(end-cursor+1, CHUNK-cursor%CHUNK))
+        try:
+            first = None if self.command == "HEAD" else source.read(base+cursor, min(end-cursor+1, CHUNK-(base+cursor)%CHUNK))
+            if first is not None:
+                session.failed_file_bases.discard(base)
+                session.file_waiting=bool(session.failed_file_bases)
+        except media.ServiceError as error:
+            if error.code in ("cast_source_waiting","cast_source_busy"):
+                session.failed_file_bases.add(base)
+                session.file_waiting=True
+            raise
         self.send_response(206 if partial else 200);self.cors();self.send_header("Content-Type", session.source.mime);self.send_header("Accept-Ranges", "bytes");self.send_header("Content-Length", str(end-start+1))
-        if partial: self.send_header("Content-Range", f"bytes {start}-{end}/{source.size}")
+        if partial: self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if self.command == "HEAD":return
         try:
             while cursor <= end and not session.closed:
-                value = first if first is not None else source.read(cursor, min(end-cursor+1, CHUNK-cursor%CHUNK))
+                value = first if first is not None else source.read(base+cursor, min(end-cursor+1, CHUNK-(base+cursor)%CHUNK))
                 first = None
                 self.wfile.write(value);cursor += len(value);session.touched = time.monotonic()
-        except (OSError, media.ServiceError):
+                source.prefetch(base+cursor)
+        except media.ServiceError as error:
+            if error.code in ("cast_source_waiting","cast_source_busy"):
+                session.failed_file_bases.add(base)
+                session.file_waiting=True
+            self.close_connection = True
+        except OSError:
             # The response has already started. Close instead of appending an
             # error JSON body to the file; the receiver can retry its range.
             self.close_connection = True
