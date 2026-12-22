@@ -1,7 +1,7 @@
 """Isolated Home catalog and finite media preparation service.
 
-The existing media proxy owns upstream HLS validation. FFmpeg only sees its
-loopback, cookie-scoped rewritten manifests or an explicitly configured local file.
+Online playback uses the existing authenticated HLS proxy. Offline YouTube
+media is fetched by yt-dlp; FFmpeg only reads local staged or library files.
 """
 from dataclasses import dataclass, field
 import hashlib
@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -24,6 +26,7 @@ from catalog import Artwork, Catalog, text
 PREFIX = "/music/web"
 PLAY_PREFIX = PREFIX + "/play"
 JOB_ID = re.compile(r"[a-f0-9]{32}")
+SOURCE_NAME = re.compile(r"source\.[A-Za-z0-9_-]{1,64}\.(mp4|m4a|webm|mkv|ts|aac|opus)")
 FILE_PATH = re.compile(PREFIX + r"/download/file/([a-f0-9]{32})/(audio\.m4a|video\.mp4)")
 ART_PATH = re.compile(PREFIX + r"/artwork/([A-Za-z0-9_-]{24,2048})")
 THUMB_PATH = re.compile(PREFIX+r"/thumbnail/([A-Za-z0-9_-]{11})")
@@ -119,11 +122,11 @@ class Job:
         return {"id":self.id,"state":self.state,"duration":self.duration,"seconds":self.duration if self.state=="ready" else 0,"bytes":self.bytes,"subtitle":False,"error":self.error,"mode":self.mode,"retryable":self.retryable,"retryAfter":5,"filename":self.filename,"mime":"audio/mp4" if self.kind=="music" else "video/mp4"}
 
 class DownloadService:
-    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe", authorized=(), resolver=media.resolve_video):
+    def __init__(self, root, library, ffmpeg="ffmpeg", ffprobe="ffprobe", authorized=()):
         self.root=Path(root).resolve(); self.root.mkdir(parents=True,exist_ok=True)
-        self.library=library; self.ffmpeg=ffmpeg; self.ffprobe=ffprobe; self.authorized={x.strip() for x in authorized if media.VIDEO_ID.fullmatch(x.strip())}; self.resolver=resolver
+        self.library=library; self.ffmpeg=ffmpeg; self.ffprobe=ffprobe; self.authorized={x.strip() for x in authorized if media.VIDEO_ID.fullmatch(x.strip())}
         self.lock=threading.RLock(); self.jobs={}; self.preparing=threading.BoundedSemaphore(1)
-        self.closed=threading.Event(); self.resolve_times=[]
+        self.closed=threading.Event(); self.download_times=[]
         # This directory must be exclusively assigned to this service instance.
         if os.name=="posix":
             import fcntl
@@ -193,42 +196,113 @@ class DownloadService:
             if finish and job.state!="ready":raise fault(409,"job_not_ready")
             job.cancelled.set();job.cookie_until=0;self.prune()
 
-    def resolve(self,job,video_id,timeout=40):
-        # A stable egress, an exact ID and independent guest resolver. No cookies
-        # or connected Google account are passed to the extractor.
-        now=time.monotonic();self.resolve_times=[x for x in self.resolve_times if x>now-60]
-        if len(self.resolve_times)>=8:raise fault(429,"relay_busy")
-        self.resolve_times.append(now)
-        info=self.resolver(video_id,timeout=timeout)
-        if info.get("isLive") is not False or not isinstance(info.get("durationMs"),int) or not 0<info["durationMs"]<=14400000:raise fault(422,"finite_media_required")
-        permitted=video_id in self.authorized or text(info.get("license")).lower().startswith("creative commons attribution")
-        if not permitted:raise fault(403,"offline_source_not_authorized")
-        return info
+    def download_source(self, job, directory):
+        now=time.monotonic()
+        self.download_times=[x for x in self.download_times if x>now-60]
+        if len(self.download_times)>=8:
+            raise fault(429,"relay_busy")
+        self.download_times.append(now)
+        cap=MAX_AUDIO if job.kind=="music" else MAX_VIDEO
+        with self.lock:
+            staged=sum(other.bytes for other in self.jobs.values())
+        available=shutil.disk_usage(self.root).free-cap-128*1024*1024
+        if available<=0:
+            raise fault(507,"insufficient_storage")
+        # Reserve space for both the downloaded source and the final artifact.
+        limit=min(cap,STAGED-staged-cap,available)
+        if limit<=0:
+            raise fault(429,"relay_busy")
+        script=Path(__file__).with_name("youtube_download.py")
+        height=VIDEO_QUALITIES[job.quality][0] if job.kind=="onetube" else 480
+        command=[sys.executable,"-I",str(script),job.source_id,job.kind,str(height),str(directory),str(limit),"1" if job.source_id in self.authorized else "0"]
+        if job.cancelled.is_set():
+            raise fault(409,"cancelled")
+        try:
+            process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                     env=media.extractor_environment(),start_new_session=os.name=="posix",
+                                     creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        except OSError:
+            raise fault(503,"youtube_download_unavailable") from None
+        deadline=time.monotonic()+3600
+        last_progress=time.monotonic();previous=0
+        try:
+            while process.poll() is None:
+                if job.cancelled.wait(.2):
+                    raise fault(409,"cancelled")
+                now=time.monotonic()
+                if now>deadline:
+                    raise fault(422,"download_time_limit")
+                staged=0
+                for path in directory.iterdir():
+                    try:staged+=path.stat().st_size
+                    except FileNotFoundError:pass
+                if staged>=limit:
+                    raise fault(422,"source_too_large")
+                if staged!=previous:
+                    last_progress=now;previous=staged
+                elif now-last_progress>90:
+                    raise fault(504,"preparation_timeout")
+            raw=process.communicate()[0]
+            if process.returncode==-getattr(signal,"SIGXFSZ",999):
+                raise fault(422,"source_too_large")
+            if process.returncode or len(raw)>2048:
+                raise fault(503,"youtube_download_unavailable")
+            result=json.loads(raw)
+            if "error" in result:
+                raise fault(result["status"],result["error"])
+            names=result["filenames"]
+            if not isinstance(names,list) or len(names) not in ((1,) if job.kind=="music" else (1,2)) or not all(isinstance(name,str) and SOURCE_NAME.fullmatch(name) for name in names) or len(set(names))!=len(names):
+                raise fault(422,"invalid_media")
+            paths=[directory/name for name in names]
+            if any(not path.is_file() or path.is_symlink() or path.stat().st_size<=0 for path in paths):
+                raise fault(422,"invalid_media")
+            if sum(path.stat().st_size for path in paths)>=limit:
+                raise fault(422,"source_too_large")
+            duration=duration_of({"format":{"duration":result["duration"]}})
+            return paths,duration
+        except (OSError,ValueError,KeyError,TypeError):
+            raise fault(503,"youtube_download_unavailable") from None
+        finally:
+            if process.poll() is None:
+                if os.name=="posix":
+                    try:os.killpg(process.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                else:process.kill()
+                process.wait()
+            if process.stdout:process.stdout.close()
 
     def prepare(self,job):
-        internal=None; session=None; loopback=None
+        staging=None
         try:
+            expected=None
             if job.provider=="local":
                 source=self.library.files().get(job.source_id)
                 if source is None:raise fault(404,"source_unavailable")
-                info=run_probe(source,self.ffprobe); job.duration=duration_of(info)
-                inputs=["-protocol_whitelist","file","-i",str(source)]
-                audio_index="0:a:0";height=0
-                videos=[s for s in info.get("streams",[]) if s.get("codec_type")=="video" and not s.get("disposition",{}).get("attached_pic")]
-                if videos:height=videos[0].get("height",0)
+                sources=[source]
             else:
-                internal=media.MediaService(resolver=lambda id,timeout=40:self.resolve(job,id,timeout))
-                _,session=internal.open(job.source_id,job.owner)
-                job.duration=session.duration_ms/1000
-                loopback=media.BoundedServer(("127.0.0.1",0),internal)
-                threading.Thread(target=loopback.serve_forever,daemon=True).start()
-                height,video,audio=select_hls(session.master,job.kind,job.quality)
-                base=f"http://127.0.0.1:{loopback.server_port}"
-                def input_for(uri):
-                    if not uri.startswith(session.root_url.rsplit("/",1)[0]+"/"):raise fault(422,"invalid_media_reference")
-                    return ["-protocol_whitelist","http,tcp","-headers",f"Cookie: {media.COOKIE_NAME}={session.cookie}\r\n","-rw_timeout","12000000","-i",base+uri]
-                if job.kind=="music": inputs=input_for(audio or video);audio_index="0:a:0"
-                else: inputs=input_for(video)+(input_for(audio) if audio else []);audio_index="1:a:0" if audio else "0:a:0"
+                staging=job.directory/"source"
+                staging.mkdir()
+                sources,expected=self.download_source(job,staging)
+            inputs=[];probed=[]
+            for source in sources:
+                info=run_probe(source,self.ffprobe)
+                actual=duration_of(info)
+                if expected is not None and abs(actual-expected)>max(2,expected*.015):
+                    raise fault(422,"invalid_media")
+                videos=[s for s in info.get("streams",[]) if s.get("codec_type")=="video" and not s.get("disposition",{}).get("attached_pic")]
+                probed.append((source,videos,actual))
+            if len(probed)==2:
+                # The downloader may return audio first. Keep the video in
+                # input zero and the separate audio track in input one.
+                probed.sort(key=lambda item:not item[1])
+                if not probed[0][1] or probed[1][1]:
+                    raise fault(422,"invalid_media")
+            for source,_,_ in probed:
+                inputs.extend(["-protocol_whitelist","file","-i",str(source)])
+            audio_index="1:a:0" if len(probed)==2 else "0:a:0"
+            _,videos,actual=probed[0]
+            job.duration=expected if expected is not None else actual
+            height=videos[0].get("height",0) if videos else 0
             if job.kind=="music":
                 kbps=QUALITIES[job.quality];cap=min(MAX_AUDIO,math.ceil(job.duration*kbps*1000/8*1.20)+262144)
                 # Copy the selected audio track when the actual result is portable
@@ -252,8 +326,7 @@ class DownloadService:
                 job.state="failed";job.failed_at=time.time();job.error=getattr(error,"code","media_preparation_failed").replace("_"," ")
                 job.retryable=getattr(error,"status",None) in (429,503,504)
         finally:
-            if loopback:loopback.shutdown();loopback.server_close()
-            if internal and session:internal.close(session.key,job.source_id,job.owner)
+            if staging:shutil.rmtree(staging,ignore_errors=True)
             with self.lock:self.prune()
             self.preparing.release()
 

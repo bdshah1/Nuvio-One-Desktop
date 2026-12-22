@@ -3,6 +3,7 @@ import http.client
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ from catalog import Artwork,Catalog
 from media_service import ServiceError,Upstream,PREFIX as MEDIA_PREFIX,MIME_HLS
 from music_service import DownloadService,LocalLibrary,MusicService,select_hls,run_probe,server
 from spotify_import import import_tracks,match_score,metadata_worker,spotdl_tracks,spotify_url
+from youtube_download import authorize,fetch,supported_formats,separate_selector,download_error
 
 class CatalogFixture:
     def search(self,query,filter=None,limit=25):
@@ -127,15 +129,111 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(select_hls(data,'onetube','720'),(720,'/large.m3u8','/audio.m3u8'))
 
     def test_offline_permissions(self):
+        video="abcdefghijk"
+        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License"}
+        with self.assertRaises(ServiceError) as error:authorize(info,video,False)
+        self.assertEqual(error.exception.status,403)
+        self.assertEqual(authorize(info,video,True),10)
+        self.assertEqual(authorize({**info,"license":"Creative Commons Attribution"},video,False),10)
+        for changed in ({"id":"otherVideo1"},{"is_live":True},{"duration":0},{"duration":float("inf")}):
+            with self.assertRaises(ServiceError):authorize({**info,**changed},video,True)
         with tempfile.TemporaryDirectory() as tmp:
-            service=DownloadService(Path(tmp)/'jobs',LocalLibrary(),resolver=lambda id,timeout: {'isLive':False,'durationMs':10000,'masters':['placeholder']})
-            class Job: purpose='download'
+            service=DownloadService(Path(tmp)/'jobs',LocalLibrary())
             try:
-                with self.assertRaises(ServiceError) as error:service.resolve(Job(),'abcdefghijk')
-                self.assertEqual(error.exception.status,403)
                 with self.assertRaises(ServiceError) as error:
-                    service.start(('user','profile'),{'requestId':str(uuid.uuid4()),'provider':'youtube','id':'abcdefghijk','kind':'music','quality':'standard','purpose':'play'})
+                    service.start(('user','profile'),{'requestId':str(uuid.uuid4()),'provider':'youtube','id':video,'kind':'music','quality':'standard','purpose':'play'})
                 self.assertEqual(error.exception.status,400)
+            finally:service.closed.set()
+
+    def test_ytdlp_download_authorizes_before_transfer(self):
+        video="abcdefghijk"
+        valid={"format_id":"140","url":"https://rr1.googlevideo.com/videoplayback?fixture=1","protocol":"https"}
+        denied={"format_id":"invalid","url":"http://127.0.0.1/file","protocol":"http"}
+        info={"id":video,"is_live":False,"duration":10,"license":"Standard YouTube License","formats":[valid,denied]}
+        with tempfile.TemporaryDirectory() as tmp, patch("youtube_download.yt_dlp.YoutubeDL") as ydl:
+            path=Path(tmp);client=ydl.return_value.__enter__.return_value
+            client.extract_info.side_effect=lambda *args,**kwargs:{**info}
+            with self.assertRaises(ServiceError) as error:fetch(video,"music",480,path,10000,False)
+            self.assertEqual(error.exception.status,403)
+            client.process_ie_result.assert_not_called()
+            def download(value,download):
+                self.assertEqual(value["formats"],[valid]);self.assertTrue(download)
+                (path/"source.140.m4a").write_bytes(b"fixture")
+            client.process_ie_result.side_effect=download
+            result=fetch(video,"music",480,path,10000,True)
+            self.assertEqual(result,{"filenames":["source.140.m4a"],"duration":10})
+            client.extract_info.assert_called_with("https://www.youtube.com/watch?v="+video,download=False,process=False)
+            self.assertEqual(supported_formats([valid,{**valid,"has_drm":True},denied]),[valid])
+            options=ydl.call_args.args[0]
+            self.assertTrue(options["noplaylist"]);self.assertEqual(options["allowed_extractors"],["youtube"])
+            self.assertIn("ba[protocol=https]",options["format"])
+
+    def test_ytdlp_falls_back_to_native_hls_after_direct_download_error(self):
+        from yt_dlp.utils import DownloadError
+        video="abcdefghijk"
+        direct={"url":"https://rr1.googlevideo.com/file","protocol":"https"}
+        hls={"url":"https://manifest.googlevideo.com/file","protocol":"m3u8_native"}
+        info={"id":video,"is_live":False,"duration":10,"formats":[direct,hls]}
+        with tempfile.TemporaryDirectory() as tmp, patch("youtube_download.yt_dlp.YoutubeDL") as ydl:
+            path=Path(tmp);client=ydl.return_value.__enter__.return_value;client.extract_info.return_value=info
+            def download(value,download):
+                if len(value["formats"])>1:
+                    (path/"source.140.m4a.part").write_bytes(b"partial")
+                    raise DownloadError("Direct media unavailable")
+                self.assertEqual(value["formats"],[hls]);self.assertFalse((path/"source.140.m4a.part").exists())
+                (path/"source.140.m4a").write_bytes(b"fixture")
+            client.process_ie_result.side_effect=download
+            result=fetch(video,"music",480,path,10000,True)
+            self.assertEqual(result["filenames"],["source.140.m4a"])
+            self.assertEqual(client.extract_info.call_count,1)
+            self.assertEqual(client.process_ie_result.call_count,2)
+
+    def test_ytdlp_selects_separate_files_within_aggregate_budget(self):
+        large={"format_id":"large","filesize":90}
+        small={"format_id":"small","filesize":50}
+        audio={"format_id":"audio","filesize":20}
+        def choose(context):
+            if len(context["formats"])>=2:
+                yield {"requested_formats":[context["formats"][0],audio]}
+        selected=list(separate_selector(choose,100)({"formats":[large,small,audio]}))
+        self.assertEqual(selected,[small,audio])
+        self.assertEqual(download_error(Exception("ERROR: Private video")).status,403)
+        self.assertEqual(download_error(Exception("ERROR: HTTP Error 503")).status,503)
+        self.assertEqual(download_error(Exception("ERROR: File too large")).code,"source_too_large")
+
+    def test_ytdlp_subprocess_size_limit_and_cancel_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);script=base/'youtube_download.py'
+            script.write_text("import pathlib,sys,time\n"
+                              "directory=pathlib.Path(sys.argv[4]);limit=int(sys.argv[5])\n"
+                              "size=limit+1024 if sys.argv[1]=='abcdefghijk' else 1\n"
+                              "(directory/'source.140.m4a.part').write_bytes(b'x'*size)\n"
+                              "time.sleep(30)\n",encoding="utf-8")
+            owner=('user','profile')
+            service=DownloadService(base/'jobs',LocalLibrary())
+            def request(video_id):
+                return {'requestId':str(uuid.uuid4()),'provider':'youtube','id':video_id,'kind':'music','quality':'standard','purpose':'download'}
+            try:
+                with patch('music_service.__file__',str(base/'music_service.py')),patch('music_service.MAX_AUDIO',1024*1024):
+                    too_large=service.start(owner,request('abcdefghijk'))
+                    deadline=time.monotonic()+6
+                    while too_large.state=='preparing' and time.monotonic()<deadline:time.sleep(.05)
+                    self.assertEqual(too_large.error,'source too large')
+                    self.assertFalse(too_large.retryable)
+                    service.release(owner,too_large.id)
+                    deadline=time.monotonic()+3
+                    while too_large.directory.exists() and time.monotonic()<deadline:time.sleep(.05)
+                    self.assertFalse(too_large.directory.exists())
+                    self.assertTrue(service.preparing.acquire(timeout=3));service.preparing.release()
+                    cancelled=service.start(owner,request('bcdefghijkl'))
+                    deadline=time.monotonic()+5
+                    while not (cancelled.directory/'source'/'source.140.m4a.part').exists() and time.monotonic()<deadline:time.sleep(.05)
+                    self.assertTrue((cancelled.directory/'source'/'source.140.m4a.part').exists())
+                    service.release(owner,cancelled.id)
+                    deadline=time.monotonic()+5
+                    while cancelled.directory.exists() and time.monotonic()<deadline:time.sleep(.05)
+                    self.assertFalse(cancelled.directory.exists())
+                    self.assertTrue(service.preparing.acquire(timeout=3));service.preparing.release()
             finally:service.closed.set()
 
     def test_stream_route_and_scope(self):
@@ -185,30 +283,42 @@ class MusicTests(unittest.TestCase):
             base=Path(tmp);owned=base/'owned';owned.mkdir()
             sample=owned/'sample.mp4'
             subprocess.run([ffmpeg,'-v','error','-y','-f','lavfi','-i','testsrc2=size=640x360:rate=24','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',str(sample)],check=True,timeout=30)
+            separate_video=base/'video.mp4';separate_audio=base/'audio.m4a'
+            subprocess.run([ffmpeg,'-v','error','-y','-i',str(sample),'-an','-c:v','copy',str(separate_video)],check=True,timeout=30)
+            subprocess.run([ffmpeg,'-v','error','-y','-i',str(sample),'-vn','-c:a','copy',str(separate_audio)],check=True,timeout=30)
             library=LocalLibrary(owned,ffprobe);key=next(iter(library.files()))
             service=DownloadService(base/'jobs',library,ffmpeg,ffprobe)
             owner=('user','profile')
             try:
-                for kind,quality,expected in [('music','standard','audio.m4a'),('onetube','480','video.mp4')]:
-                    data={'requestId':str(uuid.uuid4()),'provider':'local','id':key,'kind':kind,'quality':quality,'purpose':'download'}
-                    job=service.start(owner,data);self.assertIs(service.start(owner,data),job)
-                    deadline=time.monotonic()+60
-                    while job.state=='preparing' and time.monotonic()<deadline:time.sleep(.1)
-                    self.assertEqual(job.state,'ready',job.error);self.assertEqual(job.filename,expected)
-                    info=run_probe(job.file,ffprobe);self.assertEqual(any(s['codec_type']=='video' for s in info['streams']),kind=='onetube')
-                    self.assertTrue(any(s['codec_name']=='aac' for s in info['streams']))
-                    self.assertGreater(job.bytes,100)
-                    with self.assertRaises(ServiceError):service.status(('other','profile'),job.id)
-                    with self.assertRaises(ServiceError):service.read(job.id,job.filename,'wrong','bytes=0-99')
-                    service.status(owner,job.id)
-                    opened,file,start,end,partial=service.read(job.id,job.filename,job.secret,'bytes=0-99')
-                    try:self.assertEqual(len(file.read(100)),100);self.assertEqual((start,end,partial),(0,99,True))
-                    finally:file.close();service.done(opened)
-                    service.release(owner,job.id,finish=True)
-                    self.assertFalse(job.directory.exists())
-                    deadline=time.monotonic()+2
-                    while not service.preparing.acquire(False) and time.monotonic()<deadline:time.sleep(.02)
-                    service.preparing.release()
+                def downloaded(job,directory):
+                    if job.kind=='onetube':
+                        a=directory/'source.140.m4a';v=directory/'source.135.mp4'
+                        shutil.copyfile(separate_audio,a);shutil.copyfile(separate_video,v)
+                        return [a,v],4.0
+                    path=directory/'source.140.m4a';shutil.copyfile(separate_audio,path)
+                    return [path],4.0
+                service.download_source=downloaded
+                for provider,source_id in [('local',key),('youtube','abcdefghijk')]:
+                    for kind,quality,expected in [('music','standard','audio.m4a'),('onetube','480','video.mp4')]:
+                        data={'requestId':str(uuid.uuid4()),'provider':provider,'id':source_id,'kind':kind,'quality':quality,'purpose':'download'}
+                        job=service.start(owner,data);self.assertIs(service.start(owner,data),job)
+                        deadline=time.monotonic()+60
+                        while job.state=='preparing' and time.monotonic()<deadline:time.sleep(.1)
+                        self.assertEqual(job.state,'ready',job.error);self.assertEqual(job.filename,expected)
+                        info=run_probe(job.file,ffprobe);self.assertEqual(any(s['codec_type']=='video' for s in info['streams']),kind=='onetube')
+                        self.assertTrue(any(s['codec_name']=='aac' for s in info['streams']))
+                        self.assertGreater(job.bytes,100)
+                        with self.assertRaises(ServiceError):service.status(('other','profile'),job.id)
+                        with self.assertRaises(ServiceError):service.read(job.id,job.filename,'wrong','bytes=0-99')
+                        service.status(owner,job.id)
+                        opened,file,start,end,partial=service.read(job.id,job.filename,job.secret,'bytes=0-99')
+                        try:self.assertEqual(len(file.read(100)),100);self.assertEqual((start,end,partial),(0,99,True))
+                        finally:file.close();service.done(opened)
+                        service.release(owner,job.id,finish=True)
+                        self.assertFalse(job.directory.exists())
+                        deadline=time.monotonic()+2
+                        while not service.preparing.acquire(False) and time.monotonic()<deadline:time.sleep(.02)
+                        service.preparing.release()
             finally:service.closed.set()
 
 if __name__=='__main__':unittest.main()

@@ -904,8 +904,7 @@ def rewrite_compact_media(body, source, session, child, deadline=None):
     return builder.finish(rewritten)
 
 
-def resolve_video(video_id, timeout=40):
-    script = Path(__file__).with_name("resolve.py")
+def extractor_environment():
     safe_environment = {
         key: value for key, value in os.environ.items()
         if key.upper() in {
@@ -915,11 +914,16 @@ def resolve_video(video_id, timeout=40):
         }
     }
     safe_environment["YTDLP_NO_PLUGINS"] = "1"
+    return safe_environment
+
+
+def resolve_video(video_id, timeout=40):
+    script = Path(__file__).with_name("resolve.py")
     try:
         result = subprocess.run(
             [sys.executable, "-I", str(script), video_id],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(40, timeout),
-            env=safe_environment, check=False,
+            env=extractor_environment(), check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode or len(result.stdout) > 40000:
