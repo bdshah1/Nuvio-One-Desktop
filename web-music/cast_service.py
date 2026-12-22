@@ -27,6 +27,8 @@ MAX_PREPARE_BODY = 512 * 1024
 FIRST_USE = 120
 IDLE_SECONDS = 300
 LOCAL_IDLE_SECONDS = 1800
+RECEIVER_STARTUP_SECONDS = 25
+NETWORK_STARTUP_SECONDS = 60
 MAX_SECONDS = 8 * 3600
 MAX_MUSIC_SECONDS = 48 * 3600
 CLIENT_EVENTS = frozenset(("system_enabled", "system_disabled", "system_audio_paused", "system_audio_playing",
@@ -142,6 +144,7 @@ class Session:
     kind: str = "unknown"
     last_logged_state: tuple | None = None
     last_client_events: dict = field(default_factory=dict)
+    external_requests: set = field(default_factory=set)
     file_waiting: bool = False
     failed_file_bases: set = field(default_factory=set)
     native_window_start: int = 0
@@ -156,6 +159,12 @@ class Session:
         now = time.monotonic()
         idle = LOCAL_IDLE_SECONDS if self.source.file else IDLE_SECONDS
         return self.closed or now - self.created > self.max_lifetime or now - self.touched > (idle if self.started else FIRST_USE)
+
+    @property
+    def startup_seconds(self):
+        # Relay video and online Music may need an upstream request or encoder
+        # window before the receiver can fetch its first playable segment.
+        return NETWORK_STARTUP_SECONDS if not self.source.native_items and self.kind in ("relay", "onetube", "music") else RECEIVER_STARTUP_SECONDS
 
 
 class Controller:
@@ -368,7 +377,7 @@ class Controller:
             try:
                 session.last_position = position
                 self.load(session, position, autoplay)
-                self.record(session, "started")
+                self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
                 self.record(session, "start_failed", reason="cast_load_failed")
                 self.release(session)
@@ -573,7 +582,8 @@ class Controller:
             self.record(session, "receiver_state", state=state, position=round(position, 1), waitingForDevice=waiting,
                         receiverPlayerState=player_state if player_state in ("IDLE", "PLAYING", "PAUSED", "BUFFERING") else None,
                         idleReason=idle_reason if idle_reason in ("ERROR", "FINISHED", "CANCELLED", "INTERRUPTED") else None,
-                        ownedMedia=bool(media_status and media_status.content_id == session.url))
+                        ownedMedia=bool(media_status and media_status.content_id == session.url),
+                        startupElapsed=round(time.monotonic()-session.started_at, 1) if session.started and not session.loaded else None)
         result = {"state": state, "position": position, "duration": session.last_duration,
                   "queueOffset": session.queue_offset}
         if session.source.native_items:
@@ -605,15 +615,16 @@ class Controller:
                     return self.snapshot(session, "finished", session.last_duration)
                 if self.can_resume_file(session,m):
                     return self.snapshot(session,"paused",session.last_position)
-                recent = time.monotonic() - max(session.native_last_active, session.started_at) < 25
+                recent = time.monotonic() - max(session.native_last_active, session.started_at) < RECEIVER_STARTUP_SECONDS
                 state = "loading" if recent and (not m or not m.content_id or m.content_id == session.url) else "disconnected"
                 return self.snapshot(session, state, session.last_position)
             if session.advancing:
                 return self.snapshot(session, "loading", session.last_position)
+            startup_pending = not session.loaded and time.monotonic() - session.started_at < session.startup_seconds
             m = session.cast.media_controller.status if session.cast else None
             if not m or m.content_id != session.url:
                 if self.can_resume_file(session,m):return self.snapshot(session,"paused",session.last_position)
-                state = "loading" if not session.started or (not session.loaded and time.monotonic() - session.started_at < 25) else "disconnected"
+                state = "loading" if not session.started or startup_pending else "disconnected"
                 if session.loaded and m and not m.content_id and m.player_state == "IDLE" and m.idle_reason == "FINISHED":
                     state = "finished"
                 if state == "finished" and self.advance(session):
@@ -624,10 +635,12 @@ class Controller:
             position = m.adjusted_current_time or 0
             duration = m.duration or 0
             state = {"PLAYING": "playing", "BUFFERING": "loading", "PAUSED": "paused", "IDLE": "finished" if m.idle_reason == "FINISHED" else "disconnected"}.get(m.player_state, "loading")
-            # The default receiver briefly reports the newly assigned URL as
-            # IDLE without a reason before its first HTTP request.
-            if m.player_state == "IDLE" and not session.loaded and not m.idle_reason and time.monotonic() - session.started_at < 25:
+            # An assigned URL can stay IDLE without a reason while the receiver
+            # waits for its first HTTP response and the relay prepares media.
+            if m.player_state == "IDLE" and not m.idle_reason and startup_pending:
                 state = "loading"
+            if state == "loading" and not session.loaded and session.startup_seconds == NETWORK_STARTUP_SECONDS and not startup_pending:
+                state = "disconnected"
             if state == "disconnected" and self.retry_format(session, m):
                 return self.snapshot(session, "loading", session.last_position)
             if state in ("loading","disconnected") and self.can_resume_file(session,m):
@@ -754,6 +767,10 @@ class Controller:
             for session in self.sessions.values():
                 if not session.expired() and session.source.external and path.startswith(session.source.external.rsplit("/", 1)[0] + "/"):
                     session.touched = time.monotonic()
+                    resource = "manifest" if path == session.source.external else "playlist" if path.endswith(".m3u8") else "media"
+                    if resource not in session.external_requests:
+                        session.external_requests.add(resource)
+                        self.record(session, "external_grant_authorized", resource=resource)
                     return
         raise fault(403, "cast_access_denied")
 

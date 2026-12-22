@@ -227,6 +227,9 @@ class CastTests(unittest.TestCase):
         data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture", "source": {"kind": "relay"}}, {})
         session = self.controller.owned(data["id"], OWNER)
         self.controller.authorize_external("/iptv/cast/access/id/secret/part.ts")
+        self.controller.authorize_external("/iptv/cast/access/id/secret/index.m3u8")
+        self.controller.authorize_external("/iptv/cast/access/id/secret/variant.m3u8")
+        self.assertEqual(session.external_requests, {"manifest", "playlist", "media"})
         headers = {"X-Forwarded-Uri": "/iptv/cast/access/id/secret/part.ts"}
         self.assertEqual(self.request("GET", "/cast/internal/authorize", **headers)[0], 200)
         self.assertEqual(self.request("OPTIONS", "/cast/internal/authorize", **headers)[0], 204)
@@ -362,6 +365,52 @@ class CastTests(unittest.TestCase):
         self.assertTrue(session.started)
         self.devices.media.play_media.assert_called_once()
         self.assertEqual(self.devices.media.play_media.call_args.args[:2], (session.url, MIME_HLS))
+
+    def test_network_sources_allow_sixty_seconds_to_start(self):
+        for kind in ("relay", "onetube", "music"):
+            with self.subTest(kind=kind):
+                prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Remote media",
+                    "source": {"kind": kind, "id": "fixture"}}, {})
+                session = self.controller.owned(prepared["id"], OWNER)
+                self.controller.start(session, 0, True)
+                session.started_at = time.monotonic() - 30
+                self.devices.media.status.content_id = None
+                self.devices.media.status.player_state = "IDLE"
+                self.assertEqual(self.controller.status(session)["state"], "loading")
+                self.devices.media.status.content_id = session.url
+                self.assertEqual(self.controller.status(session)["state"], "loading")
+                session.started_at = time.monotonic() - 59
+                self.devices.media.status.player_state = "BUFFERING"
+                self.assertEqual(self.controller.status(session)["state"], "loading")
+                session.started_at = time.monotonic() - 61
+                self.assertEqual(self.controller.status(session)["state"], "disconnected")
+                self.devices.media.status.player_state = "IDLE"
+                self.assertEqual(self.controller.status(session)["state"], "disconnected")
+                self.devices.media.status.content_id = None
+                self.assertEqual(self.controller.status(session)["state"], "disconnected")
+                self.controller.release(session)
+
+    def test_network_startup_does_not_delay_confirmed_playback_or_explicit_error(self):
+        prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie",
+            "source": {"kind": "relay", "id": "fixture"}}, {})
+        session = self.controller.owned(prepared["id"], OWNER)
+        self.controller.start(session, 0, True)
+        self.devices.media.status.content_id = session.url
+        self.devices.media.status.player_state = "IDLE"
+        self.devices.media.status.idle_reason = "ERROR"
+        self.assertEqual(self.controller.status(session)["state"], "disconnected")
+        self.devices.media.status.player_state = "PLAYING"
+        self.devices.media.status.idle_reason = None
+        self.assertEqual(self.controller.status(session)["state"], "playing")
+        self.devices.media.status.player_state = "IDLE"
+        self.assertEqual(self.controller.status(session)["state"], "disconnected")
+
+    def test_device_file_keeps_existing_startup_window(self):
+        session, _ = self.local()
+        self.controller.start(session, 0, True)
+        self.devices.media.status.content_id = None
+        session.started_at = time.monotonic() - 26
+        self.assertEqual(self.controller.status(session)["state"], "disconnected")
 
     def test_fresh_default_receiver_status_protects_active_playback(self):
         self.devices.receiver.is_idle = False
