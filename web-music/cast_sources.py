@@ -101,7 +101,15 @@ class OnlineMusicQueue:
         if not match or any(part in ("",".","..") for part in match.group(2).split("/")):raise fault(404,"not_found")
         index=int(match.group(1));source=self.get(index)
         entry=source.entry if match.group(2)=="index.m3u8" else match.group(2)
-        return source.read(entry,range_header,prefix+f"track{index:04d}/")
+        track_prefix=prefix+f"track{index:04d}/"
+        try:return source.read(entry,range_header,track_prefix)
+        except media.ServiceError:
+            if not source.available or source.available():raise
+            # The provider may have expired since the cache lookup. Only
+            # reopen the same track, using the original verified owner.
+            refreshed=self.get(index)
+            entry=refreshed.entry if match.group(2)=="index.m3u8" else match.group(2)
+            return refreshed.read(entry,range_header,track_prefix)
 
     def activate(self,index,remaining):
         with self.lock:

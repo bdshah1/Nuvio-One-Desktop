@@ -177,11 +177,32 @@ class CastTests(unittest.TestCase):
         self.assertEqual(messages[-1]["type"],"QUEUE_INSERT")
         self.assertEqual(self.controller.append_music(session,{"queue":[third],"expectedLength":2}),{"queueLength":3})
         self.assertEqual(len(messages),2)
+        fourth={"video":"defghijklmn","title":"Fourth","artist":"Artist","duration":63}
+        with patch.object(self.controller,"send_queue_message",side_effect=ServiceError(504,"cast_queue_ack_timeout")):
+            self.assertEqual(self.controller.append_music(session,{"queue":[fourth],"expectedLength":3}),{"queueLength":4})
+            self.assertEqual(self.controller.append_music(session,{"queue":[fourth],"expectedLength":3}),{"queueLength":4})
+        self.assertEqual(session.uncertain_queue_length,3)
         self.devices.media.status.content_id=self.controller.base+session.prefix+online.entry(1)
         self.assertEqual(self.controller.status(session)["queueOffset"],1)
         self.assertTrue(self.controller.owns_media(session,self.controller.base+session.prefix+online.entry(2)))
+        self.devices.media.status.player_state="IDLE"
+        self.devices.media.status.idle_reason="ERROR"
+        self.assertEqual(self.controller.status(session)["state"],"loading")
+        self.controller.status(session)
+        self.devices.media.queue_next.assert_called_once()
         self.controller.stop(session)
         self.assertTrue(online.closed)
+
+    def test_expired_warmed_music_source_reopens_the_same_track(self):
+        track={"video":"abcdefghijk","title":"First"}
+        expired=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},available=lambda:False,release=Mock())
+        ready=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},read=Mock(return_value=Upstream(200,MIME_HLS,b"#EXTM3U")),release=Mock())
+        expired.next_music=Mock(return_value=ready)
+        queue=OnlineMusicQueue(track,[],expired)
+        self.assertEqual(queue.read("track0000/index.m3u8",None,"/fixture/").body,b"#EXTM3U")
+        expired.next_music.assert_called_once_with(track["video"],force_ts=True)
+        expired.release.assert_called_once()
+        queue.close();ready.release.assert_called_once()
 
     def test_online_queue_rejecting_native_commands_uses_sequential_playback(self):
         first=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},next_music=Mock())

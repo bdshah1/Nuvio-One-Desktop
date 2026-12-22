@@ -172,6 +172,8 @@ class Session:
     failed_file_bases: set = field(default_factory=set)
     native_window_start: int = 0
     preloaded_tracks: set = field(default_factory=set)
+    uncertain_queue_length: int | None = None
+    failed_queue_offset: int = -1
     receiver_app_session: str | None = None
     disconnect_pending: bool = False
     disconnect_retry_at: float = 0
@@ -478,7 +480,9 @@ class Controller:
         session.wants_playback = autoplay
 
     def sequential_music(self,session):
-        session.source=session.source.online_queue.sequential_fallback()
+        queue=session.source.online_queue
+        session.queue=[(item["video"],item["title"]) for item in queue.tracks[1:]]
+        session.source=queue.sequential_fallback()
         session.url=self.base+session.prefix+session.source.entry
         self.record(session,"receiver_queue_fallback")
 
@@ -528,9 +532,11 @@ class Controller:
     def send_queue_message(self,session,message):
         completed=threading.Event();accepted=[]
         def reply(ok,response):
-            accepted.append(ok);completed.set()
+            accepted.append((ok,response));completed.set()
         session.cast.media_controller.send_message(message,inc_session_id=True,callback_function=reply)
-        if not completed.wait(8) or not accepted[0]:raise fault(503,"cast_load_failed")
+        if not completed.wait(8):raise fault(504,"cast_queue_ack_timeout")
+        if not accepted[0][0]:raise fault(503,"cast_load_failed")
+        return accepted[0][1]
 
     def append_music(self,session,data):
         tracks=music_queue_items(data.get("queue"),40)
@@ -550,6 +556,13 @@ class Controller:
                 message={"type":"QUEUE_INSERT","mediaSessionId":status.media_session_id,"items":self.native_queue_items(session,count)}
                 if len(json.dumps(message).encode())>48*1024:raise fault(400,"invalid_cast_queue")
                 self.send_queue_message(session,message)
+            except media.ServiceError as error:
+                if error.code=="cast_queue_ack_timeout":
+                    # An unacknowledged insert may already be on the receiver.
+                    # Keep its URLs valid and do not send duplicate entries.
+                    session.uncertain_queue_length=count
+                    return {"queueLength":len(queue.tracks)}
+                queue.truncate(count);session.source.native_items=queue.items();raise
             except Exception:
                 queue.truncate(count);session.source.native_items=queue.items();raise
             return {"queueLength":len(queue.tracks)}
@@ -564,6 +577,8 @@ class Controller:
                     continue
                 changed_track = session.queue_offset != index
                 session.queue_offset = index
+                if session.uncertain_queue_length is not None and index>=session.uncertain_queue_length:
+                    session.uncertain_queue_length=None
                 session.title = item[1]
                 session.url = status.content_id
                 duration = status.duration or item[3]
@@ -734,11 +749,24 @@ class Controller:
                         return self.snapshot(session, state, session.last_position)
                 if m and m.player_state == "IDLE" and m.idle_reason == "FINISHED" and session.queue_offset == len(session.source.native_items)-1:
                     return self.snapshot(session, "finished", session.last_duration)
+                if (m and m.player_state=="IDLE" and m.idle_reason=="FINISHED" and session.uncertain_queue_length is not None
+                        and session.queue_offset+1>=session.uncertain_queue_length and time.monotonic()-session.native_last_active>=8):
+                    return self.snapshot(session,"finished",session.last_duration)
                 if self.can_resume_file(session,m):
                     return self.snapshot(session,"paused",session.last_position)
                 if (session.source.online_queue and session.queue_offset==0 and not session.loaded and m and m.idle_reason=="ERROR"
                         and self.owns_media(session,m.content_id)):
                     self.sequential_music(session);self.load(session,session.last_position,True)
+                    return self.snapshot(session,"loading",session.last_position)
+                if (session.source.online_queue and m and m.player_state=="IDLE" and m.idle_reason=="ERROR"
+                        and m.content_id==session.url and session.queue_offset<len(session.source.native_items)-1
+                        and session.failed_queue_offset!=session.queue_offset):
+                    # A catalog entry can become unavailable even after its
+                    # metadata was returned. Keep the station moving.
+                    session.failed_queue_offset=session.queue_offset
+                    session.native_last_active=time.monotonic()
+                    session.cast.media_controller.queue_next()
+                    self.record(session,"music_queue_skipped_unavailable")
                     return self.snapshot(session,"loading",session.last_position)
                 recent = time.monotonic() - max(session.native_last_active, session.started_at) < session.startup_seconds
                 state = "loading" if recent and (not m or not m.content_id or m.content_id == session.url) else "disconnected"
