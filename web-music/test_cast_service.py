@@ -63,6 +63,25 @@ class CastTests(unittest.TestCase):
                           "source": {"kind": "local", "size": size, "mime": "video/mp4"}}, {})
         return self.controller.owned(prepared["id"], OWNER), prepared["sender"]
 
+    def test_receiver_mute_and_volume_state(self):
+        session, _ = self.local()
+        self.controller.start(session, 0, True)
+        self.devices.media.status.content_id = session.url
+        self.devices.media.status.player_state = "PLAYING"
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.receiver.status.volume_level = 0.4
+        self.devices.receiver.status.volume_muted = False
+        status = self.controller.status(session)
+        self.assertEqual((status["volume"], status["muted"]), (0.4, False))
+        self.controller.command(session, "mute", True)
+        self.devices.receiver.set_volume_muted.assert_called_once_with(True)
+        self.devices.receiver.status.volume_muted = True
+        self.controller.command(session, "volume", 0.25)
+        self.devices.receiver.set_volume.assert_called_once_with(0.25)
+        self.devices.receiver.set_volume_muted.assert_called_with(False)
+        with self.assertRaises(ServiceError):
+            self.controller.command(session, "mute", 1)
+
     def test_http_control_and_owner(self):
         request = json.dumps({"profile": 1, "profileUuid": DEVICE}).encode()
         status, _, _ = self.request("POST", "/cast/web/devices", request, **{"Content-Type": "application/json"})

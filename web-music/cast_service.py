@@ -371,6 +371,9 @@ class Controller:
         volume = getattr(session.cast.status, "volume_level", None) if session.cast else None
         if type(volume) in (int, float) and math.isfinite(volume) and 0 <= volume <= 1:
             result["volume"] = volume
+        muted = getattr(session.cast.status, "volume_muted", None) if session.cast else None
+        if type(muted) is bool:
+            result["muted"] = muted
         return result
 
     def status(self, session, touch=True):
@@ -418,7 +421,12 @@ class Controller:
             if action == "play": m.play()
             elif action == "pause": m.pause()
             elif action == "seek" and not session.source.live and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 86400: m.seek(value)
-            elif action == "volume" and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1: session.cast.set_volume(value)
+            elif action == "volume" and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1:
+                session.cast.set_volume(value)
+                if value > 0 and getattr(session.cast.status, "volume_muted", False) is True:
+                    session.cast.set_volume_muted(False)
+            elif action == "mute" and type(value) is bool:
+                session.cast.set_volume_muted(value)
             else: raise fault(400, "invalid_cast_action")
             session.touched = time.monotonic()
 
@@ -493,7 +501,7 @@ class Handler(media.Handler):
         elif action == "stop": controller.release(session)
         elif action == "status":
             self.reply_json(200, controller.status(session));return
-        elif action in ("play", "pause", "seek", "volume"): controller.command(session, action, data.get("value"))
+        elif action in ("play", "pause", "seek", "volume", "mute"): controller.command(session, action, data.get("value"))
         else: raise fault(404, "not_found")
         self.reply_json(200, {"ok": True})
 
