@@ -440,6 +440,7 @@ class Controller:
             for index, item in enumerate(session.source.native_items):
                 if item[0] != entry:
                     continue
+                changed_track = session.queue_offset != index
                 session.queue_offset = index
                 session.title = item[1]
                 session.url = status.content_id
@@ -447,7 +448,9 @@ class Controller:
                 position = status.adjusted_current_time or 0
                 if type(duration) in (float, int) and math.isfinite(duration) and duration>0:
                     session.last_duration = duration
-                if type(position) in (float, int) and math.isfinite(position) and position>=0:
+                # A receiver can reset its position to zero when a failed
+                # request makes it idle. Keep the last observed playhead.
+                if (changed_track or status.player_state != "IDLE") and type(position) in (float, int) and math.isfinite(position) and position>=0:
                     session.last_position = position
                 if status.player_state in ("PLAYING", "PAUSED", "BUFFERING"):
                     session.loaded = session.loaded or status.player_state in ("PLAYING", "PAUSED")
@@ -532,7 +535,13 @@ class Controller:
         current = (state, session.queue_offset, waiting)
         if session.last_logged_state != current:
             session.last_logged_state = current
-            self.record(session, "receiver_state", state=state, position=round(position, 1), waitingForDevice=waiting)
+            media_status = session.cast.media_controller.status if session.cast else None
+            player_state = getattr(media_status, "player_state", None)
+            idle_reason = getattr(media_status, "idle_reason", None)
+            self.record(session, "receiver_state", state=state, position=round(position, 1), waitingForDevice=waiting,
+                        receiverPlayerState=player_state if player_state in ("IDLE", "PLAYING", "PAUSED", "BUFFERING") else None,
+                        idleReason=idle_reason if idle_reason in ("ERROR", "FINISHED", "CANCELLED", "INTERRUPTED") else None,
+                        ownedMedia=bool(media_status and media_status.content_id == session.url))
         result = {"state": state, "position": position, "duration": session.last_duration,
                   "queueOffset": session.queue_offset}
         if session.source.native_items:
@@ -602,15 +611,24 @@ class Controller:
             return self.snapshot(session, state, session.last_duration if state == "finished" else session.last_position)
 
     def can_resume_file(self, session, status):
-        if not session.source.file or not session.file_waiting or not session.cast:
+        if not session.source.file or not session.cast or not status:
             return False
         # An interrupted byte source can be retried only on the released or
         # still-owned receiver application. Never replace another user's app.
-        if status and status.content_id not in (None,"",session.url):
+        if status.content_id not in (None,"",session.url):
             return False
-        if status and status.idle_reason in ("CANCELLED","INTERRUPTED"):
+        if status.idle_reason in ("CANCELLED","INTERRUPTED"):
             return False
-        return bool(session.cast.is_idle or getattr(session.cast.status,"app_id",None)=="CC1AD845")
+        if not (session.cast.is_idle or getattr(session.cast.status,"app_id",None)=="CC1AD845"):
+            return False
+        # The receiver can abandon a range before the sender's HTTP timeout
+        # runs, or report ERROR after a retry clears the failed-range flag.
+        # Retain a recoverable device playlist when its own receiver fails.
+        if (session.source.native_items and session.loaded and status.player_state == "IDLE"
+                and (status.idle_reason == "ERROR" or (status.content_id == session.url
+                     and not status.idle_reason and time.monotonic() - max(session.native_last_active, session.started_at) >= 25))):
+            session.file_waiting = True
+        return session.file_waiting
 
     def resume_file(self, session):
         with session.lock:
@@ -636,7 +654,8 @@ class Controller:
         with session.lock:
             if session.source.native_items:
                 self.update_native_queue(session)
-            if action=="play" and session.file_waiting and session.source.file and session.cast and session.cast.media_controller.status.player_state!="PLAYING":
+            if (action == "play" and session.cast and session.cast.media_controller.status.player_state != "PLAYING"
+                    and self.can_resume_file(session, session.cast.media_controller.status)):
                 self.resume_file(session)
                 return
             if not session.cast or session.closed or session.cast.media_controller.status.content_id != session.url:
@@ -859,6 +878,8 @@ class Handler(media.Handler):
                 session.file_waiting=bool(session.failed_file_bases)
         except media.ServiceError as error:
             if error.code in ("cast_source_waiting","cast_source_busy"):
+                if base not in session.failed_file_bases:
+                    self.server.service.record(session, "device_range_wait", reason=error.code)
                 session.failed_file_bases.add(base)
                 session.file_waiting=True
             raise
@@ -874,6 +895,8 @@ class Handler(media.Handler):
                 source.prefetch(base+cursor)
         except media.ServiceError as error:
             if error.code in ("cast_source_waiting","cast_source_busy"):
+                if base not in session.failed_file_bases:
+                    self.server.service.record(session, "device_range_wait", reason=error.code)
                 session.failed_file_bases.add(base)
                 session.file_waiting=True
             self.close_connection = True

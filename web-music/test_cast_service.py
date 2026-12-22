@@ -146,7 +146,8 @@ class CastTests(unittest.TestCase):
         self.controller.status(session)
         self.devices.media.status.player_state="IDLE"
         self.devices.media.status.idle_reason="ERROR"
-        session.file_waiting=True
+        self.devices.media.status.adjusted_current_time=0
+        self.assertFalse(session.file_waiting)
         state=self.controller.status(session)
         self.assertTrue(state["waitingForDevice"])
         self.assertEqual((state["state"],state["position"],state["queueOffset"]),("paused",7,1))
@@ -158,6 +159,9 @@ class CastTests(unittest.TestCase):
         self.controller.command(session,"play",None)
         self.assertEqual(messages[-1]["currentTime"],7)
         self.assertTrue(messages[-1]["items"][0]["media"]["contentId"].endswith("track0002.m4a"))
+        self.devices.media.status.player_state="IDLE"
+        self.devices.media.status.idle_reason="CANCELLED"
+        self.assertFalse(self.controller.can_resume_file(session,self.devices.media.status))
 
     def test_http_control_and_owner(self):
         request = json.dumps({"profile": 1, "profileUuid": DEVICE}).encode()

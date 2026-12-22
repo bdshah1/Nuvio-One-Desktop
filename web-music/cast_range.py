@@ -15,7 +15,7 @@ from media_service import ServiceError
 CHUNK = 1024 * 1024
 CACHE_BYTES = 16 * CHUNK
 MAX_REQUESTS = 4
-LOOKAHEAD_BYTES = 4 * CHUNK
+LOOKAHEAD_BYTES = 8 * CHUNK
 RANGE = re.compile(r"bytes=(\d{0,12})-(\d{0,12})")
 
 
