@@ -20,6 +20,8 @@ def text(value, limit=220):
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 def names(value):
+    if isinstance(value, dict):
+        return text(value.get("name"))
     return text(", ".join(text(x.get("name")) for x in value[:8] if isinstance(x, dict))) if isinstance(value, list) else text(value)
 
 def artwork_url(value):
@@ -125,6 +127,64 @@ class Catalog:
         if not isinstance(items,list): return {"title":title,"items":[]}
         return {"title":text(title,120),"items":[card for x in items[:100] if (card:=self.card(x,kind)) is not None]}
 
+    def bollywood(self, client):
+        from ytmusicapi.exceptions import YTMusicError
+        from ytmusicapi.parsers.browsing import parse_mixed_content
+        from ytmusicapi.parsers.explore import CAROUSEL_TITLE, SECTION_LIST, SINGLE_COLUMN_TAB, nav
+
+        # The genre includes regional music and community playlists. Only use
+        # the official featured editorial collections for this Bollywood page.
+        params=next((item["params"] for items in client.get_mood_categories().values()
+                     for item in items if item["title"]=="Bollywood & Indian"), None)
+        if not params:
+            raise upstream_error("catalog_unavailable")
+        raw=client._send_request("browse", {"browseId":"FEmusic_moods_and_genres_category", "params":params})
+        sections=nav(raw, SINGLE_COLUMN_TAB+SECTION_LIST)
+        featured=[section for section in sections if nav(section.get("musicCarouselShelfRenderer", {}),
+                  [*CAROUSEL_TITLE, "text"], True)=="Featured playlists"]
+        cards=[card for row in parse_mixed_content(featured)
+               for card in self.shelf(row.get("title"), row.get("contents"), "playlist")["items"]
+               if card["kind"]=="playlist" and card["id"].removeprefix("VL").startswith("RDCLAK")]
+        if not cards:
+            raise upstream_error("catalog_unavailable")
+
+        def title_key(title):
+            return re.sub(r"[^a-z0-9]+", "", title.casefold())
+
+        editorial={title_key(card["title"]):card for card in cards}
+        def collections(titles):
+            return [editorial[key] for title in titles if (key:=title_key(title)) in editorial]
+
+        trending=collections(("Bollywood Hitlist", "New Music Hindi", "Bollywood Essentials"))
+        classics=collections(("Bollywood Retro Essentials", "70s Bollywood", "80s Bollywood", "90s Bollywood"))
+        moods=collections(("Bollywood Party", "Bollywood Dance Hitlist", "Bollywood Romance Hitlist",
+                           "Bollywood Romantic Moments", "90s Bollywood Romance", "Bollywood Retro Romance",
+                           "90s Bollywood Dance", "Bollywood Heartbreak", "Bollywood Sufi Essentials",
+                           "Feelin' Good: Bollywood", "Bollywood Lo-Fi"))
+
+        # Fill the early and 2000s eras missing from the native genre with
+        # verified label playlists, plus the broader Hindi weekly chart.
+        for destination, playlist_id, publisher in (
+            (trending, "PL4fGSI1pDJn5RgLW0Sb_zECecWdH_4zOX", "YouTube Charts"),
+            (classics, "PL4OqLl4qvLkdQTiKk4Pgd06L7691ca69Y", "Shemaroo Filmi Gaane"),
+            (classics, "PL4OqLl4qvLkfnppFj1GAqmKEVh-1aHWyo", "Shemaroo Filmi Gaane"),
+            (classics, "PLcVfz1-_0rj8eivW9paKkZRbtnosWpgPZ", "YRF"),
+        ):
+            try:
+                playlist=client.get_playlist(playlist_id, limit=1)
+                card=self.card({**playlist, "playlistId":playlist_id, "author":publisher}, "playlist")
+                if card:
+                    destination.append(card)
+            except (ServiceError, OSError, YTMusicError, KeyError, IndexError, ValueError):
+                # An unavailable supplemental collection should not hide the genre.
+                continue
+
+        rows=[{"title":title,"items":items} for title,items in (
+            ("New & Trending",trending),("Classics",classics),("Moods",moods)) if items]
+        if not rows:
+            raise upstream_error("catalog_unavailable")
+        return {"rows":rows}
+
     def page(self,data):
         action=data.get("action")
         if action=="local": return {"rows":[{"title":"Your music","items":self.local_tracks()}]}
@@ -151,6 +211,8 @@ class Catalog:
                 releases=client.get_explore().get("new_releases",[])
                 rows=[self.shelf("New releases",releases,"album")]
             return {"rows":rows}
+        if action=="bollywood":
+            return self.bollywood(client)
         if action=="explore":
             result=client.get_explore()
             rows=[self.shelf("New releases",result.get("new_releases"),"album")]
