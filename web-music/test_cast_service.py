@@ -871,6 +871,29 @@ class CastTests(unittest.TestCase):
         source.release()
         playback.close.assert_called_once_with(relay_id,video,OWNER)
 
+    def test_voice_radio_owned_queue_and_sequential_fallback_release_grant(self):
+        from media_service import PREFIX
+        relay_id,video="b"*32,"abcdefghijk"
+        entry,child="c"*32+".m3u8","d"*32+".ts"
+        relay=SimpleNamespace(key=relay_id,owner=OWNER,video_id=video,profile=1,cookie="relay-cookie",get_master=lambda:b"master",duration_ms=5000)
+        prefix=f"{PREFIX}/session/{relay_id}/"
+        packed=b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf1"+b"fixture"
+        for finite in (True,False):
+            with self.subTest(finite=finite):
+                manifest=f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n".encode()
+                if finite:manifest+=b"#EXT-X-ENDLIST\n"
+                playback=SimpleNamespace(lock=threading.RLock(),prune=Mock(),clock=lambda:0,sessions={relay_id:relay},
+                                         open=Mock(return_value=({},relay)),close=Mock(),media=Mock())
+                playback.media.side_effect=lambda sid,name,cookie,range_header: Upstream(200,MIME_HLS,manifest) if name==entry else Upstream(200,"video/mp2t",packed)
+                source_for=factory(SimpleNamespace(playback=playback,download=SimpleNamespace(ffmpeg="ffmpeg")),lambda *_:(480,"variant",prefix+entry))
+                descriptor={"kind":"music","id":"a"*32,"profile":1,"video":video,"queue":[],"radio":{"current":{"video":video,"title":"First"}}}
+                source=source_for(OWNER,descriptor,{},voice=True,deadline=123.0)
+                playback.open.assert_called_once_with(video,OWNER,profile=1,deadline=123.0)
+                self.assertEqual(bool(source.online_queue),finite)
+                self.assertIsNotNone(source.next_music)
+                source.release()
+                playback.close.assert_called_once_with(relay_id,video,OWNER)
+
     def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})
         session=self.controller.owned(prepared["id"],OWNER)

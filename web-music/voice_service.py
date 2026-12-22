@@ -251,7 +251,13 @@ class Voice:
                 if preset.radio_seeds:
                     if not self.controller.radio_tracks:
                         raise fail(503, "radio_no_tracks")
-                    station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
+                    try:
+                        station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
+                    except media.ServiceError as error:
+                        if error.code not in ("catalog_busy", "catalog_unavailable") or time.monotonic()+75 >= deadline:
+                            raise
+                        self.wait(1)
+                        station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
                     if not station_tracks:
                         raise fail(422, "radio_no_tracks")
                 def prepare_source(owner, description, headers):
