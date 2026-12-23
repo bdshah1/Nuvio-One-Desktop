@@ -57,15 +57,14 @@ object AccountBrowseProjection {
         val tabs = response.getTabs().orEmpty()
         val all = tabs.firstOrNull { it.getBrowseId() == "FEsubscriptions" } ?: tabs.firstOrNull()
         val shelves = all?.getTVListRenderer()?.contents.orEmpty().filterNotNull()
-        val hasRows = shelves.any { it.getItems()?.size == 3 }
         val options = MediaGroupOptions.forAccount(MediaGroup.TYPE_SUBSCRIPTIONS)
         fun items(shelf: com.liskovsoft.youtubeapi.browse.v2.gen.Shelf): List<MediaItem> =
             ShelfSectionMediaGroup(shelf, options).mediaItems.orEmpty().filterNotNull()
-        val relevantShelf = if (hasRows) shelves.firstOrNull {
-            !it.containsShorts() && !it.getItems().isNullOrEmpty() && it.getItems()?.size != 3
-        } else null
+        val relevantShelf = shelves.firstOrNull {
+            !it.containsShorts() && !it.getItems().isNullOrEmpty() && it.getTitle()?.trim()?.equals("Most relevant", ignoreCase = true) == true
+        }
         val shortsShelf = shelves.firstOrNull { it.containsShorts() && !it.getItems().isNullOrEmpty() }
-        val latest = if (hasRows) shelves.filter { !it.containsShorts() && it.getItems()?.size == 3 }.flatMap(::items)
+        val latest = if (shelves.isNotEmpty()) shelves.filter { !it.containsShorts() && it !== relevantShelf }.flatMap(::items)
                      else initial(body, MediaGroup.TYPE_SUBSCRIPTIONS).groups.flatMap { it.mediaItems.orEmpty().filterNotNull() }
         val channelItems = tabs.mapNotNull { tab ->
             val id = tab.getBrowseId()?.takeIf { it.matches(Regex("UC[A-Za-z0-9_-]{22}")) } ?: return@mapNotNull null

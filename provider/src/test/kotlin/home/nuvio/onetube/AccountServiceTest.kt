@@ -212,6 +212,11 @@ class AccountServiceTest {
         }.status)
     }
 
+    @Test fun malformedOptionalProjectionDoesNotInvalidateLegacyPage() {
+        assertNull(optionalSubscriptionSections { throw IllegalArgumentException("unsupported renderer") })
+        assertNull(optionalSubscriptionSections { throw EngineException(502, "channel_list_too_large") })
+    }
+
     @Test fun richSubscriptionsAreAdditiveAndClassifyOnlyExplicitShelves() {
         connect(owner, identity.id)
         transport.richSubscriptions = true
@@ -221,7 +226,7 @@ class AccountServiceTest {
         val rich = assertNotNull(enhanced.sections)
         assertTrue(enhanced.rows.isEmpty())
         assertEquals(listOf("11111111111", "22222222222"), rich.relevant.map { it.videoId })
-        assertEquals(listOf("33333333333", "44444444444", "55555555555"), rich.latest.map { it.videoId })
+        assertEquals(listOf("33333333333", "44444444444", "55555555555", "77777777777", "88888888888"), rich.latest.map { it.videoId })
         assertEquals(listOf("66666666666"), rich.shorts.map { it.videoId })
         assertTrue(rich.shorts.single().isShorts)
         assertEquals(legacy.items, enhanced.items)
@@ -527,10 +532,11 @@ class AccountServiceTest {
             if (browseId == "FEhistory") return wrap("""{"gridRenderer":{"items":[${video("44444444444")},${video("55555555555")}]}}""")
             if (browseId == "FEsubscriptions" && richSubscriptions) {
                 fun channel(index: Int) = """{"tabRenderer":{"title":"Channel $index","endpoint":{"browseEndpoint":{"browseId":"UC${index.toString().padStart(22,'0')}"}}}}"""
-                val relevant = """{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[${video("11111111111")},${video("22222222222")}]}}}}"""
+                val relevant = """{"shelfRenderer":{"title":{"simpleText":"Most relevant"},"content":{"horizontalListRenderer":{"items":[${video("11111111111")},${video("22222222222")}]}}}}"""
                 val latest = """{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[${video("33333333333")},${video("44444444444")},${video("55555555555")}]}}}}"""
+                val trailing = """{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[${video("77777777777")},${video("88888888888")}]}}}}"""
                 val shorts = """{"shelfRenderer":{"tvhtml5ShelfRendererType":"TVHTML5_SHELF_RENDERER_TYPE_SHORTS","content":{"horizontalListRenderer":{"items":[${video("66666666666")}]}}}}"""
-                val all = """{"tabRenderer":{"endpoint":{"browseEndpoint":{"browseId":"FEsubscriptions"}},"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[$relevant,$latest,$shorts]}}}}}}"""
+                val all = """{"tabRenderer":{"endpoint":{"browseEndpoint":{"browseId":"FEsubscriptions"}},"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[$relevant,$latest,$trailing,$shorts]}}}}}}"""
                 return JsonParser.parseString("""{"contents":{"tvBrowseRenderer":{"content":{"tvSecondaryNavRenderer":{"sections":[{"tvSecondaryNavSectionRenderer":{"tabs":[$all,${channel(1)},${channel(1)},${channel(2)}]}}]}}}}}""").asJsonObject
             }
             if (browseId == "FEsubscriptions" && channelCount > 0) {

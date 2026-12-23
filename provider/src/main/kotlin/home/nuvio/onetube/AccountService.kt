@@ -508,12 +508,12 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             if (action == "subscriptions" && args.has("sections")) {
                 val requested = args.get("sections")
                 if (!requested.isJsonPrimitive || !requested.asJsonPrimitive.isBoolean) throw EngineException(400, "invalid_request")
-                if (requested.asBoolean) {
+                if (requested.asBoolean) sections = optionalSubscriptionSections {
                     val rich = AccountBrowseProjection.subscriptions(result)
                     fun cards(items: List<MediaItem>) = items.mapNotNull(::toAccountCard).distinctBy(::cardKey)
                     val channels = cards(rich.channels).filter { it.kind == "CHANNEL" }
                     if (channels.size > 5000) throw EngineException(502, "channel_list_too_large")
-                    sections = SubscriptionSections(cards(rich.relevant).take(40), cards(rich.latest).take(100),
+                    SubscriptionSections(cards(rich.relevant).take(40), cards(rich.latest).take(100),
                         cards(rich.shorts).filter { it.kind == "VIDEO" }.map { it.copy(isShorts = true) }.take(40),
                         cards(rich.topChannels).filter { it.kind == "CHANNEL" }.take(40),
                         channelPage(grant, channels.sortedBy { it.title.lowercase() }))
@@ -615,3 +615,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             safeAccountThumbnail(item.cardImageUrl), item.badgeText?.take(100), item.isLive, item.isShorts, item.isUpcoming)
     }
 }
+
+/** Optional enhanced projection must never make a valid legacy response fail. */
+internal fun optionalSubscriptionSections(build: () -> SubscriptionSections): SubscriptionSections? =
+    try { build() } catch (_: Exception) { null }
