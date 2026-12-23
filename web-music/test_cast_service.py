@@ -259,6 +259,19 @@ class CastTests(unittest.TestCase):
                           "source": {"kind": "local", "size": size, "mime": "video/mp4"}}, {})
         return self.controller.owned(prepared["id"], OWNER), prepared["sender"]
 
+    def test_same_shared_list_can_prepare_in_separate_rooms(self):
+        second_device = "00000000-0000-4000-8000-000000000002"
+        self.devices.list = lambda: [{"id": DEVICE, "name": "Room one", "kind": "audio"},
+                                     {"id": second_device, "name": "Room two", "kind": "audio"}]
+        self.controller.source_for = lambda *_: Source("audio/mp4", entry="track0001.m4a",
+            native_items=(("track0001.m4a", "Shared song", "Artist", 180),))
+        descriptor = {"kind": "music-shared", "id": "00000000-0000-4000-8000-000000000003"}
+        first = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Shared", "source": descriptor}, {})
+        second = self.controller.prepare(OWNER, {"device": second_device, "title": "Shared", "source": descriptor}, {})
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertNotEqual(self.controller.owned(first["id"], OWNER).url,
+                            self.controller.owned(second["id"], OWNER).url)
+
     def test_receiver_mute_and_volume_state(self):
         session, _ = self.local()
         self.controller.start(session, 0, True)

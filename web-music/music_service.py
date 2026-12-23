@@ -23,7 +23,7 @@ import uuid
 import media_service as media
 from catalog import Artwork, Catalog, text
 from retained_music import MusicRetention
-from playlist_library import PlaylistLibrary, MAX_REQUEST
+from playlist_library import PlaylistLibrary, WorkerAuthority, MAX_REQUEST
 
 PREFIX = "/music/web"
 PLAY_PREFIX = PREFIX + "/play"
@@ -117,6 +117,8 @@ class Job:
     cookie_until: float = 0
     cancelled: threading.Event = field(default_factory=threading.Event)
     readers: int = 0
+    playlist_id: str | None = None
+    shared_audio: object | None = None
 
     @property
     def filename(self): return "audio.m4a" if self.kind=="music" else "video.mp4"
@@ -154,19 +156,22 @@ class DownloadService:
             if job.cancelled.is_set() and job.state!="preparing" and not job.readers:
                 self.jobs.pop(job.id,None);shutil.rmtree(job.directory,ignore_errors=True)
 
-    def start(self,owner,data):
+    def start(self,owner,data,shared_audio=None):
         provider,source_id,kind,quality,purpose,request_id=(data.get(k) for k in ("provider","id","kind","quality","purpose","requestId"))
         try: request_id=str(uuid.UUID(request_id))
         except (ValueError,TypeError,AttributeError): raise fault(400,"invalid_request") from None
-        if (provider not in ("youtube","local") or not isinstance(source_id,str) or
-            not (media.VIDEO_ID.fullmatch(source_id) if provider=="youtube" else JOB_ID.fullmatch(source_id)) or
-            kind not in ("music","onetube") or quality not in (QUALITIES if kind=="music" else VIDEO_QUALITIES) or purpose not in ("play","download") or (purpose=="play" and (kind!="music" or provider!="local"))):
+        playlist_id = data.get("playlistId") if provider == "shared" else None
+        shared = provider == "shared" and shared_audio is not None and kind == "music"
+        if (provider not in ("youtube","local","shared") or not isinstance(source_id,str) or
+            not (media.VIDEO_ID.fullmatch(source_id) if provider=="youtube" else media.canonical_uuid(source_id) if shared else JOB_ID.fullmatch(source_id)) or
+            (provider == "shared" and (not shared or not media.canonical_uuid(playlist_id))) or
+            kind not in ("music","onetube") or quality not in (QUALITIES if kind=="music" else VIDEO_QUALITIES) or purpose not in ("play","download") or (purpose=="play" and (kind!="music" or provider not in ("local","shared")))):
             raise fault(400,"invalid_media_request")
         with self.lock:
             self.prune()
             for job in self.jobs.values():
                 if job.owner==owner and job.request_id==request_id and not job.cancelled.is_set():
-                    if (job.provider,job.source_id,job.kind,job.quality,job.purpose)!=(provider,source_id,kind,quality,purpose): raise fault(409,"request_changed")
+                    if (job.provider,job.source_id,job.kind,job.quality,job.purpose,job.playlist_id)!=(provider,source_id,kind,quality,purpose,playlist_id): raise fault(409,"request_changed")
                     if job.state=="failed" and job.retryable:
                         job.cancelled.set();self.prune();break
                     return job
@@ -177,6 +182,7 @@ class DownloadService:
                 raise fault(429,"relay_busy")
             try:
                 job=Job(owner,request_id,provider,source_id,kind,quality,purpose,self.root/"unused")
+                job.playlist_id, job.shared_audio = playlist_id, shared_audio
                 job.directory=self.root/("job-"+job.id);job.directory.mkdir();self.jobs[job.id]=job
                 threading.Thread(target=self.prepare,args=(job,),daemon=True).start();return job
             except Exception:
@@ -202,7 +208,7 @@ class DownloadService:
                 return receipt
             job=self.owned(owner,job_id)
             if finish and job.state!="ready":raise fault(409,"job_not_ready")
-            receipt=self.retention.retain(job) if finish else None
+            receipt=self.retention.retain(job) if finish and job.provider!="shared" else None
             job.cancelled.set();job.cookie_until=0;self.prune()
             return receipt
 
@@ -287,7 +293,26 @@ class DownloadService:
         staging=None
         try:
             expected=None
-            if job.provider=="local":
+            if job.provider=="shared":
+                backend,audio=job.shared_audio
+                # Copy exactly the authorized indexed recording from the
+                # storage server, using its static audio response. Offline
+                # files run through the same portable audio preparation path.
+                staging=job.directory/"source"
+                staging.mkdir()
+                source=staging/"indexed.m4a"
+                if shutil.disk_usage(self.root).free<audio.bytes+MAX_AUDIO+128*1024**2:
+                    raise fault(507,"insufficient_storage")
+                _,response,_,_,_,_=backend.open_audio(audio,None)
+                with response,source.open("wb") as output:
+                    remaining=audio.bytes
+                    while remaining:
+                        if job.cancelled.is_set():raise fault(409,"cancelled")
+                        chunk=response.read(min(65536,remaining))
+                        if not chunk:raise fault(503,"shared_audio_unavailable")
+                        output.write(chunk);remaining-=len(chunk)
+                sources=[source];expected=audio.duration
+            elif job.provider=="local":
                 source=self.library.files().get(job.source_id)
                 if source is None:raise fault(404,"source_unavailable")
                 sources=[source]
@@ -398,6 +423,41 @@ class MusicService:
         self.playback=media.MediaService()
         self.catalog_slots=threading.BoundedSemaphore(2);self.art_slots=threading.BoundedSemaphore(4)
         self.album_year_slot=threading.BoundedSemaphore(1)
+        self.shared=None
+        self.shared_worker=None
+        if os.environ.get("MUSIC_SHARED_ENABLED")=="1":
+            from shared_music import Emby, Ingest, Worker
+            self.shared=Emby.configured(os.environ)
+            key=Path(os.environ["MUSIC_PLAYLIST_API_KEY_FILE"]).read_text(encoding="ascii").strip()
+            token=Path(os.environ["MUSIC_PLAYLIST_WORKER_TOKEN_FILE"]).read_text(encoding="ascii").strip()
+            worker=Worker(self.shared,WorkerAuthority(key,token),Ingest(self.shared,self.download,self.local_accounts))
+            self.shared_worker=worker
+            threading.Thread(target=worker.run,daemon=True).start()
+
+    def refresh_shared(self,bearer,key,profile,profile_uuid,list_id):
+        if self.shared is None:
+            return
+        snapshot=self.playlists.snapshot(bearer,key,profile,profile_uuid,list_id)
+        if not snapshot.get("canReconcile"):
+            return
+        try:
+            members=self.shared.members(snapshot["backendId"])
+        except media.ServiceError:
+            # Preserve the last known list during a backend outage. The
+            # existing playback and mutation operations still verify scope.
+            return
+        entry_ids=[entry for entry,_ in members]
+        item_ids=[item for _,item in members]
+        if (entry_ids,item_ids)==(snapshot["expectedBackendEntryIds"],snapshot["expectedBackendItems"]) and snapshot.get("syncError")!="shared_backend_conflict":
+            return
+        try:
+            self.shared_worker.authority({"action":"reconcile","listId":list_id,"expectedRevision":snapshot["revision"],
+                "accountId":snapshot["accountId"],"profileUuid":snapshot["profileUuid"],"profile":snapshot["profile"],
+                "expectedBackendEntryIds":entry_ids,"expectedBackendItems":item_ids})
+        except media.ServiceError as error:
+            # A concurrent edit or newly claimed job owns the newer revision.
+            if error.status not in (409,503):
+                raise
 
     def radio_tracks(self,seeds,excluded):
         # Recommendations are the same public guest catalog as the Radio UI.
@@ -487,7 +547,14 @@ class Handler(media.Handler):
         if not self.path.startswith(PREFIX+"/download/") or action not in ("start","status","cancel","finish","retained-remove"):raise fault(404,"not_found")
         if action=="start":
             if data.get("provider")=="local" and owner[0] not in service.local_accounts:raise fault(403,"source_unavailable")
-            job=service.download.start(owner,data);self.reply_json(200,job.snapshot());return
+            if data.get("provider")=="shared":
+                if service.shared is None:raise fault(503,"shared_storage_unavailable")
+                row=service.playlists.resolve(self.headers.get("Authorization"),self.headers.get("apikey"),profile,profile_uuid,
+                                              media.canonical_uuid(data.get("playlistId")),media.canonical_uuid(data.get("id")))
+                audio=service.shared.resolved([row])[0]
+                job=service.download.start(owner,data,shared_audio=(service.shared,audio))
+            else:job=service.download.start(owner,data)
+            self.reply_json(200,job.snapshot());return
         if action=="status":
             job=service.download.status(owner,data.get("id"));cookie=None
             if job.state=="ready":

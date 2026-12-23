@@ -13,7 +13,7 @@ from pathlib import Path
 
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
-from voice_service import Authority, Voice, JOB_PATH, START_PATH, VOICE_PREFIX
+from voice_service import Authority, Voice, ALIASES_PATH, JOB_PATH, START_PATH, VOICE_PREFIX
 from ha_dlna import HomeAssistant, movie_playlist
 
 CONTROL = "/cast/web"
@@ -586,7 +586,9 @@ class Controller:
         radio=radio_station(descriptor.get("radio"),queue)
         if radio and (kind!="music" or not self.radio_tracks):
             raise fault(400,"invalid_radio_request")
-        source_key = (kind, identifier) if kind != "local" and isinstance(identifier, str) else None
+        # A server-owned shared list creates independent receiver grants. The
+        # same recording can safely start in multiple rooms simultaneously.
+        source_key = (kind, identifier) if kind not in ("local", "music-shared") and isinstance(identifier, str) else None
         with self.lock:
             if self.stopped.is_set():
                 raise fault(503, "cast_unavailable")
@@ -638,7 +640,12 @@ class Controller:
                 file.prefetch(0)
                 source = Source("audio/mp4",entry=native_items[0][0],file=file,file_entries=entries,native_items=tuple(native_items))
             else:
-                prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
+                if kind == "music":
+                    prepared_descriptor = {**descriptor, "title": title, "queue": queue}
+                elif kind == "music-shared":
+                    prepared_descriptor = {**descriptor, "profile": data.get("profile")}
+                else:
+                    prepared_descriptor = descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, takeover=takeover)
             if radio and not source.next_music:
@@ -1548,7 +1555,7 @@ class Handler(media.Handler):
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 raise fault(403, "cross_site_request")
             authorizations = self.headers.get_all("Authorization", [])
-            result = voice.submit(authorizations[0] if len(authorizations) == 1 else None, self.json_body(256))
+            result = voice.submit(authorizations[0] if len(authorizations) == 1 else None, self.json_body(512))
             self.reply_json(202, result)
             return
         if self.path.startswith(CONTROL + "/chunk/"):
@@ -1614,11 +1621,15 @@ class Handler(media.Handler):
         controller = self.server.service
         if self.path.startswith(VOICE_PREFIX):
             match = JOB_PATH.fullmatch(self.path)
-            if not self.server.voice or not match or self.command != "GET":
+            if not self.server.voice or (not match and self.path!=ALIASES_PATH) or self.command != "GET":
                 raise fault(404, "not_found")
             self.local_control()
             authorizations = self.headers.get_all("Authorization", [])
-            self.reply_json(200, self.server.voice.status(authorizations[0] if len(authorizations) == 1 else None, match.group(1)))
+            authorization=authorizations[0] if len(authorizations)==1 else None
+            if self.path==ALIASES_PATH:
+                self.reply_json(200,self.server.voice.aliases(authorization))
+            else:
+                self.reply_json(200,self.server.voice.status(authorization,match.group(1)))
             return
         if self.path.startswith(CONTROL + "/next/"):
             self.local_control()
