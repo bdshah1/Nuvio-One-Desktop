@@ -396,6 +396,7 @@ class MusicService:
         self.download=DownloadService(root,self.library,ffmpeg,ffprobe,retain_limit)
         self.playback=media.MediaService()
         self.catalog_slots=threading.BoundedSemaphore(2);self.art_slots=threading.BoundedSemaphore(4)
+        self.album_year_slot=threading.BoundedSemaphore(1)
 
     def radio_tracks(self,seeds,excluded):
         # Recommendations are the same public guest catalog as the Radio UI.
@@ -404,7 +405,7 @@ class MusicService:
         try:
             page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded})
             return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
-                     "duration":card.get("duration") or 0} for row in page["rows"] for card in row["items"]
+                     "duration":card.get("duration") or 0,**{key:card[key] for key in ("album","year") if card.get(key)}} for row in page["rows"] for card in row["items"]
                     if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]
         finally:self.catalog_slots.release()
 
@@ -452,12 +453,20 @@ class Handler(media.Handler):
             if not isinstance(key,str) or not JOB_ID.fullmatch(key) or not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video):raise fault(400,"invalid_session")
             service.playback.close(key,video,owner);self.reply_json(200,{"ok":True});return
         if self.path==PREFIX+"/catalog":
-            if not service.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
+            enrichment=data.get("action")=="album-years"
+            # A single optional background lookup can use at most one of the
+            # two existing catalog slots, leaving capacity for normal browsing
+            # and station generation. Audio playback has its own resolver.
+            if enrichment and not service.album_year_slot.acquire(False):raise fault(429,"catalog_busy")
             try:
-                try:page=catalog.page(data)
-                except OSError:raise media.upstream_error("catalog_unavailable") from None
-                self.reply_json(200,page)
-            finally:service.catalog_slots.release()
+                if not service.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
+                try:
+                    try:page=catalog.page(data)
+                    except OSError:raise media.upstream_error("catalog_unavailable") from None
+                    self.reply_json(200,page)
+                finally:service.catalog_slots.release()
+            finally:
+                if enrichment:service.album_year_slot.release()
             return
         if self.path==PREFIX+"/artwork-refs":
             urls=data.get("urls")

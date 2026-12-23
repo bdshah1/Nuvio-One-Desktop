@@ -1,5 +1,6 @@
 """Bounded guest music catalog. Provider URLs stay behind signed artwork references."""
 import base64
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -16,6 +17,9 @@ from media_service import ServiceError, VIDEO_ID, PinnedHttps, upstream_error
 ART_HOSTS = frozenset({"i.ytimg.com", "i9.ytimg.com", "yt3.ggpht.com", "lh3.googleusercontent.com", "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com", "yt3.googleusercontent.com", "i.scdn.co", "mosaic.scdn.co"})
 ID = re.compile(r"[A-Za-z0-9_-]{3,160}")
 MAX_CATALOG_RESPONSE = 8 * 1024 * 1024
+ALBUM_YEAR_CACHE_LIMIT = 512
+ALBUM_YEAR_CACHE_SECONDS = 86400
+ALBUM_YEAR_BATCH = 4
 
 def long_radio_track(track):
     # Prefer individual recordings in a radio rotation. Keep longer works
@@ -24,6 +28,16 @@ def long_radio_track(track):
 
 def text(value, limit=220):
     return value.strip()[:limit] if isinstance(value, str) else ""
+
+def release_year(value):
+    if type(value) is int:
+        value=str(value)
+    return value if isinstance(value,str) and re.fullmatch(r"[0-9]{4}",value) else None
+
+
+def album_id(value):
+    return bool(isinstance(value,str) and value.startswith("MPRE") and ID.fullmatch(value))
+
 
 def names(value):
     if isinstance(value, dict):
@@ -80,6 +94,8 @@ class Catalog:
         self.client_factory = client_factory or self.new_client
         self._bollywood_cache = None
         self._bollywood_lock = threading.Lock()
+        self._album_years = OrderedDict()
+        self._year_lock = threading.Lock()
 
     @staticmethod
     def new_client():
@@ -123,14 +139,34 @@ class Catalog:
                 parts=text(item.get("duration") or item.get("length"),20).split(":")
                 duration=sum(int(p)*60**i for i,p in enumerate(reversed(parts))) if 2<=len(parts)<=3 and all(p.isdecimal() and len(p)<4 for p in parts) else None
             album=item.get("album")
-            return {**result,"kind":"song","id":video_id,"duration":duration,"album":text(album.get("name")) if isinstance(album,dict) else text(album)}
+            track={**result,"kind":"song","id":video_id,"duration":duration,"album":text(album.get("name")) if isinstance(album,dict) else text(album)}
+            album_key=album.get("id") if isinstance(album,dict) else None
+            year=release_year(item.get("year"))
+            if album_id(album_key):
+                track["albumId"]=album_key
+                if year:
+                    self.remember_year(album_key,year)
+                else:
+                    _,year=self.cached_year(album_key)
+            if year:
+                track["year"]=year
+            return track
         browse=item.get("browseId") or item.get("playlistId")
         kind=item.get("resultType") or fallback
         if isinstance(browse,str) and ID.fullmatch(browse):
             if browse.startswith("MPRE"): kind="album"
             elif browse.startswith("UC"): kind="artist"
             elif kind not in ("album","artist"): kind="playlist"
-            return {**result,"id":browse,"kind":kind}
+            card={**result,"id":browse,"kind":kind}
+            if kind=="album":
+                year=release_year(item.get("year"))
+                if year and album_id(browse):
+                    self.remember_year(browse,year)
+                elif album_id(browse):
+                    _,year=self.cached_year(browse)
+                if year:
+                    card["year"]=year
+            return card
         return None
 
     def shelf(self,title,items,kind=None):
@@ -400,11 +436,52 @@ class Catalog:
             raise upstream_error("catalog_unavailable")
         return {"rows":rows}
 
+    def remember_year(self, key, year):
+        with self._year_lock:
+            expiry=time.monotonic()+(ALBUM_YEAR_CACHE_SECONDS if year else 600)
+            self._album_years[key]=(expiry,year)
+            self._album_years.move_to_end(key)
+            while len(self._album_years)>ALBUM_YEAR_CACHE_LIMIT:
+                self._album_years.popitem(last=False)
+
+    def cached_year(self, key):
+        with self._year_lock:
+            cached=self._album_years.get(key)
+            if cached and cached[0]>time.monotonic():
+                self._album_years.move_to_end(key)
+                return True,cached[1]
+            return False,None
+
+    def album_years(self, keys):
+        from ytmusicapi.exceptions import YTMusicError
+
+        if not isinstance(keys,list) or not 1<=len(keys)<=ALBUM_YEAR_BATCH or any(not album_id(key) for key in keys):
+            raise ServiceError(400,"invalid_music_albums")
+        years={}
+        client=None
+        for key in dict.fromkeys(keys):
+            found,year=self.cached_year(key)
+            if not found:
+                try:
+                    if client is None:
+                        client=self.client_factory()
+                    year=release_year(client.get_album(key).get("year"))
+                except (OSError,ServiceError):
+                    # Background enrichment yields on upstream failure.
+                    break
+                except (YTMusicError, KeyError, TypeError, IndexError, ValueError):
+                    continue
+                self.remember_year(key,year)
+            if year:
+                years[key]=year
+        return {"years":years}
+
     def page(self,data):
         action=data.get("action")
         if action=="local": return {"rows":[{"title":"Your music","items":self.local_tracks()}]}
         if action=="bollywood": return self.bollywood()
         if action=="radio": return self.radio(data)
+        if action=="album-years": return self.album_years(data.get("ids"))
         client=self.client_factory()
         if action=="search":
             query=text(data.get("query"),120)
@@ -441,7 +518,16 @@ class Catalog:
             if not isinstance(item_id,str) or not ID.fullmatch(item_id): raise ServiceError(400,"invalid_collection")
             if kind=="album" and item_id.startswith("MPRE"):
                 result=client.get_album(item_id)
-                return {"rows":[self.shelf(result.get("title","Album"),result.get("tracks"))]}
+                year=release_year(result.get("year"))
+                self.remember_year(item_id,year)
+                shelf=self.shelf(result.get("title","Album"),result.get("tracks"))
+                for track in shelf["items"]:
+                    if track["kind"]=="song":
+                        track["albumId"]=item_id
+                        track["album"]=track.get("album") or shelf["title"]
+                        if year:
+                            track["year"]=year
+                return {"rows":[shelf]}
             if kind=="playlist":
                 result=client.get_playlist(item_id.removeprefix("VL"),limit=100)
                 return {"rows":[self.shelf(result.get("title","Playlist"),result.get("tracks"))]}

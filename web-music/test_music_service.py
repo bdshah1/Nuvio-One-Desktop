@@ -59,6 +59,30 @@ class MusicTests(unittest.TestCase):
         self.assertIsNone(artwork.ref('https://127.0.0.1/image'))
         with self.assertRaises(ServiceError):artwork.get(song['artwork'].split('/')[-1]+'x')
 
+    def test_song_album_metadata_is_preserved_and_missing_years_are_cached(self):
+        client=Mock()
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        album="MPREb_soundtrack"
+        song={"videoId":"abcdefghijk","title":"Fixture song","artists":[{"name":"Fixture singer"}],
+              "album":{"name":"Fixture film (Original Motion Picture Soundtrack)","id":album},"duration_seconds":240}
+        direct=catalog.card({**song,"year":"1998"})
+        self.assertEqual((direct["album"],direct["albumId"],direct["year"]),(song["album"]["name"],album,"1998"))
+        self.assertEqual(catalog.card(song)["year"],"1998")
+        self.assertEqual(catalog.page({"action":"album-years","ids":[album,album]}),{"years":{album:"1998"}})
+        client.get_album.assert_not_called()
+        english="MPREb_english"
+        client.get_album.return_value={"title":"English album","year":"2015","tracks":[{**song,"album":"English album"}]}
+        self.assertEqual(catalog.page({"action":"album-years","ids":[english]}),{"years":{english:"2015"}})
+        self.assertEqual(catalog.page({"action":"album-years","ids":[english]}),{"years":{english:"2015"}})
+        client.get_album.assert_called_once_with(english)
+        client.get_album.reset_mock()
+        details=catalog.page({"action":"detail","kind":"album","id":english})
+        track=details["rows"][0]["items"][0]
+        self.assertEqual((track["album"],track["albumId"],track["year"]),("English album",english,"2015"))
+        client.get_album.assert_called_once_with(english)
+        for ids in ([],["https://example.test"],[english]*5):
+            with self.assertRaises(ServiceError):catalog.page({"action":"album-years","ids":ids})
+
     def test_radio_prompt_uses_native_watch_recommendations_and_excludes_repeats(self):
         def song(index,artist):
             return {"videoId":f"{index:011d}","title":f"Song {index}","artist":artist,"length":"3:15",

@@ -53,7 +53,15 @@ def music_queue_items(items, limit=MAX_QUEUE):
                 or type(item.get("duration",0)) not in (int,float) or not math.isfinite(item.get("duration",0))
                 or not 0<=item.get("duration",0)<=86400 for item in items)):
         raise fault(400,"invalid_cast_queue")
-    return [{"video":item["video"],"title":item["title"],"artist":item.get("artist",""),"duration":item.get("duration",0)} for item in items]
+    normalized=[]
+    for item in items:
+        track={"video":item["video"],"title":item["title"],"artist":item.get("artist",""),"duration":item.get("duration",0)}
+        if isinstance(item.get("album"),str) and item["album"].strip():
+            track["album"]=item["album"].strip()[:200]
+        if isinstance(item.get("year"),str) and re.fullmatch(r"[0-9]{4}",item["year"]):
+            track["year"]=item["year"]
+        normalized.append(track)
+    return normalized
 
 
 def private_host(value):

@@ -228,6 +228,14 @@ class PersistentCastTests(unittest.TestCase):
 
 
 class CastTests(unittest.TestCase):
+    def test_radio_queue_preserves_display_only_album_metadata(self):
+        from cast_service import music_queue_items
+        track={"video":"abcdefghijk","title":"Song","artist":"Artist","duration":180,"album":"Movie","year":"1998"}
+        self.assertEqual(music_queue_items([track]),[track])
+        self.assertNotIn("year",music_queue_items([{**track,"year":"unknown"}])[0])
+        self.assertNotIn("album",music_queue_items([{**track,"album":None}])[0])
+
+
     def setUp(self):
         self.devices = FakeDevices()
         self.controller = Controller("http://10.54.8.11:8103", self.devices, lambda *_: OWNER,
