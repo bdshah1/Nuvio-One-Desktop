@@ -2,5 +2,7 @@
 !Dockerfile
 !requirements.txt
 !resolve.py
+!chapters.py
+!storyboard.py
 !media_service.py
 !test_media_service.py

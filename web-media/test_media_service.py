@@ -6,6 +6,9 @@ import http.client
 import io
 import json
 import socket
+import subprocess
+import sys
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -1069,6 +1072,12 @@ class ResponseWriteTests(unittest.TestCase):
 
 
 class ChapterMetadataTest(unittest.TestCase):
+    def test_isolated_resolver_imports_bundled_modules(self):
+        script = Path(__file__).with_name("resolve.py")
+        source = "import runpy,sys,types; sys.modules['yt_dlp']=types.ModuleType('yt_dlp'); runpy.run_path(" + repr(str(script)) + ",run_name='resolver_fixture')"
+        completed = subprocess.run([sys.executable, "-I", "-c", source], capture_output=True, timeout=10)
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
+
     def test_bounded_valid_chapters_and_missing_metadata(self):
         raw = [{"start_time": 0, "title": " Intro "}, {"start_time": 50, "title": "Next"},
                {"start_time": 50, "title": "Duplicate"}, {"start_time": float("nan"), "title": "Bad"},
@@ -1129,7 +1138,10 @@ class StoryboardTests(unittest.TestCase):
             with self.assertRaises(ServiceError): service.sprite(session.key, index, cookie)
         grant = service.receiver_grant(session.key, VIDEO, OWNER)["url"]
         key, secret, _ = grant.removeprefix(PREFIX + "/receiver/").split("/", 2)
-        with self.assertRaises(ServiceError): service.receiver_media(key, secret, "sprite/0.jpg", None)
+        idle, used = session.receiver_idle, session.last_used
+        for child in ("sprite/0.jpg", "unknown.jpg"):
+            with self.assertRaises(ServiceError): service.receiver_media(key, secret, child, None)
+            self.assertEqual((session.receiver_idle, session.last_used), (idle, used))
         now[0] += 301
         with self.assertRaises(ServiceError): service.sprite(key, "0", session.cookie)
 

@@ -15,13 +15,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && mkdir /downloads && chown 65532:65532 /downloads
 
 FROM base AS tested
-COPY web-media/resolve.py web-media/media_service.py ./
+COPY web-media/resolve.py web-media/media_service.py web-media/chapters.py web-media/storyboard.py ./
 COPY web-music/catalog.py web-music/youtube_download.py web-music/music_service.py web-music/spotify_import.py web-music/cast_service.py web-music/ha_dlna.py web-music/cast_range.py web-music/cast_sources.py web-music/cast_audio.py web-music/retained_music.py web-music/voice_service.py web-music/test_cast_service.py web-music/test_music_service.py web-music/test_voice_service.py ./
 USER 65532:65532
 RUN MUSIC_TEST_FFMPEG=ffmpeg MUSIC_TEST_FFPROBE=ffprobe python -m unittest -v test_music_service test_cast_service test_voice_service
 
 FROM base AS runtime
-COPY --from=tested /app/resolve.py /app/media_service.py /app/catalog.py /app/youtube_download.py /app/music_service.py /app/spotify_import.py /app/cast_service.py /app/ha_dlna.py /app/cast_range.py /app/cast_sources.py /app/cast_audio.py /app/retained_music.py /app/voice_service.py ./
+COPY --from=tested /app/resolve.py /app/media_service.py /app/chapters.py /app/storyboard.py /app/catalog.py /app/youtube_download.py /app/music_service.py /app/spotify_import.py /app/cast_service.py /app/ha_dlna.py /app/cast_range.py /app/cast_sources.py /app/cast_audio.py /app/retained_music.py /app/voice_service.py ./
 USER 65532:65532
 EXPOSE 8102 8103
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

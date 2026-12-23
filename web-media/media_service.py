@@ -1287,8 +1287,6 @@ class MediaService:
             session = self.sessions.get(key)
             if not session or not session.receiver_secret or not secrets.compare_digest(session.receiver_secret, secret) or now >= min(session.receiver_deadline, session.receiver_idle):
                 raise ServiceError(403, "media_access_denied")
-            session.receiver_idle = now + 300
-            session.last_used = now
             master = session.receiver_master
         response = Upstream(200, MIME_HLS, master) if child=="master.m3u8" else self.receiver_source(session, f"{PREFIX}/session/{key}/{child}", byte_range)
         if response.content_type == MIME_HLS:
@@ -1296,6 +1294,15 @@ class MediaService:
             response = Upstream(response.status, response.content_type, response.body.replace(f"{PREFIX}/session/{key}/".encode(), receiver.encode()), response.content_range, response.history_delivery)
         elif response.status == 200 and response.content_type in ("video/mp2t", "audio/mp2t") and packed_audio_format(response.body[:8192]) == "aac":
             response = Upstream(response.status, "audio/aac", response.body, response.content_range, response.history_delivery)
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            if (self.sessions.get(key) is not session or not session.receiver_secret or
+                    not secrets.compare_digest(session.receiver_secret, secret) or
+                    now >= min(session.receiver_deadline, session.receiver_idle)):
+                raise ServiceError(403, "media_access_denied")
+            session.receiver_idle = now + 300
+            session.last_used = now
         return response
 
     def release_receiver_grant(self, path):

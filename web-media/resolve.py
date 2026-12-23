@@ -10,6 +10,9 @@ import sys
 # subprocess is invoked directly, outside the service's sanitized environment.
 os.environ["YTDLP_NO_PLUGINS"] = "1"
 import yt_dlp
+# The resolver is intentionally launched with -I. Explicitly admit only its
+# own trusted installation directory for these bundled validation modules.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from chapters import validated_chapters
 from storyboard import descriptor
 
