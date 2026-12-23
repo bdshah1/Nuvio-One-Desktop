@@ -311,7 +311,9 @@ class Voice:
                 self.wait(0.5)
             raise fail(504, "voice_deadline")
         except media.ServiceError as error:
-            code = error.code if error.code in ERRORS else "voice_start_failed"
+            code = "cast_receiver_busy" if error.code in ("cast_receiver_preparing", "cast_capacity", "cast_source_busy") else error.code
+            if code not in ERRORS:
+                code = "voice_start_failed"
             self.finish(job, "busy" if code == "cast_receiver_busy" else "failed", code)
         except Exception:
             self.finish(job, "failed", "voice_start_failed")

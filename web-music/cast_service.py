@@ -367,6 +367,7 @@ class Session:
     disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
     dlna: bool = False
+    takeover: bool = False
     voice_owned: bool = False
     voice_paused_at: float = 0
     radio: Radio | None = None
@@ -555,6 +556,9 @@ class Controller:
 
     def prepare(self, owner, data, headers, *, source_for=None):
         device, title, descriptor = data.get("device"), data.get("title"), data.get("source")
+        takeover = data.get("takeover", False)
+        if type(takeover) is not bool:
+            raise fault(400, "invalid_cast_request")
         if not isinstance(device, str) or not UUID.fullmatch(device) or not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(descriptor, dict):
             raise fault(400, "invalid_cast_request")
         selected = next((item for item in self.device_list() if item["id"] == device), None)
@@ -576,15 +580,29 @@ class Controller:
             raise fault(400,"invalid_radio_request")
         source_key = (kind, identifier) if kind != "local" and isinstance(identifier, str) else None
         with self.lock:
-            if (self.stopped.is_set() or len(self.sessions) + len(self.reservations) >= MAX_SESSIONS
-                    or any(self.physical_id(d) == self.physical_id(device) for d in self.reservations)
-                    or any(self.physical_id(s.device) == self.physical_id(device) for s in self.sessions.values())
-                    or (source_key and (source_key in self.reservations.values() or any(s.source_key == source_key for s in self.sessions.values())))):
+            if self.stopped.is_set():
+                raise fault(503, "cast_unavailable")
+            if any(self.physical_id(d) == self.physical_id(device) for d in self.reservations):
+                raise fault(409, "cast_receiver_preparing")
+            previous = next((s for s in self.sessions.values() if self.physical_id(s.device) == self.physical_id(device)), None)
+            if previous and not takeover:
                 raise fault(409, "cast_receiver_busy")
+            if len(self.sessions) + len(self.reservations) - int(previous is not None) >= MAX_SESSIONS:
+                raise fault(409, "cast_capacity")
+            if source_key and (source_key in self.reservations.values() or any(s is not previous and s.source_key == source_key for s in self.sessions.values())):
+                raise fault(409, "cast_source_busy")
             self.reservations[device] = source_key
         source = None
         inserted = False
         try:
+            if previous:
+                with previous.lock:
+                    if not previous.closed:
+                        self.record(previous, "takeover_requested")
+                        try:
+                            self.stop(previous)
+                        except media.ServiceError:
+                            raise fault(503, "cast_takeover_failed") from None
             if kind == "local":
                 size, mime = descriptor.get("size"), descriptor.get("mime")
                 if type(size) is not int or not 1 <= size <= 4 * 1024**3 or mime not in ("audio/mp4", "video/mp4"):
@@ -614,7 +632,7 @@ class Controller:
             else:
                 prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
-            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna)
+            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, takeover=takeover)
             if radio and not source.next_music:
                 raise fault(422,"cast_source_unavailable")
             if radio or source.online_queue:
@@ -653,10 +671,19 @@ class Controller:
             if session.closed or session.started:
                 raise fault(409, "cast_already_started")
             try:
-                cast = self.dlna.connect(session.device) if session.dlna else self.devices.connect(session.device, session.id)
+                takeover = session.takeover
+                session.takeover = False
+                if session.dlna:
+                    cast = self.dlna.connect(session.device, takeover=True) if takeover else self.dlna.connect(session.device)
+                else:
+                    cast = self.devices.connect(session.device, session.id)
                 session.cast = cast
                 if not session.dlna and not cast.is_idle:
-                    self.check_receiver_available(cast)
+                    if takeover:
+                        self.take_over_receiver(cast)
+                        self.record(session, "takeover_confirmed")
+                    else:
+                        self.check_receiver_available(cast)
             except media.ServiceError as error:
                 self.record(session, "start_failed", reason=error.code)
                 self.release(session, stop_receiver=False)
@@ -711,6 +738,29 @@ class Controller:
             extended = row.get("extendedStatus", {})
             if not isinstance(extended, dict) or extended.get("playerState") not in (None, "IDLE"):
                 raise fault(409, "cast_receiver_busy")
+
+    def take_over_receiver(self, cast):
+        receiver = cast.socket_client.receiver_controller
+        try:
+            status = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
+            applications = status.get("status", {}).get("applications", [])
+            if not isinstance(applications, list):
+                raise ValueError("Invalid receiver applications")
+            active = [app for app in applications if not app.get("isIdleScreen")]
+            if not active:
+                return
+            if len(active) != 1 or not isinstance(active[0].get("sessionId"), str) or not active[0]["sessionId"]:
+                raise ValueError("Unconfirmed receiver application")
+            app_session = active[0]["sessionId"]
+            try:
+                stopped = self.confirmed_response(lambda **kwargs: receiver.send_message({"type": "STOP", "sessionId": app_session}, **kwargs), "RECEIVER_STATUS")
+            except Exception:
+                stopped = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
+            remaining = stopped.get("status", {}).get("applications", [])
+            if not isinstance(remaining, list) or any(not app.get("isIdleScreen") or app.get("sessionId") == app_session for app in remaining):
+                raise ValueError("Receiver remains occupied")
+        except Exception:
+            raise fault(503, "cast_takeover_failed") from None
 
     def load(self, session, position, autoplay):
         if session.source.native_items:

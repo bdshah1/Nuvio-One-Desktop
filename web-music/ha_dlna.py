@@ -208,11 +208,18 @@ class HomeAssistant:
         renderer = self.renderers.get(device)
         return renderer.cast_id if renderer else device
 
-    def connect(self, device):
+    def stop_peer(self, renderer):
+        if self.renderers.get(renderer.id) != renderer:
+            raise fault("invalid_cast_action", 400)
+        self.request("/api/services/media_player/media_stop", {"entity_id": renderer.peer})
+
+    def connect(self, device, takeover=False):
         renderer = self.renderers.get(device)
         if renderer is None:
             raise fault("cast_receiver_unavailable", 404)
         receiver = DlnaReceiver(self, renderer)
+        if takeover:
+            receiver.take_over()
         receiver.check_available()
         return receiver
 
@@ -266,6 +273,35 @@ class DlnaReceiver:
         peer = self.api.state(self.renderer.peer)
         if peer.state in ACTIVE:
             raise fault("cast_receiver_busy", 409)
+
+    def take_over(self):
+        # Both integrations can refer to the same physical playback. Refresh
+        # each after stopping the other, and never send a power-off command.
+        try:
+            state = self.required()
+            peer = self.api.state(self.renderer.peer)
+            if peer.state in ACTIVE:
+                if not peer.features & STOP:
+                    raise fault("cast_takeover_failed")
+                self.api.stop_peer(self.renderer)
+                deadline = time.monotonic() + 5
+                while self.api.state(self.renderer.peer).state in ACTIVE:
+                    if time.monotonic() >= deadline:
+                        raise fault("cast_takeover_failed")
+                    time.sleep(.25)
+                state = self.required()
+            if state.state in ACTIVE:
+                if not state.features & STOP:
+                    raise fault("cast_takeover_failed")
+                self.api.service(self.renderer, "media_stop")
+                deadline = time.monotonic() + 5
+                while self.required().state in ACTIVE:
+                    if time.monotonic() >= deadline:
+                        raise fault("cast_takeover_failed")
+                    time.sleep(.25)
+            self.check_available()
+        except media.ServiceError:
+            raise fault("cast_takeover_failed") from None
 
     @property
     def status(self):

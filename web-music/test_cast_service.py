@@ -728,6 +728,57 @@ class CastTests(unittest.TestCase):
             self.controller.start(session, 0, True)
         self.devices.media.play_media.assert_not_called()
         self.devices.media.stop.assert_not_called()
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+
+    def test_takeover_stops_exact_foreign_app_then_loads(self):
+        receiver = self.devices.receiver
+        receiver.is_idle = False
+        receiver.status.app_id = "other"
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie", "takeover": True,
+            "source": {"kind": "relay"}}, {})
+        session = self.controller.owned(data["id"], OWNER)
+        self.controller.start(session, 12, True)
+        self.assertTrue(session.started)
+        self.assertFalse(session.takeover)
+        self.assertFalse(self.devices.app_running)
+        self.assertEqual(receiver.socket_client.receiver_controller.send_message.call_args.args[0], {"type":"STOP", "sessionId":"fixture-app"})
+        self.devices.media.play_media.assert_called_once()
+
+    def test_takeover_failure_does_not_load(self):
+        receiver = self.devices.receiver
+        receiver.is_idle = False
+        receiver.status.app_id = "other"
+        receiver.socket_client.receiver_controller.send_message.side_effect = lambda message, callback_function: callback_function(True, self.devices.receiver_status())
+        data = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie", "takeover": True,
+            "source": {"kind": "relay"}}, {})
+        with self.assertRaises(ServiceError) as error:
+            self.controller.start(self.controller.owned(data["id"], OWNER), 0, True)
+        self.assertEqual(error.exception.code, "cast_takeover_failed")
+        self.devices.media.play_media.assert_not_called()
+
+    def test_takeover_replaces_only_selected_session(self):
+        old, _ = self.local()
+        other_device = "00000000-0000-4000-8000-000000000002"
+        self.devices.list = lambda: [{"id": device, "name": device, "kind":"cast"} for device in (DEVICE, other_device)]
+        other = self.controller.prepare(OTHER, {"device": other_device, "title":"Other", "source":{"kind":"relay"}}, {})
+        request = {"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}
+        with self.assertRaises(ServiceError) as error:
+            self.controller.prepare(OWNER, request, {})
+        self.assertEqual(error.exception.code, "cast_receiver_busy")
+        with self.assertRaises(ServiceError):
+            self.controller.prepare(OWNER, {**request, "takeover":"true"}, {})
+        self.assertFalse(old.closed)
+        new = self.controller.prepare(OWNER, {**request,"takeover":True}, {})
+        self.assertTrue(old.closed)
+        self.assertNotEqual(new["id"],old.id)
+        self.assertFalse(self.controller.owned(other["id"], OTHER).closed)
+
+    def test_takeover_does_not_replace_inflight_reservation(self):
+        self.controller.reservations[DEVICE] = None
+        with self.assertRaises(ServiceError) as error:
+            self.controller.prepare(OWNER, {"device": DEVICE, "title":"Movie", "takeover":True, "source":{"kind":"relay"}}, {})
+        self.assertEqual(error.exception.code, "cast_receiver_preparing")
+
 
     def test_empty_default_receiver_accepts_relay_video(self):
         prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Movie",
@@ -1082,6 +1133,7 @@ class HaDlnaTests(unittest.TestCase):
         self.ha.list.return_value = [{"id":self.renderer.id,"name":self.renderer.name,"kind":"dlna","castId":DEVICE}]
         self.ha.state.side_effect = self.read_state
         self.ha.service.side_effect = self.service
+        self.ha.stop_peer.side_effect = self.stop_peer
         self.ha.connect.side_effect = self.connect
         self.source = Source(MIME_HLS, external="/iptv/cast/access/example/master.m3u8", release=Mock())
         self.controller = Controller("http://10.54.8.15:58103", FakeDevices(), lambda *_: OWNER,
@@ -1110,9 +1162,16 @@ class HaDlnaTests(unittest.TestCase):
         elif action == "media_seek":
             self.position=data["seek_position"]
 
-    def connect(self, device):
+    def stop_peer(self, renderer):
+        self.assertEqual(renderer, self.renderer)
+        self.actions.append("stop_peer")
+        self.peer_state = "idle"
+
+    def connect(self, device, takeover=False):
         self.assertEqual(device,self.renderer.id)
         receiver=DlnaReceiver(self.ha,self.renderer)
+        if takeover:
+            receiver.take_over()
         receiver.check_available()
         return receiver
 
@@ -1155,6 +1214,16 @@ class HaDlnaTests(unittest.TestCase):
             self.controller.start(session,0,True)
         self.assertEqual(error.exception.code,"cast_receiver_busy")
         self.assertFalse(self.actions)
+
+    def test_dlna_takeover_stops_current_media_and_peer(self):
+        self.peer_state="playing"
+        self.state="paused"
+        self.url="http://foreign/media.mp4"
+        result=self.controller.prepare(OWNER,{"device":self.renderer.id,"title":"Test","takeover":True,"source":{"kind":"relay-vod"}}, {})
+        session=self.controller.owned(result["id"],OWNER)
+        self.controller.start(session,0,True)
+        self.assertEqual(self.actions,["stop_peer","media_stop","play_media"])
+        self.assertEqual(self.url,session.url)
 
     def test_dlna_uses_single_media_variant_in_same_relay_grant(self):
         base = "http://10.54.8.15:58103/iptv/cast/access/session/secret/a0.m3u8"
