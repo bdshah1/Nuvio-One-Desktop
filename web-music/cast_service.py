@@ -84,6 +84,7 @@ class Devices:
         self.connections = {}
         self.borrowed = {}
         self.retry_at = {}
+        self.refresh_failures = {}
         self.device_locks = {}
         self.connection_lock = threading.Lock()
         self.prewarm_stop = threading.Event()
@@ -134,8 +135,20 @@ class Devices:
                 cast = self.persistent_connection(device, info, refresh=True)
             except media.ServiceError:
                 cached = self.connections.get(device)
-                if self.prewarm_stop.is_set() or (cached and cached[1].socket_client.is_alive()):
+                if self.prewarm_stop.is_set():
                     raise
+                if cached and cached[1].socket_client.is_alive():
+                    failures = self.refresh_failures.get(device,0)+1
+                    self.refresh_failures[device]=failures
+                    if failures<2:
+                        raise
+                    # A second explicit connection attempt may recover a
+                    # wedged idle socket. No active receiver lease is borrowed
+                    # here, and we never overlap transport threads.
+                    cast=self.rebuild_connection(device,info)
+                    self.refresh_failures.pop(device,None)
+                    self.borrowed[device]=lease
+                    return cast
                 # Preserve the existing second attempt on a failed initial
                 # connection, without replacing any still-running socket.
                 time.sleep(0.25)
@@ -143,6 +156,7 @@ class Devices:
                 if not info:
                     raise fault(404, "cast_receiver_unavailable") from None
                 cast = self.persistent_connection(device, info, refresh=True)
+            self.refresh_failures.pop(device,None)
             self.borrowed[device] = lease
             return cast
 
@@ -240,14 +254,43 @@ class Devices:
                     lock.release()
             self.prewarm_stop.wait(2)
 
+    def rebuild_connection(self, device, info):
+        cached=self.connections.get(device)
+        if cached:
+            disconnect(cached[1],timeout=7)
+            if cached[1].socket_client.is_alive():
+                raise fault(503,"cast_receiver_unavailable")
+            self.connections.pop(device,None)
+        return self.persistent_connection(device,info,refresh=True)
+
+    def recover_stop(self, device, lease):
+        """Recover the control channel only for the exact still-owned lease."""
+        with self.device_lock(device):
+            if self.borrowed.get(device)!=lease or self.prewarm_stop.is_set():
+                raise fault(409,"cast_not_owned")
+            cached=self.connections.get(device)
+            if cached:
+                try:
+                    self.refresh(cached[1])
+                    return cached[1]
+                except media.ServiceError:
+                    pass
+            info=self.known().get(device)
+            if info is None:
+                # Cached discovery data remains admitted, but a failed socket
+                # cannot authorize a new arbitrary destination.
+                if not cached:
+                    raise fault(404,"cast_receiver_unavailable")
+                info=cached[0]
+            return self.rebuild_connection(device,info)
+
     def release(self, device, cast, lease=None):
-        if cast:
-            with self.device_lock(device):
-                cached = self.connections.get(device)
-                if cached and cached[1] is cast:
-                    if self.borrowed.get(device) == lease:
-                        self.borrowed.pop(device, None)
-                    return
+        with self.device_lock(device):
+            if self.borrowed.get(device)==lease:
+                self.borrowed.pop(device,None)
+            cached=self.connections.get(device)
+            if cached and cached[1] is cast:
+                return
         disconnect(cast)
 
     def transfer(self, device, cast, old_lease, new_lease):
@@ -439,6 +482,10 @@ class Controller:
         self.dlna = dlna
         self.sessions = {}
         self.reservations = {}
+        self.reservation_owners = {}
+        self.cancelled_reservations = set()
+        self.disconnecting = set()
+        self.disconnect_locks = {}
         self.lock = threading.RLock()
         self.stopped = threading.Event()
         self.janitor = threading.Thread(target=self.reap, daemon=True)
@@ -645,6 +692,8 @@ class Controller:
         with self.lock:
             if self.stopped.is_set():
                 raise fault(503, "cast_unavailable")
+            if self.physical_id(device) in self.disconnecting:
+                raise fault(409, "cast_receiver_preparing")
             if any(self.physical_id(d) == self.physical_id(device) for d in self.reservations):
                 raise fault(409, "cast_receiver_preparing")
             same_receiver = [s for s in self.sessions.values() if self.physical_id(s.device) == self.physical_id(device)]
@@ -674,6 +723,7 @@ class Controller:
             if source_key and (source_key in self.reservations.values() or any(s is not previous and s.source_key == source_key for s in self.sessions.values())):
                 raise fault(409, "cast_source_busy")
             self.reservations[device] = source_key
+            self.reservation_owners[device] = owner
         source = None
         inserted = False
         try:
@@ -736,6 +786,8 @@ class Controller:
                 session.next_music = source.next_music
             session.url = self.base + (source.external or session.prefix + source.entry)
             with self.lock:
+                if device in self.cancelled_reservations:
+                    raise fault(410, "cast_ended")
                 if self.stopped.is_set():
                     raise fault(503, "cast_unavailable")
                 if replace_id and (self.sessions.get(replace_id) is not previous or previous.closed or previous.replaced_by):
@@ -750,6 +802,8 @@ class Controller:
         finally:
             with self.lock:
                 self.reservations.pop(device, None)
+                self.reservation_owners.pop(device, None)
+                self.cancelled_reservations.discard(device)
             if source and not inserted:
                 if source.file:
                     source.file.close()
@@ -802,10 +856,10 @@ class Controller:
                 self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
                 self.record(session, "start_failed", reason="cast_load_failed")
-                if (session.voice_owned or session.dlna) and session.started:
-                    # A voice LOAD may have reached the receiver before the
-                    # sender observed an exception. Retain pending ownership
-                    # when the safe stop cannot yet be confirmed.
+                if session.started:
+                    # A LOAD may have reached the receiver before the sender
+                    # observed an exception. Retain pending ownership when
+                    # the safe stop cannot yet be confirmed.
                     try:
                         self.stop(session)
                     except media.ServiceError:
@@ -1002,9 +1056,8 @@ class Controller:
             except media.ServiceError:
                 if not session.source.online_queue or session.queue_offset!=0:raise
                 self.sequential_music(session)
-        if session.voice_owned or session.dlna:
-            session.started = True
-            session.started_at = time.monotonic()
+        session.started = True
+        session.started_at = time.monotonic()
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
             current_time=None if session.source.live else position, autoplay=autoplay,
             stream_type="LIVE" if session.source.live else "BUFFERED", media_info=session.source.info)
@@ -1711,8 +1764,15 @@ class Controller:
             # The command may have succeeded despite a lost acknowledgement.
             stopped = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
         remaining = stopped.get("status", {}).get("applications", [])
-        if not isinstance(remaining, list) or any(item.get("sessionId") == app_session for item in remaining):
-            raise fault(503, "cast_stop_failed")
+        deadline = time.monotonic() + 4
+        while isinstance(remaining, list) and any(item.get("sessionId") == app_session for item in remaining) and time.monotonic()<deadline:
+            # STOP acknowledgement can precede the receiver's actual app
+            # teardown. Wait for a fresh status before declaring failure.
+            time.sleep(.25)
+            stopped=self.confirmed_response(receiver.update_status,"RECEIVER_STATUS",timeout=2)
+            remaining=stopped.get("status",{}).get("applications",[])
+        if not isinstance(remaining,list) or any(item.get("sessionId")==app_session for item in remaining):
+            raise fault(503,"cast_stop_failed")
 
     def stop(self, session):
         with session.lock:
@@ -1724,8 +1784,12 @@ class Controller:
                 # If replacement LOAD was uncertain, stop either exact
                 # capability on the shared receiver, preserving foreign apps.
                 previous = self.replacement_previous(session) if session.started and session.replaces_id else None
+                if session.disconnect_pending and session.cast and not session.dlna:
+                    session.cast=self.devices.recover_stop(session.device,session.id)
                 if previous:
                     with previous.lock:
+                        if not session.dlna:
+                            previous.cast=session.cast
                         self.disconnect_receiver(session, previous)
                 else:
                     self.disconnect_receiver(session)
@@ -1737,6 +1801,48 @@ class Controller:
                 raise fault(503, "cast_stop_failed") from None
             self.record(session, "stop_confirmed")
             self.release(session, stop_receiver=False)
+
+    def disconnect_device(self, owner, device):
+        """End this profile's current playback on one physical receiver.
+
+        A sender may still display the old media ID during a queue replacement.
+        Cancel its pending preparation and stop the current owned lease under
+        one receiver fence, without stopping another profile or foreign app.
+        """
+        if not isinstance(device, str) or not UUID.fullmatch(device):
+            raise fault(400, "invalid_cast_request")
+        physical = self.physical_id(device)
+        with self.lock:
+            if not (any(item.owner==owner and self.physical_id(item.device)==physical for item in self.sessions.values())
+                    or any(reserved_owner==owner and self.physical_id(reserved)==physical for reserved,reserved_owner in self.reservation_owners.items())):
+                return
+            lock = self.disconnect_locks.setdefault(physical, threading.Lock())
+        with lock:
+            with self.lock:
+                self.disconnecting.add(physical)
+                for reserved, reserved_owner in self.reservation_owners.items():
+                    if reserved_owner == owner and self.physical_id(reserved) == physical:
+                        self.cancelled_reservations.add(reserved)
+                sessions = [item for item in self.sessions.values()
+                            if item.owner == owner and self.physical_id(item.device) == physical]
+            try:
+                # A provisional replacement owns the socket and can stop both
+                # its new source and its preceding source. If not yet started,
+                # cancel that preparation first and then stop the preceding one.
+                for session in sorted(sessions, key=lambda item: not bool(item.replaces_id)):
+                    try:
+                        self.stop(session)
+                    except media.ServiceError as error:
+                        if error.code != "cast_ended":
+                            raise
+                with self.lock:
+                    remaining = [item for item in self.sessions.values()
+                                 if item.owner == owner and not item.closed and self.physical_id(item.device) == physical]
+                if remaining:
+                    raise fault(503, "cast_stop_failed")
+            finally:
+                with self.lock:
+                    self.disconnecting.discard(physical)
 
     def release(self, session, stop_receiver=True):
         with session.lock:
@@ -1839,6 +1945,10 @@ class Handler(media.Handler):
             return
         if action == "prepare":
             self.reply_json(200, controller.prepare(owner, data, self.headers))
+            return
+        if action == "disconnect":
+            controller.disconnect_device(owner, data.get("device"))
+            self.reply_json(200, {"ok": True})
             return
         session = controller.owned(data.get("id"), owner)
         if action=="append":self.reply_json(200,controller.append_music(session,data));return

@@ -55,6 +55,11 @@ class FakeDevices:
         self.connect_count += 1
         return self.receiver
 
+    def recover_stop(self, device, lease):
+        if self.borrowed.get(device) != lease:
+            raise ServiceError(409, "cast_not_owned")
+        return self.receiver
+
     def release(self, device, cast, lease=None):
         if self.borrowed.get(device) == lease:
             self.borrowed.pop(device, None)
@@ -75,6 +80,7 @@ class PersistentCastTests(unittest.TestCase):
         self.device.connections = {}
         self.device.borrowed = {}
         self.device.retry_at = {}
+        self.device.refresh_failures = {}
         self.device.device_locks = {}
         self.device.connection_lock = threading.Lock()
         self.device.prewarm_stop = threading.Event()
@@ -159,6 +165,30 @@ class PersistentCastTests(unittest.TestCase):
         self.device.library.get_chromecast_from_cast_info.return_value = replacement
         self.assertIs(self.device.connect(DEVICE, "session-b"), replacement)
         cast.disconnect.assert_called_once_with(timeout=7)
+
+    def test_second_failed_refresh_rebuilds_only_idle_connection(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.release(DEVICE, cast, "session-a")
+        cast.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](False, None)
+        cast.disconnect.side_effect = lambda **kwargs: setattr(cast.socket_client.is_alive, "return_value", False)
+        replacement = self.make_cast()
+        self.device.library.get_chromecast_from_cast_info.return_value = replacement
+        with self.assertRaises(ServiceError):
+            self.device.connect(DEVICE, "session-b")
+        self.assertIs(self.device.connect(DEVICE, "session-c"), replacement)
+        self.assertEqual(self.device.borrowed[DEVICE], "session-c")
+
+    def test_stop_recovery_requires_exact_borrowed_lease(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        with self.assertRaises(ServiceError):
+            self.device.recover_stop(DEVICE, "foreign")
+        cast.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](False, None)
+        cast.disconnect.side_effect = lambda **kwargs: setattr(cast.socket_client.is_alive, "return_value", False)
+        replacement = self.make_cast()
+        self.device.library.get_chromecast_from_cast_info.return_value = replacement
+        self.assertIs(self.device.recover_stop(DEVICE, "session-a"), replacement)
+        self.device.release(DEVICE, replacement, "session-a")
+        self.assertNotIn(DEVICE, self.device.borrowed)
 
     def test_stopped_but_alive_connection_is_not_replaced(self):
         cast = self.device.connect(DEVICE, "session-a")
@@ -370,6 +400,40 @@ class CastTests(unittest.TestCase):
         self.assertTrue(new.closed)
         self.assertNotIn(DEVICE, self.devices.borrowed)
         self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
+
+    def test_receiver_disconnect_stops_current_replacement_and_is_idempotent(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.controller.start(new, 0, True)
+        self.controller.disconnect_device(OTHER, DEVICE)
+        self.assertFalse(old.closed or new.closed)
+        self.controller.disconnect_device(OWNER, DEVICE)
+        self.controller.disconnect_device(OWNER, DEVICE)
+        self.assertTrue(old.closed and new.closed)
+        self.assertNotIn(DEVICE, self.devices.borrowed)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
+
+    def test_receiver_disconnect_cancels_in_flight_prepare(self):
+        entered, resume = threading.Event(), threading.Event()
+        source = Source("audio/mp4", entry="song.m4a", release=Mock())
+        def prepare_source(*args):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return source
+        self.controller.source_for = prepare_source
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(self.controller.prepare, OWNER, {"device": DEVICE, "title": "Pending", "source": {"kind": "music-file", "id": "pending"}}, {})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.controller.disconnect_device(OWNER, DEVICE)
+            finally:
+                resume.set()
+            with self.assertRaises(ServiceError) as error:
+                future.result(timeout=5)
+            self.assertEqual(error.exception.code, "cast_ended")
+        source.release.assert_called_once()
+        self.assertFalse(self.controller.sessions)
+        self.assertFalse(self.controller.reservations)
 
     def test_disconnect_owns_both_current_and_pending_replacement_urls(self):
         old = self.persistent_song()
