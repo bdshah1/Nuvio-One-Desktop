@@ -144,6 +144,24 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.terminal(job)["error"], "cast_takeover_failed")
         self.devices.media.play_media.assert_not_called()
 
+    def test_new_station_activation_replaces_paused_radio(self):
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET, radio_seeds=(PRESET.video,))
+        self.controller.radio_tracks = Mock(return_value=[
+            {"video": "first123456", "title": "First", "artist": "Artist", "duration": 100}])
+        self.source.side_effect = lambda *_args, **_kwargs: Source(
+            MIME_HLS, entry="audio.m3u8", release=self.release, next_music=Mock())
+        body = self.body()
+        first = self.voice.submit(AUTH, body)
+        self.assertEqual(self.terminal(first)["state"], "playing")
+        self.devices.media.status.player_state = "PAUSED"
+        self.assertEqual(self.voice.submit(AUTH, body)["jobId"], first["jobId"])
+        second = self.voice.submit(AUTH, self.body())
+        self.assertNotEqual(first["jobId"], second["jobId"])
+        self.assertEqual(self.terminal(second)["state"], "playing")
+        self.assertEqual(self.devices.media.play_media.call_count, 2)
+        self.assertEqual(len(self.controller.sessions), 1)
+
     def test_radio_grant_rejects_malformed_seeds_or_retained_source(self):
         row = {"grant_id":PRESET.id,"account_id":ACCOUNT,"profile_uuid":PROFILE,"profile_index":1,
                "receiver_id":DEVICE,"video_id":PRESET.video,"title":"Fixture Party Radio"}

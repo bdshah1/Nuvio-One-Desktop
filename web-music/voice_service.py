@@ -164,7 +164,7 @@ class Voice:
             if job.id not in self.jobs:
                 del self.requests[request]
 
-    def still_playing(self, job):
+    def still_playing(self, job, *, include_paused=True):
         if job.state != "playing" or not job.session:
             return False
         try:
@@ -172,8 +172,9 @@ class Voice:
         except media.ServiceError:
             return False
         status = session.cast.media_controller.status if session.cast else None
+        states = ("PLAYING", "PAUSED", "BUFFERING") if include_paused else ("PLAYING", "BUFFERING")
         return bool(status and self.controller.owns_media(session, status.content_id)
-                    and status.player_state in ("PLAYING", "PAUSED", "BUFFERING"))
+                    and status.player_state in states)
 
     def submit(self, authorization, body):
         token = token_for(authorization)
@@ -201,7 +202,8 @@ class Voice:
             for job in self.jobs.values():
                 recent_failure = job.state != "playing" and self.clock() - job.updated <= DEDUPE_SECONDS
                 if (job.preset == preset and hmac.compare_digest(job.digest, digest)
-                        and (job.state == "starting" or recent_failure or self.still_playing(job))):
+                        and (job.state == "starting" or recent_failure
+                             or self.still_playing(job, include_paused=not preset.radio_seeds))):
                     self.requests[request] = job
                     return job.snapshot()
             if len(self.jobs) >= MAX_JOBS or not self.slots.acquire(blocking=False):
