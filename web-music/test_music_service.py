@@ -85,35 +85,6 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(refill["rows"][0]["items"],[])
         self.assertEqual(client.search.call_count,2)
 
-    def test_parallel_seed_recommendations_preserve_order_and_partial_results(self):
-        from ytmusicapi.exceptions import YTMusicUserError
-        seeds=[f"{index:011d}" for index in range(3)]
-        barrier=threading.Barrier(3)
-        last_finished=threading.Event()
-        clients=[]
-
-        def get_watch_playlist(videoId,radio,limit):
-            barrier.wait(timeout=3)
-            if videoId==seeds[1]:
-                raise YTMusicUserError("Unavailable")
-            if videoId==seeds[0]:
-                self.assertTrue(last_finished.wait(3))
-            else:
-                last_finished.set()
-            return {"tracks":[{"videoId":videoId,"title":f"Song {videoId}","artists":[{"name":"Artist"}]}]}
-
-        def client_factory():
-            client=Mock()
-            client.get_watch_playlist.side_effect=get_watch_playlist
-            clients.append(client)
-            return client
-
-        page=Catalog(Artwork(),client_factory=client_factory).radio({"seedIds":seeds},parallel_seeds=True)
-        self.assertEqual(page["seedIds"],seeds)
-        self.assertEqual([item["id"] for item in page["rows"][0]["items"]],[seeds[0],seeds[2]])
-        self.assertEqual(len(clients),3)
-        self.assertTrue(all(client.get_watch_playlist.call_count==1 for client in clients))
-
     def test_radio_artist_surprise_and_request_validation(self):
         from ytmusicapi.exceptions import YTMusicUserError
         artist="UC"+"a"*22

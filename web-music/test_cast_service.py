@@ -421,6 +421,39 @@ class CastTests(unittest.TestCase):
         self.controller.stop(session)
         self.assertTrue(session.closed)
 
+    def test_radio_single_track_starts_before_mixed_station_refill(self):
+        first={"video":"abcdefghijk","title":"First","artist":"Artist","duration":60}
+        next_track={"video":"bcdefghijkl","title":"Next","artist":"Artist","duration":61}
+        seeds=[first["video"],next_track["video"]]
+        initial=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},next_music=Mock())
+        queue=OnlineMusicQueue(first,[],initial)
+        self.controller.source_for=lambda *_:Source(MIME_HLS,entry=queue.entry(0),
+            info={"hlsSegmentFormat":"ts"},native_items=queue.items(),read=queue.read,
+            release=queue.close,online_queue=queue,next_music=initial.next_music)
+        self.controller.radio_tracks=Mock(return_value=[next_track])
+        self.devices.receiver.status.app_id="CC1AD845"
+        self.devices.media.status.media_session_id=123
+        messages=[]
+        def send(message,inc_session_id,callback_function):
+            messages.append(message)
+            if message["type"]=="QUEUE_LOAD":
+                self.devices.media.status.content_id=message["items"][0]["media"]["contentId"]
+                self.devices.media.status.player_state="PLAYING"
+                self.devices.media.status.duration=60
+            callback_function(True,{})
+        self.devices.media.send_message.side_effect=send
+        prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Radio","source":{"kind":"music","id":"fixture","queue":[],
+            "radio":{"title":"My station","seedIds":seeds,"current":first}}},{})
+        session=self.controller.owned(prepared["id"],OWNER)
+        self.controller.start(session,0,True)
+        self.assertEqual(len(messages[0]["items"]),1)
+        deadline=time.monotonic()+5
+        while len(session.radio.tracks)<2 and time.monotonic()<deadline:
+            time.sleep(.025)
+        self.assertEqual(session.radio.tracks,[first,next_track])
+        self.assertEqual([message["type"] for message in messages[:2]],["QUEUE_LOAD","QUEUE_INSERT"])
+        self.assertEqual(self.controller.radio_tracks.call_args_list[0].args,(seeds,[first["video"]]))
+
     def test_expired_warmed_music_source_reopens_the_same_track(self):
         track={"video":"abcdefghijk","title":"First"}
         expired=Source(MIME_HLS,entry="audio.m3u8",info={"hlsSegmentFormat":"ts"},available=lambda:False,release=Mock())

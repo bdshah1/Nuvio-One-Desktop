@@ -109,25 +109,39 @@ class VoiceTests(unittest.TestCase):
         self.authority.return_value = station
         tracks = [{"video":"first123456", "title":"First", "artist":"Artist", "duration":100},
                   {"video":"next1234567", "title":"Next", "artist":"Other", "duration":120}]
-        self.controller.radio_tracks = Mock(return_value=tracks)
+        refill_entered,proceed=threading.Event(),threading.Event()
+        def recommendations(seed_ids,excluded):
+            if excluded:
+                refill_entered.set()
+                proceed.wait(3)
+            return tracks
+        self.controller.radio_tracks = Mock(side_effect=recommendations)
         self.source.return_value.next_music = Mock()
         receiver = self.devices.receiver
         receiver.is_idle = False
         receiver.status.app_id = "FOREIGN_APP"
         self.devices.media.status.player_state = "PAUSED"
-        job = self.voice.submit(AUTH, self.body())
-        self.assertEqual(self.terminal(job)["state"], "playing")
-        self.assertEqual(receiver.socket_client.receiver_controller.send_message.call_args.args[0],
-                         {"type": "STOP", "sessionId": "fixture-app"})
-        self.controller.radio_tracks.assert_called_once_with(list(seeds), [])
-        descriptor = self.source.call_args.args[1]
-        self.assertEqual(descriptor["video"], tracks[0]["video"])
-        self.assertEqual(descriptor["queue"], tracks[1:])
-        self.assertEqual(descriptor["radio"]["seedIds"], list(seeds))
-        session = next(iter(self.controller.sessions.values()))
-        self.assertIsNotNone(session.radio)
-        self.assertEqual(session.radio.tracks, tracks)
-        self.assertTrue(session.voice_owned)
+        try:
+            job = self.voice.submit(AUTH, self.body())
+            self.assertEqual(self.terminal(job)["state"], "playing")
+            self.assertEqual(receiver.socket_client.receiver_controller.send_message.call_args.args[0],
+                             {"type": "STOP", "sessionId": "fixture-app"})
+            self.assertEqual(self.controller.radio_tracks.call_args_list[0].args,([seeds[0]],[]))
+            descriptor = self.source.call_args.args[1]
+            self.assertEqual(descriptor["video"], tracks[0]["video"])
+            self.assertEqual(descriptor["queue"], [])
+            self.assertEqual(descriptor["radio"]["seedIds"], list(seeds))
+            session = next(iter(self.controller.sessions.values()))
+            self.assertEqual(session.radio.tracks, tracks[:1])
+            self.assertTrue(session.voice_owned)
+            self.assertTrue(refill_entered.wait(2))
+            self.assertEqual(self.controller.radio_tracks.call_args_list[1].args,(list(seeds),[tracks[0]["video"]]))
+        finally:
+            proceed.set()
+        deadline=time.monotonic()+2
+        while len(session.radio.tracks)<2 and time.monotonic()<deadline:
+            time.sleep(0.025)
+        self.assertEqual(session.radio.tracks,tracks)
 
     def test_radio_preset_requires_confirmed_takeover(self):
         self.authority.side_effect = None
@@ -178,6 +192,14 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.voice.station_tracks(seeds),[track])
         self.assertEqual(self.controller.radio_tracks.call_count,3)
 
+    def test_initial_station_falls_back_to_other_seeds(self):
+        track={"video":"next1234567","title":"Next","artist":"Artist","duration":120}
+        seeds=(PRESET.video,"second12345")
+        self.controller.radio_tracks=Mock(side_effect=[ServiceError(503,"catalog_unavailable"),[track]])
+        self.assertEqual(self.voice.station_tracks(seeds),[track])
+        self.assertEqual([call.args for call in self.controller.radio_tracks.call_args_list],
+                         [([seeds[0]],[]),([seeds[1]],[])])
+
     def test_radio_fragment_warming_does_not_block_receiver_start(self):
         self.authority.side_effect=None
         self.authority.return_value=replace(PRESET,radio_seeds=(PRESET.video,))
@@ -225,6 +247,25 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(session.radio.recent, [tracks[0]["video"]])
         self.devices.media.play_media.assert_called_once()
         self.assertNotIn((PRESET.video,),self.voice.radio_start_cache)
+
+    def test_failed_primary_source_falls_back_to_mixed_recommendations(self):
+        seeds=(PRESET.video,"second12345")
+        self.authority.side_effect=None
+        self.authority.return_value=replace(PRESET,radio_seeds=seeds)
+        first={"video":"first123456","title":"First","artist":"Artist","duration":100}
+        alternate={"video":"next1234567","title":"Next","artist":"Other","duration":120}
+        def recommendations(seed_ids,excluded):
+            return [alternate] if excluded else [first]
+        self.controller.radio_tracks=Mock(side_effect=recommendations)
+        source=Source(MIME_HLS,entry="audio.m3u8",release=self.release,next_music=Mock())
+        self.source.side_effect=[ServiceError(503,"cast_source_unavailable"),source]
+        job=self.voice.submit(AUTH,self.body())
+        self.assertEqual(self.terminal(job)["state"],"playing")
+        self.assertEqual(self.controller.radio_tracks.call_args_list[0].args,([seeds[0]],[]))
+        self.assertEqual(self.controller.radio_tracks.call_args_list[1].args,(list(seeds),[first["video"]]))
+        self.assertEqual(self.source.call_args.args[1]["radio"]["recentIds"],[first["video"]])
+        self.assertEqual(self.source.call_args.args[1]["video"],alternate["video"])
+        self.assertEqual(self.source.call_args.args[1]["queue"],[])
 
     def test_google_duplicate_while_source_is_preparing(self):
         entered, proceed = threading.Event(), threading.Event()

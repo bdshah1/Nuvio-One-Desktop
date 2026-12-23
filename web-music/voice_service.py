@@ -11,6 +11,7 @@ import time
 import uuid
 
 import media_service as media
+from catalog import long_radio_track
 
 
 VOICE_PREFIX = "/cast/web/voice/v1/"
@@ -22,7 +23,7 @@ JOB_SECONDS = 600
 DEDUPE_SECONDS = 10
 MAX_JOBS = 64
 MAX_REQUESTS = 256
-RADIO_START_CACHE_SECONDS = 120
+RADIO_START_CACHE_SECONDS = 300
 RADIO_START_CACHE_LIMIT = 32
 ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_load_failed",
                     "cast_source_unavailable", "cast_stop_failed", "cast_takeover_failed", "resolver_busy", "resolver_timeout",
@@ -169,7 +170,23 @@ class Voice:
                 self.radio_start_cache.move_to_end(key)
                 return [track.copy() for track in cached[1]]
             self.radio_start_cache.pop(key, None)
-        tracks = self.controller.radio_tracks(list(seeds), [])
+        # Only the first playable recommendation is needed to get the station
+        # on air. The Cast radio engine fills the queue using all original seeds
+        # in the background once the receiver starts playing.
+        try:
+            tracks = self.controller.radio_tracks([key[0]], [])
+        except media.ServiceError as error:
+            if len(key) == 1 or error.code not in ("catalog_unavailable", "radio_no_tracks"):
+                raise
+            tracks = []
+        if len(key) > 1 and (not tracks or long_radio_track(tracks[0])):
+            try:
+                remaining = self.controller.radio_tracks(list(key[1:]), [])
+            except media.ServiceError:
+                if not tracks:
+                    raise
+            else:
+                tracks = sorted([*tracks, *remaining], key=long_radio_track)
         if tracks:
             with self.lock:
                 self.radio_start_cache[key] = (self.clock() + RADIO_START_CACHE_SECONDS,
@@ -300,15 +317,17 @@ class Voice:
                         self.wait(1)
                         return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
             prepare_started = time.monotonic()
-            attempts = min(3, len(station_tracks)) if station_tracks else 1
+            candidates = list(station_tracks or ())
+            attempted = []
+            attempts = 3 if station_tracks else 1
             for index in range(attempts):
                 title = preset.title
                 if station_tracks:
-                    first = station_tracks[index]
+                    first = candidates.pop(0)
                     title = first["title"]
-                    descriptor.update(video=first["video"], queue=station_tracks[index+1:],
+                    descriptor.update(video=first["video"], queue=[],
                                       radio={"title": preset.title[:120], "seedIds": list(preset.radio_seeds),
-                                             "current": first, "recentIds": [track["video"] for track in station_tracks[:index]]})
+                                             "current": first, "recentIds": attempted.copy()})
                 data = {"device": preset.device, "title": title, "source": descriptor}
                 try:
                     if preset.radio_seeds:
@@ -322,7 +341,23 @@ class Voice:
                     if station_tracks and error.code in transient_source:
                         with self.lock:
                             self.radio_start_cache.pop(tuple(preset.radio_seeds), None)
-                    if index+1 == attempts or error.code not in transient_source or time.monotonic()+75 >= deadline:
+                    if (not station_tracks or index+1 == attempts or error.code not in transient_source
+                            or time.monotonic()+75 >= deadline):
+                        raise
+                    # If the first source is unavailable, fall back to the full
+                    # mixed station recommendations, excluding failed tracks.
+                    attempted.append(first["video"])
+                    candidates = [track for track in candidates if track["video"] not in attempted]
+                    if index == 0 and len(preset.radio_seeds) > 1:
+                        try:
+                            recommended = self.controller.radio_tracks(list(preset.radio_seeds), attempted)
+                        except media.ServiceError:
+                            recommended = []
+                        if recommended:
+                            alternate = [track for track in recommended if track["video"] not in attempted]
+                            known = {track["video"] for track in alternate}
+                            candidates = alternate + [track for track in candidates if track["video"] not in known]
+                    if not candidates:
                         raise
             timings["prepareMs"] = round((time.monotonic() - prepare_started) * 1000)
             cast_started = time.monotonic()
