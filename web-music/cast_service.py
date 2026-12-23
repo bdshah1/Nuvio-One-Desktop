@@ -29,7 +29,7 @@ MAX_PREPARE_BODY = 512 * 1024
 FIRST_USE = 120
 IDLE_SECONDS = 300
 LOCAL_IDLE_SECONDS = 1800
-MUSIC_FINISHED_IDLE_SECONDS = 900
+PERSISTENT_FINISHED_IDLE_SECONDS = 900
 RECEIVER_STARTUP_SECONDS = 25
 NETWORK_STARTUP_SECONDS = 60
 MAX_SECONDS = 8 * 3600
@@ -390,6 +390,7 @@ class Session:
     voice_paused_at: float = 0
     radio: Radio | None = None
     persistent_music: bool = False
+    persistent_video: bool = False
     finished_since: float = 0
     replaces_id: str | None = None
     replaced_by: str | None = None
@@ -399,10 +400,14 @@ class Session:
     def prefix(self):
         return f"{MEDIA}/{self.id}/{self.receiver}/"
 
+    @property
+    def persistent(self):
+        return self.persistent_music or self.persistent_video
+
     def expired(self):
         now = time.monotonic()
-        if self.persistent_music and self.finished_since:
-            return self.closed or now - self.created > self.max_lifetime or now - self.finished_since >= MUSIC_FINISHED_IDLE_SECONDS
+        if self.persistent and self.finished_since:
+            return self.closed or now - self.created > self.max_lifetime or now - self.finished_since >= PERSISTENT_FINISHED_IDLE_SECONDS
         idle = LOCAL_IDLE_SECONDS if self.source.file else IDLE_SECONDS
         return self.closed or now - self.created > self.max_lifetime or now - self.touched > (idle if self.started else FIRST_USE)
 
@@ -415,6 +420,13 @@ class Session:
     @property
     def relay_movie(self):
         return self.kind=="relay-vod" or (self.kind=="onetube" and bool(self.source.external and self.source.external.startswith("/iptv/cast/access/")))
+
+    @property
+    def detachable_video(self):
+        # Only finite video whose relay session and source lifetime are
+        # explicitly owned by this cast can survive detaching its Web player.
+        return bool(self.persistent_video and self.relay_movie and not self.source.live and not self.source.file
+                    and self.source.external and self.source.external.startswith("/iptv/cast/access/") and callable(self.source.release))
 
 
 class Controller:
@@ -466,13 +478,17 @@ class Controller:
         for session in sessions:
             try:
                 status = self.status(session, touch=False)
-                if status["state"] in ("finished", "disconnected") and not session.receiver_app_session and not session.disconnect_pending:
+                if (status["state"] in ("finished", "disconnected") and not session.receiver_app_session
+                        and not session.disconnect_pending and not (session.persistent and status["state"] == "finished")):
                     continue
                 item = {"id":session.id, "title":session.title,
                     "device": devices.get(session.device, {"id":session.device,"name":"Home receiver","kind":"cast"}),
                     "status":status, "localSource":bool(session.source.file)}
                 if session.persistent_music:
                     item["persistentMusic"] = True
+                if session.persistent_video:
+                    item["persistentVideo"] = True
+                    item["detachableVideo"] = session.detachable_video
                 result.append(item)
             except media.ServiceError:
                 pass
@@ -522,7 +538,7 @@ class Controller:
                             current=self.status(session, touch=False)
                             if session.radio and current["state"] in ("playing","paused","loading"):
                                 self.schedule_radio(session)
-                            finished_retained = session.persistent_music and current["state"] == "finished"
+                            finished_retained = session.persistent and current["state"] == "finished"
                             if current["state"] in ("finished", "disconnected") and not finished_retained and time.monotonic()-session.touched>=15 and not session.disconnect_pending:
                                 self.stop(session)
                                 continue
@@ -594,8 +610,10 @@ class Controller:
         device, title, descriptor = data.get("device"), data.get("title"), data.get("source")
         takeover = data.get("takeover", False)
         persistent_music = data.get("persistentMusic", False)
+        persistent_video = data.get("persistentVideo", False)
         replace_id = data.get("replaceId")
-        if (type(takeover) is not bool or type(persistent_music) is not bool
+        if (type(takeover) is not bool or type(persistent_music) is not bool or type(persistent_video) is not bool
+                or (persistent_music and persistent_video)
                 or (replace_id is not None and (not isinstance(replace_id, str) or not TOKEN.fullmatch(replace_id) or takeover))):
             raise fault(400, "invalid_cast_request")
         if not isinstance(device, str) or not UUID.fullmatch(device) or not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(descriptor, dict):
@@ -610,7 +628,9 @@ class Controller:
         kind, identifier = descriptor.get("kind"), descriptor.get("id")
         if not isinstance(kind, str):
             raise fault(400, "invalid_cast_source")
-        if (persistent_music or replace_id) and (dlna or not self.music_kind(kind, descriptor.get("mime"))):
+        music = self.music_kind(kind, descriptor.get("mime"))
+        video = self.video_kind(kind, descriptor.get("mime"))
+        if (persistent_music and (dlna or not music)) or (persistent_video and not video) or (replace_id and (not music and not video)):
             raise fault(400, "invalid_cast_source")
         if descriptor.get("subtitle") is not None and kind not in ("relay-vod","onetube"):
             raise fault(422,"cast_subtitle_unavailable")
@@ -631,10 +651,21 @@ class Controller:
             if len(same_receiver) > 1:
                 raise fault(409, "cast_receiver_preparing")
             previous = same_receiver[0] if same_receiver else None
-            if replace_id and (not previous or previous.id != replace_id or previous.owner != owner or previous.device != device
-                               or previous.expired() or previous.dlna or not previous.started or previous.disconnect_pending
-                               or not self.music_kind(previous.kind, previous.source.mime)):
-                raise fault(409, "cast_not_owned")
+            if replace_id:
+                if (not previous or previous.id != replace_id or previous.owner != owner or previous.device != device
+                        or previous.expired() or previous.dlna != dlna or not previous.started or previous.disconnect_pending):
+                    raise fault(409, "cast_not_owned")
+                previous_music = self.music_kind(previous.kind, previous.source.mime)
+                previous_video = self.video_kind(previous.kind, previous.source.mime)
+                if not ((music and previous_music) or (video and previous_video and persistent_video)
+                        or (not dlna and ((persistent_music and previous.persistent_video and previous_video)
+                                          or (persistent_video and previous.persistent_music and previous_music)))):
+                    raise fault(409, "cast_not_owned")
+                # These direct routes issue one rotating receiver ticket per
+                # underlying playback ID. Opening another ticket for that
+                # same ID would prematurely invalidate our rollback source.
+                if source_key and source_key == previous.source_key and kind in ("relay", "onetube"):
+                    raise fault(409, "cast_replacement_requires_fresh_source")
             if previous and not takeover and not replace_id:
                 raise fault(409, "cast_receiver_busy")
             counted = sum(not s.replaces_id for s in self.sessions.values())
@@ -691,7 +722,7 @@ class Controller:
                     prepared_descriptor = descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, takeover=takeover,
-                              persistent_music=persistent_music, replaces_id=replace_id)
+                              persistent_music=persistent_music, persistent_video=persistent_video, replaces_id=replace_id)
             if radio and not source.next_music:
                 raise fault(422,"cast_source_unavailable")
             if radio or source.online_queue:
@@ -712,7 +743,10 @@ class Controller:
                 self.sessions[session.id] = session
                 inserted = True
             self.record(session, "prepared")
-            return {"id": session.id, "sender": session.sender if source.file else None}
+            result = {"id": session.id, "sender": session.sender if source.file else None}
+            if session.persistent_video:
+                result["detachableVideo"] = session.detachable_video
+            return result
         finally:
             with self.lock:
                 self.reservations.pop(device, None)
@@ -729,6 +763,10 @@ class Controller:
     def music_kind(kind, mime):
         return kind in ("music", "music-file", "music-shared", "music-retained", "local-music") or (kind == "local" and mime == "audio/mp4")
 
+    @staticmethod
+    def video_kind(kind, mime):
+        return kind in ("relay", "relay-vod", "onetube") or (kind == "local" and mime == "video/mp4")
+
     def start(self, session, position, autoplay):
         if type(position) not in (int, float) or not math.isfinite(position) or not 0 <= position <= 86400 or type(autoplay) is not bool:
             raise fault(400, "invalid_cast_position")
@@ -736,7 +774,7 @@ class Controller:
             if session.closed or session.started:
                 raise fault(409, "cast_already_started")
             if session.replaces_id:
-                self.start_music_replacement(session, position, autoplay)
+                self.start_replacement(session, position, autoplay)
                 return
             try:
                 takeover = session.takeover
@@ -780,9 +818,12 @@ class Controller:
         with self.lock:
             return self.sessions.get(session.replaces_id)
 
-    def check_music_replacement_owner(self, previous):
+    def check_replacement_owner(self, previous):
         """Prove that a fresh receiver status still belongs to this sender."""
         cast = previous.cast
+        if previous.dlna:
+            cast.check_available()
+            return None
         response = self.confirmed_response(cast.socket_client.receiver_controller.update_status, "RECEIVER_STATUS")
         applications = response.get("status", {}).get("applications", [])
         if not isinstance(applications, list) or any(not isinstance(app, dict) for app in applications):
@@ -823,7 +864,7 @@ class Controller:
         previous.receiver_app_session = app_session
         return app_session
 
-    def start_music_replacement(self, session, position, autoplay):
+    def start_replacement(self, session, position, autoplay):
         previous = self.replacement_previous(session)
         if not previous:
             self.release(session, stop_receiver=False)
@@ -833,17 +874,23 @@ class Controller:
                 if (previous.closed or previous.expired() or previous.replaced_by or previous.disconnect_pending or not previous.cast
                         or previous.owner != session.owner or previous.device != session.device):
                     raise fault(409, "cast_not_owned")
-                app_session = self.check_music_replacement_owner(previous)
-                self.devices.transfer(session.device, previous.cast, previous.id, session.id)
+                if session.dlna and session.relay_movie:
+                    session.url = movie_playlist(session.url)
+                app_session = self.check_replacement_owner(previous)
+                cast = previous.cast
+                if session.dlna:
+                    cast = cast.replacement()
+                else:
+                    self.devices.transfer(session.device, cast, previous.id, session.id)
             except Exception as error:
                 self.release(session, stop_receiver=False)
                 if isinstance(error, media.ServiceError) and error.code != "cast_stop_failed":
                     raise
                 raise fault(503, "cast_receiver_unavailable") from None
             # Each source has a distinct capability URL. Keep the old grant
-            # alive until the shared receiver reports the new URL, including
-            # when the LOAD's acknowledgement was lost.
-            session.cast = previous.cast
+            # alive until the receiver reports the new URL, including when
+            # the playback command's acknowledgement was lost.
+            session.cast = cast
             session.receiver_app_session = app_session
             previous.replaced_by = session.id
             previous.touched = time.monotonic()
@@ -856,7 +903,7 @@ class Controller:
             except Exception:
                 self.record(session, "replacement_load_uncertain")
 
-    def resolve_music_replacement(self, session):
+    def resolve_replacement(self, session):
         """Return True after the new capability is observed on the receiver."""
         previous = self.replacement_previous(session)
         if previous is None:
@@ -880,8 +927,9 @@ class Controller:
             # a fresh app/media ownership check. Late LOADs remain scoped to
             # their own now-revoked media capability.
             try:
-                self.check_music_replacement_owner(previous)
-                self.devices.transfer(session.device, session.cast, session.id, previous.id)
+                self.check_replacement_owner(previous)
+                if not session.dlna:
+                    self.devices.transfer(session.device, session.cast, session.id, previous.id)
                 previous.replaced_by = None
                 previous.touched = time.monotonic()
                 self.record(session, "replacement_reverted")
@@ -1310,7 +1358,7 @@ class Controller:
         return True
 
     def snapshot(self, session, state, position):
-        if session.persistent_music:
+        if session.persistent:
             if state == "finished":
                 session.finished_since = session.finished_since or time.monotonic()
             elif state != "disconnected":
@@ -1363,7 +1411,7 @@ class Controller:
                 result = self.snapshot(session, "paused", session.last_position)
                 result["disconnectPending"] = True
                 return result
-            if session.replaces_id and session.started and not self.resolve_music_replacement(session):
+            if session.replaces_id and session.started and not self.resolve_replacement(session):
                 return self.snapshot(session, "loading", session.last_position)
             if session.source.native_items:
                 m = self.update_native_queue(session)
@@ -1597,7 +1645,7 @@ class Controller:
         if not cast or not session.started:
             return
         if session.dlna:
-            cast.stop_owned(session.url)
+            cast.stop_owned(session.url, alternate.url if alternate is not None else None)
             return
         def owns(content):
             return self.owns_media(session, content) or (alternate is not None and self.owns_media(alternate, content))

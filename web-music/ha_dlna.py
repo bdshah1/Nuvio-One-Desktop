@@ -274,6 +274,15 @@ class DlnaReceiver:
         if peer.state in ACTIVE:
             raise fault("cast_receiver_busy", 409)
 
+    def replacement(self):
+        # The HA renderer uses a new transport URL for each grant. Keep the
+        # previous adapter's seek/pause and ownership observations available
+        # until acceptance, then drive the same renderer through a new adapter.
+        self.check_available()
+        receiver = DlnaReceiver(self.api, self.renderer)
+        receiver.expected_url = self.expected_url
+        return receiver
+
     def take_over(self):
         # Both integrations can refer to the same physical playback. Refresh
         # each after stopping the other, and never send a power-off command.
@@ -324,19 +333,22 @@ class DlnaReceiver:
         state = self.refresh(True)
         return bool(state and state.url == url)
 
-    def stop_owned(self, url):
+    def stop_owned(self, url, alternate_url=None):
+        owned_urls = {url}
+        if alternate_url:
+            owned_urls.add(alternate_url)
         state = self.required()
-        if state.url and state.url != url:
+        if state.url and state.url not in owned_urls:
             return
         if state.state not in ACTIVE:
             return
-        if state.url != url or not state.features & STOP:
+        if state.url not in owned_urls or not state.features & STOP:
             raise fault("cast_stop_failed")
         self.api.service(self.renderer, "media_stop")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             state = self.required()
-            if state.state not in ACTIVE or (state.url and state.url != url):
+            if state.state not in ACTIVE or (state.url and state.url not in owned_urls):
                 return
             time.sleep(.25)
         raise fault("cast_stop_failed")

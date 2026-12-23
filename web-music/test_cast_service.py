@@ -396,6 +396,90 @@ class CastTests(unittest.TestCase):
         self.assertEqual(self.devices.connect_count, 1)
         self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
 
+    def prepare_persistent_video(self, previous=None, kind="relay-vod", identifier=None):
+        # Independent capability paths even for a second selection of the
+        # same finite movie with a different caption preference.
+        self.controller.source_for = lambda *_: Source(MIME_HLS, entry="video.m3u8", release=Mock())
+        descriptor = {"kind":kind,"id":identifier} if identifier else {"kind":kind}
+        payload = {"device": DEVICE, "title":"Video", "source":descriptor, "persistentVideo":True}
+        if previous:
+            payload["replaceId"] = previous.id
+        result = self.controller.prepare(OWNER, payload, {})
+        return self.controller.owned(result["id"], OWNER)
+
+    def test_video_replaces_owned_receiver_with_fresh_source_and_resume_position(self):
+        old = self.prepare_persistent_video()
+        self.controller.start(old, 0, True)
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.receiver.is_idle = False
+        self.devices.media.status.content_id = old.url
+        self.devices.media.status.player_state = "PLAYING"
+        self.assertEqual(self.controller.status(old)["state"], "playing")
+        self.assertTrue(self.controller.active(OWNER)[0]["persistentVideo"])
+        new = self.prepare_persistent_video(old)
+        self.controller.start(new, 37, False)
+        self.assertEqual(self.devices.connect_count, 1)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+        old.source.release.assert_not_called()
+        self.assertEqual(self.devices.media.play_media.call_args.kwargs["current_time"], 37)
+        self.assertFalse(self.devices.media.play_media.call_args.kwargs["autoplay"])
+        self.devices.media.status.content_id = new.url
+        self.devices.media.status.player_state = "PAUSED"
+        self.assertEqual(self.controller.status(new)["state"], "paused")
+        self.assertEqual(self.controller.active(OWNER)[0]["id"], new.id)
+        old.source.release.assert_called_once()
+        self.assertEqual(self.devices.borrowed[DEVICE], new.id)
+
+    def test_explicit_google_cast_replaces_music_with_video_and_back(self):
+        music = self.persistent_song()
+        video = self.prepare_persistent_video(music)
+        self.controller.start(video, 0, True)
+        self.devices.media.status.content_id = video.url
+        self.assertEqual(self.controller.status(video)["state"], "playing")
+        self.assertTrue(music.closed)
+        self.controller.source_for = lambda *_: Source("audio/mp4", entry="audio.m4a", release=Mock())
+        second_music = self.prepare_song_replacement(video)
+        self.controller.start(second_music, 0, True)
+        self.devices.media.status.content_id = second_music.url
+        self.assertEqual(self.controller.status(second_music)["state"], "playing")
+        self.assertTrue(video.closed)
+        self.assertEqual(self.devices.connect_count, 1)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+
+    def test_direct_video_replacement_rejects_reuse_of_rotating_source_ticket(self):
+        for kind in ("relay", "onetube"):
+            with self.subTest(kind=kind):
+                old = self.prepare_persistent_video(kind=kind,identifier="existing-source")
+                self.controller.start(old, 0, True)
+                self.devices.receiver.status.app_id = "CC1AD845"
+                self.devices.media.status.content_id = old.url
+                self.devices.media.status.player_state = "PLAYING"
+                self.controller.status(old)
+                with self.assertRaises(ServiceError) as error:
+                    self.prepare_persistent_video(old,kind,"existing-source")
+                self.assertEqual(error.exception.code, "cast_replacement_requires_fresh_source")
+                old.source.release.assert_not_called()
+                self.controller.release(old, stop_receiver=False)
+
+    def test_detachable_video_marker_authorizes_only_independent_finite_grants(self):
+        for kind, source, expected in (
+                ("relay-vod", Source(MIME_HLS, external="/iptv/cast/access/movie/secret/a0.m3u8", release=Mock()), True),
+                ("onetube", Source(MIME_HLS, external="/iptv/cast/access/tube/secret/a0.m3u8", release=Mock()), True),
+                ("relay", Source(MIME_HLS, external="/iptv/cast/access/live/secret/index.m3u8", live=True), False),
+                ("onetube", Source(MIME_HLS, external="/onetube/web/media/receiver/id/secret/master.m3u8", live=True), False)):
+            with self.subTest(kind=kind, expected=expected):
+                self.controller.source_for = lambda *_: source
+                result = self.controller.prepare(OWNER, {"device":DEVICE,"title":"Video","source":{"kind":kind},
+                                                        "persistentVideo":True}, {})
+                self.assertEqual(result["detachableVideo"], expected)
+                session = self.controller.owned(result["id"], OWNER)
+                self.controller.start(session, 0, True)
+                self.devices.receiver.status.app_id = "CC1AD845"
+                self.devices.media.status.content_id = session.url
+                self.devices.media.status.player_state = "PLAYING"
+                self.assertEqual(self.controller.active(OWNER)[0]["detachableVideo"], expected)
+                self.controller.release(session, stop_receiver=False)
+
     def test_same_shared_list_can_prepare_in_separate_rooms(self):
         second_device = "00000000-0000-4000-8000-000000000002"
         self.devices.list = lambda: [{"id": DEVICE, "name": "Room one", "kind": "audio"},
@@ -1394,6 +1478,61 @@ class HaDlnaTests(unittest.TestCase):
     def prepare(self, kind="relay-vod"):
         result=self.controller.prepare(OWNER,{"device":self.renderer.id,"title":"Test","source":{"kind":kind}}, {})
         return self.controller.owned(result["id"],OWNER)
+
+    def persistent_video(self, name, previous=None):
+        source = Source(MIME_HLS, external=f"/iptv/cast/access/{name}/secret/a0.m3u8", release=Mock())
+        self.controller.source_for = lambda *_: source
+        data = {"device":self.renderer.id, "title":name, "source":{"kind":"relay-vod"}, "persistentVideo":True}
+        if previous:
+            data["replaceId"] = previous.id
+        result = self.controller.prepare(OWNER, data, {})
+        return self.controller.owned(result["id"], OWNER)
+
+    def test_dlna_replaces_exact_owned_renderer_without_stop(self):
+        old = self.persistent_video("first")
+        self.controller.start(old, 0, True)
+        self.assertEqual(self.controller.status(old)["state"], "playing")
+        new = self.persistent_video("second", old)
+        self.controller.start(new, 12, True)
+        self.assertEqual(self.controller.status(new)["state"], "playing")
+        self.assertEqual(self.actions, ["play_media", "play_media", "media_seek"])
+        self.assertEqual(self.url, new.url)
+        self.assertEqual(self.position, 12)
+        self.assertEqual(self.ha.connect.call_count, 1)
+        old.source.release.assert_called_once()
+        self.controller.stop(new)
+        self.assertEqual(self.actions[-1], "media_stop")
+        new.source.release.assert_called_once()
+
+    def test_dlna_does_not_replace_foreign_peer_or_receiver_media(self):
+        old = self.persistent_video("first")
+        self.controller.start(old, 0, True)
+        self.controller.status(old)
+        for peer, url in (("playing", old.url), ("off", "http://foreign/media.mp4")):
+            with self.subTest(peer=peer,url=url):
+                self.peer_state, self.url = peer, url
+                new = self.persistent_video("second", old)
+                with self.assertRaises(ServiceError):
+                    self.controller.start(new, 0, True)
+                self.assertEqual(self.actions, ["play_media"])
+                old.source.release.assert_not_called()
+                new.source.release.assert_called_once()
+
+    def test_dlna_uncertain_replacement_preserves_prior_grant_until_disconnect(self):
+        old = self.persistent_video("first")
+        self.controller.start(old, 0, True)
+        self.controller.status(old)
+        new = self.persistent_video("second", old)
+        self.ha.service.side_effect = OSError("uncertain playback response")
+        self.controller.start(new, 0, True)
+        self.assertEqual(self.controller.status(new)["state"], "loading")
+        old.source.release.assert_not_called()
+        self.ha.service.side_effect = self.service
+        self.controller.stop(new)
+        self.assertEqual(self.actions, ["play_media", "media_stop"])
+        self.assertTrue(old.closed and new.closed)
+        old.source.release.assert_called_once()
+        new.source.release.assert_called_once()
 
     def test_dedicated_dlna_video_uses_same_source_lifecycle_and_disconnect(self):
         session=self.prepare()
