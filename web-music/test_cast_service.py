@@ -27,6 +27,8 @@ MARKER = "a" * 64
 
 class FakeDevices:
     def __init__(self):
+        self.borrowed = {}
+        self.connect_count = 0
         self.media = Mock()
         self.media.status = SimpleNamespace(content_id=None, player_state="IDLE",
                                            idle_reason=None, adjusted_current_time=0, duration=0)
@@ -49,10 +51,18 @@ class FakeDevices:
         return [{"id": DEVICE, "name": "Fixture speaker", "kind": "audio"}]
 
     def connect(self, device, lease=None):
+        self.borrowed[device] = lease
+        self.connect_count += 1
         return self.receiver
 
     def release(self, device, cast, lease=None):
-        disconnect(cast)
+        if self.borrowed.get(device) == lease:
+            self.borrowed.pop(device, None)
+
+    def transfer(self, device, cast, old_lease, new_lease):
+        if cast is not self.receiver or self.borrowed.get(device) != old_lease:
+            raise ServiceError(409, "cast_not_owned")
+        self.borrowed[device] = new_lease
 
     def close(self):
         pass
@@ -118,6 +128,15 @@ class PersistentCastTests(unittest.TestCase):
         with self.assertRaises(ServiceError) as error:
             self.device.connect(DEVICE, "session-c")
         self.assertEqual(error.exception.code, "cast_receiver_busy")
+        self.cast.disconnect.assert_not_called()
+
+    def test_transfers_exact_live_socket_and_rejects_stale_lease(self):
+        cast = self.device.connect(DEVICE, "session-a")
+        self.device.transfer(DEVICE, cast, "session-a", "session-b")
+        self.device.release(DEVICE, cast, "session-a")
+        self.assertEqual(self.device.borrowed[DEVICE], "session-b")
+        with self.assertRaises(ServiceError):
+            self.device.transfer(DEVICE, cast, "session-a", "session-c")
         self.cast.disconnect.assert_not_called()
 
     def test_failed_status_does_not_destroy_live_connection(self):
@@ -258,6 +277,124 @@ class CastTests(unittest.TestCase):
         prepared = self.controller.prepare(OWNER, {"device": DEVICE, "title": "Fixture",
                           "source": {"kind": "local", "size": size, "mime": "video/mp4"}}, {})
         return self.controller.owned(prepared["id"], OWNER), prepared["sender"]
+
+    def persistent_song(self):
+        self.controller.source_for = lambda *_: Source("audio/mp4", entry="song.m4a", release=Mock())
+        result = self.controller.prepare(OWNER, {"device": DEVICE, "title": "First", "source": {"kind": "music-file", "id": "first"},
+                                                "persistentMusic": True}, {})
+        session = self.controller.owned(result["id"], OWNER)
+        self.controller.start(session, 0, True)
+        self.devices.receiver.status.app_id = "CC1AD845"
+        self.devices.receiver.is_idle = False
+        self.devices.media.status.content_id = session.url
+        self.devices.media.status.player_state = "PLAYING"
+        self.assertEqual(self.controller.status(session)["state"], "playing")
+        return session
+
+    def prepare_song_replacement(self, previous, owner=OWNER):
+        result = self.controller.prepare(owner, {"device": DEVICE, "title": "Second", "source": {"kind": "music-file", "id": "second"},
+                                                "replaceId": previous.id, "persistentMusic": True}, {})
+        return self.controller.owned(result["id"], owner)
+
+    def test_music_replacement_retains_old_source_until_new_url_observed(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.assertEqual(self.controller.status(old)["state"], "playing")
+        self.assertNotEqual(old.url, new.url)
+        self.controller.start(new, 0, True)
+        self.assertEqual(self.devices.connect_count, 1)
+        self.assertEqual(self.devices.borrowed[DEVICE], new.id)
+        self.assertEqual(self.controller.status(new)["state"], "loading")
+        old.source.release.assert_not_called()
+        self.assertIs(self.controller.receiver_session(old.id, old.receiver), old)
+        with self.assertRaises(ServiceError):
+            self.controller.owned(old.id, OWNER)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+        self.devices.media.status.content_id = new.url
+        self.assertEqual(self.controller.status(new)["state"], "playing")
+        self.assertTrue(old.closed)
+        old.source.release.assert_called_once()
+        self.assertEqual(self.devices.borrowed[DEVICE], new.id)
+        with self.assertRaises(ServiceError):
+            self.controller.receiver_session(old.id, old.receiver)
+        self.controller.stop(new)
+        new.source.release.assert_called_once()
+
+    def test_staged_music_can_cancel_without_interfering_with_playback(self):
+        old = self.persistent_song()
+        with self.assertRaises(ServiceError):
+            self.prepare_song_replacement(old, OTHER)
+        new = self.prepare_song_replacement(old)
+        with self.assertRaises(ServiceError):
+            self.prepare_song_replacement(old)
+        self.controller.stop(new)
+        self.assertEqual(self.controller.status(old)["state"], "playing")
+        self.assertEqual(self.devices.borrowed[DEVICE], old.id)
+        old.source.release.assert_not_called()
+        new.source.release.assert_called_once()
+
+    def test_replacement_never_overwrites_foreign_app_or_content(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.devices.media.status.content_id = "http://foreign/audio.mp4"
+        with self.assertRaises(ServiceError) as error:
+            self.controller.start(new, 0, True)
+        self.assertEqual(error.exception.code, "cast_not_owned")
+        self.assertEqual(self.devices.borrowed[DEVICE], old.id)
+        self.assertEqual(self.devices.media.play_media.call_count, 1)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
+        old.source.release.assert_not_called()
+        new.source.release.assert_called_once()
+
+    def test_uncertain_music_replacement_restores_old_lease_after_deadline(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.devices.media.play_media.side_effect = OSError("lost acknowledgement")
+        self.controller.start(new, 0, True)
+        self.assertEqual(self.controller.status(new)["state"], "loading")
+        new.started_at -= 61
+        with self.assertRaises(ServiceError) as error:
+            self.controller.status(new)
+        self.assertEqual(error.exception.code, "cast_ended")
+        self.assertEqual(self.devices.borrowed[DEVICE], old.id)
+        self.assertEqual(self.controller.status(old)["state"], "playing")
+        old.source.release.assert_not_called()
+        new.source.release.assert_called_once()
+
+    def test_disconnect_during_uncertain_replacement_stops_old_grant(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.controller.start(new, 0, True)
+        self.controller.stop(new)
+        self.assertTrue(old.closed)
+        self.assertTrue(new.closed)
+        self.assertNotIn(DEVICE, self.devices.borrowed)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
+
+    def test_disconnect_owns_both_current_and_pending_replacement_urls(self):
+        old = self.persistent_song()
+        new = self.prepare_song_replacement(old)
+        self.controller.start(new, 0, True)
+        self.devices.media.update_status.side_effect = lambda callback_function: callback_function(True, {
+            "type":"MEDIA_STATUS", "status":[{"playerState":"PLAYING", "media":{"contentId":old.url},
+                "extendedStatus":{"playerState":"LOADING", "media":{"contentId":new.url}}}]})
+        self.controller.stop(new)
+        self.assertTrue(old.closed and new.closed)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_called_once()
+
+    def test_finished_music_lease_can_replace_owned_idle_app(self):
+        old = self.persistent_song()
+        self.devices.media.status.player_state = "IDLE"
+        self.devices.media.status.idle_reason = "FINISHED"
+        self.assertEqual(self.controller.status(old)["state"], "finished")
+        old.finished_since -= 20
+        old.touched -= 20
+        self.assertFalse(old.expired())
+        self.devices.media.status.content_id = None
+        new = self.prepare_song_replacement(old)
+        self.controller.start(new, 0, True)
+        self.assertEqual(self.devices.connect_count, 1)
+        self.devices.receiver.socket_client.receiver_controller.send_message.assert_not_called()
 
     def test_same_shared_list_can_prepare_in_separate_rooms(self):
         second_device = "00000000-0000-4000-8000-000000000002"
@@ -1029,6 +1166,27 @@ class CastTests(unittest.TestCase):
                         segment.assert_called_once_with(0)
                 source.release()
                 playback.close.assert_called_once_with(relay_id,video,OWNER)
+
+    def test_direct_online_music_gets_independent_owner_scoped_grant(self):
+        from media_service import PREFIX
+        relay_id, video = "b"*32, "abcdefghijk"
+        entry, child = "c"*32+".m3u8", "d"*32+".ts"
+        relay = SimpleNamespace(key=relay_id, owner=OWNER, video_id=video, profile=2, cookie="fixture-cookie", get_master=lambda:b"master", duration_ms=5000)
+        prefix = f"{PREFIX}/session/{relay_id}/"
+        manifest = f"#EXTM3U\n#EXTINF:5,\n{prefix}{child}\n#EXT-X-ENDLIST\n".encode()
+        packed = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf1"+b"fixture"
+        playback = SimpleNamespace(lock=threading.RLock(), prune=Mock(), clock=lambda:0, sessions={relay_id:relay},
+                                   open=Mock(return_value=({},relay)), close=Mock(), media=Mock())
+        playback.media.side_effect = lambda sid,name,cookie,range_header: Upstream(200,MIME_HLS,manifest) if name==entry else Upstream(200,"video/mp2t",packed)
+        self.controller.source_for = factory(SimpleNamespace(playback=playback,download=SimpleNamespace(ffmpeg="ffmpeg")),lambda *_:(480,"variant",prefix+entry))
+        request = {"profile":2,"device":DEVICE,"title":"Song","source":{"kind":"music","video":video,"profile":5,
+                    "queue":[{"video":"mnopqrstuvw","title":"Next"}]}}
+        result = self.controller.prepare(OWNER, request, {})
+        session = self.controller.owned(result["id"], OWNER)
+        playback.open.assert_called_once_with(video, OWNER, profile=2, deadline=None)
+        self.assertEqual(len(session.source.native_items), 2)
+        self.controller.release(session)
+        playback.close.assert_called_once_with(relay_id, video, OWNER)
 
     def test_independent_relay_retries_preserve_requested_position_and_are_bounded(self):
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Movie","source":{"kind":"relay-vod"}}, {})

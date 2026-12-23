@@ -238,11 +238,13 @@ def factory(service, select_hls):
                 prepared[entry] = read
                 native.append((entry, track.title, track.artist, track.duration))
             return Source("audio/mp4", entry=native[0][0], prepared_items=prepared, native_items=tuple(native))
-        if voice:
+        if voice or (kind == "music" and descriptor.get("video") is not None):
             video, profile = descriptor.get("video"), descriptor.get("profile")
             if (kind != "music" or not isinstance(video, str) or not media.VIDEO_ID.fullmatch(video)
                     or type(profile) is not int or not 1 <= profile <= 6):
                 raise fault(400, "invalid_cast_source")
+            if descriptor.get("radio") and descriptor["radio"]["current"]["video"] != video:
+                raise fault(403, "profile_unverified")
             _, session = service.playback.open(video, owner, profile=profile, deadline=deadline)
             try:
                 if descriptor.get("radio"):
