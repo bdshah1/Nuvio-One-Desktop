@@ -60,11 +60,21 @@ private fun fetchBranding(id: String, remainingNanos: Long): String? {
         if (!response.isSuccessful) return@use null
         val bytes = response.body?.byteStream()?.readNBytes(65_537) ?: return@use null
         if (bytes.size > 65_536) return@use null
-        val titles = JsonParser.parseString(bytes.decodeToString()).asJsonObject.getAsJsonArray("titles") ?: return@use null
-        titles.firstNotNullOfOrNull { element ->
-            val row = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@firstNotNullOfOrNull null
-            if (row.get("original")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true) return@firstNotNullOfOrNull null
-            row.get("title")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
-        }
+        parseBrandingTitle(bytes.decodeToString())
     }
+}
+
+/** Only the highest-ranked, trusted non-original title can replace the original. */
+internal fun parseBrandingTitle(body: String): String? {
+    return try {
+        val titles = JsonParser.parseString(body).asJsonObject.getAsJsonArray("titles") ?: return null
+        val row = titles.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val original = row.get("original")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: return null
+        if (original) return null
+        val locked = row.get("locked")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true
+        val votes = row.get("votes")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
+        if (!locked && (votes == null || !votes.isFinite() || votes < 0)) return null
+        row.get("title")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+            ?.replace(Regex(">(?=[\\p{L}\\p{N}_])"), "")?.trim()?.take(250)?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) { null }
 }
