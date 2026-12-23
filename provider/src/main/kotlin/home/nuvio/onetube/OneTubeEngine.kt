@@ -137,17 +137,18 @@ class OneTubeEngine(stateDir: Path) {
         return next
     }
 
-    fun searchMore(owner: String, token: String, query: String, filter: SearchFilter, shelf: Int): Page {
+    internal fun searchMore(owner: String, token: String, query: String, filter: SearchFilter, shelf: Int, completion: SearchCompletion): Page {
         val scope = SearchScope(query, filter, shelf)
         val entry = pageTokens.get(token, owner, scope, System.currentTimeMillis())
             ?: throw EngineException(404, "cursor_expired")
         val group = manager.contentService.continueGroup(entry) ?: throw EngineException(502)
-        val now = System.currentTimeMillis()
-        val next = projectBrowsePage(listOf(group), false, null, filter == SearchFilter.SHORTS) {
-            continuation(owner, it, now, scope)
+        return completion.finish {
+            val now = System.currentTimeMillis()
+            pageTokens.remove(token)
+            projectBrowsePage(listOf(group), false, null, filter == SearchFilter.SHORTS) {
+                continuation(owner, it, now, scope)
+            }
         }
-        pageTokens.remove(token)
-        return next
     }
 
     private fun page(owner: String, groups: List<MediaGroup>, grouped: Boolean = false, unnamedTitle: String? = null): Page {

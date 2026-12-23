@@ -250,7 +250,8 @@ internal data class Content(
         val contents: List<Shelf?>?
     ) {
         data class Shelf(
-            val shelfRenderer: ShelfRenderer?
+            val shelfRenderer: ShelfRenderer?,
+            val gridRenderer: GridRenderer?
         )
     }
 }

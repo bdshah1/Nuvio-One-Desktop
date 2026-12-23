@@ -22,7 +22,11 @@ internal fun projectBrowsePage(
     return Page(cards, next)
 }
 
-private fun cardKey(card: VideoCard) = card.videoId ?: card.playlistId ?: card.channelId
+private fun cardKey(card: VideoCard) = card.kind to when (card.kind) {
+    "VIDEO" -> card.videoId
+    "PLAYLIST" -> card.playlistId
+    else -> card.channelId
+}
 
 private fun toCard(item: MediaItem, forceShorts: Boolean = false): VideoCard? {
     val kind = when {

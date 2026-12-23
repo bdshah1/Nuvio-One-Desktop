@@ -130,13 +130,14 @@ fun main() {
                 val user = if (guest) verifiedGuestOwner(h.requestHeaders.getFirst("X-OneTube-Guest"), profile, action)
                     else owner(h, profile)
                 if (!resolverSlot.tryAcquire(2, TimeUnit.SECONDS)) throw EngineException(429)
+                val searchCompletion = SearchCompletion()
                 val resolution = CompletableFuture.supplyAsync({
                     try {
                         when (action) {
                             "home" -> engine.home(user)
                             "feed" -> engine.feed(user, args.string("section", 16))
                             "search" -> engine.search(user, args.string("query", 120), searchFilter(args))
-                            "search-more" -> engine.searchMore(user, args.string("continuation", 40), args.string("query", 120), searchFilter(args) ?: throw EngineException(400), args.get("shelf")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber && it.toString().matches(Regex("[0-9]{1,2}")) }?.asInt?.takeIf { it in 0..19 } ?: throw EngineException(400))
+                            "search-more" -> engine.searchMore(user, args.string("continuation", 40), args.string("query", 120), searchFilter(args) ?: throw EngineException(400), args.get("shelf")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber && it.toString().matches(Regex("[0-9]{1,2}")) }?.asInt?.takeIf { it in 0..19 } ?: throw EngineException(400), searchCompletion)
                             "channel" -> engine.channel(user, args.string("channelId", 24).takeIf { it.matches(Regex("UC[A-Za-z0-9_-]{22}")) } ?: throw EngineException(400))
                             "playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
                             "related" -> engine.related(user, args.videoId(), grouped = guest && relatedGrouped(args))
@@ -153,7 +154,8 @@ fun main() {
                 val value = try {
                     resolution.get(25, TimeUnit.SECONDS)
                 } catch (_: TimeoutException) {
-                    throw EngineException(503)
+                    if (action == "search-more") searchCompletion.timeoutOrResult() ?: throw EngineException(503)
+                    else throw EngineException(503)
                 } catch (e: ExecutionException) {
                     throw (e.cause as? EngineException ?: EngineException(502))
                 }

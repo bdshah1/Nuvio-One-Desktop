@@ -7,6 +7,27 @@ import com.liskovsoft.youtubeapi.service.data.YouTubeMediaItem
 import kotlin.test.*
 
 class FilteredSearchTest {
+    @Test fun timeoutAndCompletionCommitAreMutuallyExclusive() {
+        val late = SearchCompletion()
+        assertNull(late.timeoutOrResult())
+        var committed = false
+        assertFailsWith<EngineException> { late.finish { committed = true; Page(emptyList()) } }
+        assertFalse(committed)
+        val done = SearchCompletion()
+        val page = done.finish { Page(emptyList()) }
+        assertEquals(page, done.timeoutOrResult())
+        val racing = SearchCompletion()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val completed = executor.submit<Page> { racing.finish { entered.countDown(); release.await(); Page(emptyList()) } }
+            entered.await()
+            val timeout = executor.submit<Page?> { racing.timeoutOrResult() }
+            release.countDown()
+            assertEquals(completed.get(), timeout.get())
+        } finally { executor.shutdownNow() }
+    }
     @Test fun cursorScopeExpirySingleUseAndOwnerFirstEviction() {
         val store = PageCursors<String>()
         val scope = SearchScope("a\\\"雪", SearchFilter.SHORTS, 1)
