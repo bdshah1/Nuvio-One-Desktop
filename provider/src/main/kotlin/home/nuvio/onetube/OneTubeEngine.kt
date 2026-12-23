@@ -68,6 +68,14 @@ class OneTubeEngine(stateDir: Path) {
         manager = YouTubeServiceManager.instance()
     }
 
+    private val comments = PublicComments()
+    internal fun comments(owner: String, id: String, sort: String, reply: Boolean, cursor: String?): PublicCommentsPage =
+        RetrofitHelper.withPublicPlaybackDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(8)) {
+            comments.read(owner, id, sort, reply, cursor,
+                { manager.mediaItemService.getMetadata(id)?.let { if (sort == "newest") it.newestCommentsKey else it.commentsKey } },
+                { com.liskovsoft.youtubeapi.comments.ReadOnlyComments.page(it) })
+        }
+
     // The upstream engine is a singleton. All calls go through the server's single resolver slot.
     fun home(owner: String) = page(owner, cachedFeed("home") { manager.contentService.homeObserve.blockingFirst(emptyList()) }, grouped = true)
     fun feed(owner: String, section: String): Page {

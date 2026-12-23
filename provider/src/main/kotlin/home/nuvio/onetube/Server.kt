@@ -60,7 +60,7 @@ internal fun verifiedOwner(userRow: JsonObject, profiles: com.google.gson.JsonAr
 
 internal fun verifiedGuestOwner(guest: String?, profile: Int, action: String): String {
     if (profile !in 1..6) throw EngineException(400)
-    if (action !in setOf("home", "feed", "search", "search-more", "channel", "playlist", "related", "more", "suggestions")) throw EngineException(403)
+    if (action !in setOf("home", "feed", "search", "search-more", "channel", "playlist", "related", "more", "suggestions", "comments", "replies")) throw EngineException(403)
     val id = guest?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,64}")) } ?: throw EngineException(400)
     return "guest:$id/$profile"
 }
@@ -129,7 +129,7 @@ fun main() {
                 if (!nativeEnabled && action in setOf("resolve", "segments")) throw EngineException(403)
                 val user = if (guest) verifiedGuestOwner(h.requestHeaders.getFirst("X-OneTube-Guest"), profile, action)
                     else owner(h, profile)
-                if (!resolverSlot.tryAcquire(2, TimeUnit.SECONDS)) throw EngineException(429)
+                if (!resolverSlot.tryAcquire(if (action == "comments" || action == "replies") 0 else 2, TimeUnit.SECONDS)) throw EngineException(429)
                 val searchCompletion = SearchCompletion()
                 val resolution = CompletableFuture.supplyAsync({
                     try {
@@ -142,6 +142,7 @@ fun main() {
                             "playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
                             "related" -> engine.related(user, args.videoId(), grouped = guest && relatedGrouped(args))
                             "more" -> engine.more(user, args.string("continuation", 40))
+                            "comments", "replies" -> engine.comments(user, args.videoId(), args.string("sort", 6), action == "replies", args.get("cursor")?.let { args.string("cursor", 40) })
                             "suggestions" -> engine.suggestions(args.string("query", 120))
                             "resolve" -> engine.resolve(args.videoId(), args.get("maxHeight")?.asInt?.takeIf { it in 144..2160 } ?: 1080)
                             "segments" -> engine.segments(args.videoId())
