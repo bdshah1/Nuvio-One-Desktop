@@ -453,20 +453,15 @@ class Handler(media.Handler):
             if not isinstance(key,str) or not JOB_ID.fullmatch(key) or not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video):raise fault(400,"invalid_session")
             service.playback.close(key,video,owner);self.reply_json(200,{"ok":True});return
         if self.path==PREFIX+"/catalog":
-            enrichment=data.get("action")=="album-years"
-            # A single optional background lookup can use at most one of the
-            # two existing catalog slots, leaving capacity for normal browsing
-            # and station generation. Audio playback has its own resolver.
-            if enrichment and not service.album_year_slot.acquire(False):raise fault(429,"catalog_busy")
+            # Slow, optional year lookups never reserve either foreground
+            # catalog slot. One bounded metadata request may run at a time.
+            slots=service.album_year_slot if data.get("action")=="album-years" else service.catalog_slots
+            if not slots.acquire(False):raise fault(429,"catalog_busy")
             try:
-                if not service.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
-                try:
-                    try:page=catalog.page(data)
-                    except OSError:raise media.upstream_error("catalog_unavailable") from None
-                    self.reply_json(200,page)
-                finally:service.catalog_slots.release()
-            finally:
-                if enrichment:service.album_year_slot.release()
+                try:page=catalog.page(data)
+                except OSError:raise media.upstream_error("catalog_unavailable") from None
+                self.reply_json(200,page)
+            finally:slots.release()
             return
         if self.path==PREFIX+"/artwork-refs":
             urls=data.get("urls")

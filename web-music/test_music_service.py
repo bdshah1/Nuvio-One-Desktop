@@ -83,6 +83,42 @@ class MusicTests(unittest.TestCase):
         for ids in ([],["https://example.test"],[english]*5):
             with self.assertRaises(ServiceError):catalog.page({"action":"album-years","ids":ids})
 
+    def test_slow_album_year_lookup_preserves_foreground_catalog_capacity(self):
+        entered=threading.Event();resume=threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            service=MusicService(tmp,owner_verifier=lambda *_:("owner","profile"))
+            def catalog_page(data):
+                if data["action"]=="album-years":
+                    entered.set();resume.wait(4)
+                    return {"years":{"MPREfixture":"1998"}}
+                return {"rows":[]}
+            service.public_catalog.page=catalog_page
+            httpd=server(("127.0.0.1",0),service)
+            threading.Thread(target=httpd.serve_forever,daemon=True).start()
+            profile=str(uuid.uuid4())
+            def request(action):
+                conn=http.client.HTTPConnection("127.0.0.1",httpd.server_port,timeout=6)
+                try:
+                    conn.request("POST","/music/web/catalog",json.dumps({"action":action,"profile":1,"profileUuid":profile}),{"Content-Type":"application/json"})
+                    response=conn.getresponse();response.read();return response.status
+                finally:conn.close()
+            status=[]
+            lookup=threading.Thread(target=lambda:status.append(request("album-years")),daemon=True)
+            try:
+                lookup.start();self.assertTrue(entered.wait(3))
+                # Both normal slots remain available, and a duplicate optional
+                # request yields immediately instead of queuing more work.
+                acquired=[service.catalog_slots.acquire(False) for _ in range(2)]
+                try:self.assertEqual(acquired,[True,True])
+                finally:
+                    for held in acquired:
+                        if held:service.catalog_slots.release()
+                self.assertEqual(request("album-years"),429)
+                self.assertEqual(request("search"),200)
+            finally:
+                resume.set();lookup.join(6);httpd.shutdown();httpd.server_close();service.download.closed.set()
+            self.assertEqual(status,[200])
+
     def test_radio_prompt_uses_native_watch_recommendations_and_excludes_repeats(self):
         def song(index,artist):
             return {"videoId":f"{index:011d}","title":f"Song {index}","artist":artist,"length":"3:15",
