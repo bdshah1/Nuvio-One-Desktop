@@ -2,7 +2,10 @@
 import copy
 import http.server
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -10,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from media_service import ServiceError
-from shared_music import Emby, Worker
+from shared_music import Emby, Ingest, Worker
 
 
 class FakeEmby(http.server.BaseHTTPRequestHandler):
@@ -56,6 +59,13 @@ class FakeEmby(http.server.BaseHTTPRequestHandler):
             return self.reply()
         if parts == ["Items", "playlist1"] and self.command == "DELETE":
             store["lists"].pop("playlist1", None)
+            return self.reply()
+        if parts == ["Items", "lib", "Refresh"] and self.command == "POST":
+            for file in self.server.root.glob("Nuvio/*/*/audio.m4a"):
+                store["audio"]["indexed"] = {"Id":"indexed", "Type":"Audio", "Name":"Fixture",
+                                                "Path":"/music/"+file.relative_to(self.server.root).as_posix(),
+                                                "RunTimeTicks": 20_000_000}
+                store["payload"] = file.read_bytes()
             return self.reply()
         if parts[:3] == ["Playlists", "playlist1", "Items"]:
             members = store["members"]
@@ -129,6 +139,7 @@ class SharedMusicTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         payload = b"recording-bytes"
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeEmby)
+        self.server.root = self.root
         self.store = self.server.store = {"lists": {}, "members": [], "audio": {}, "payload": payload, "creates": 0, "adds": 0}
         for item in ("a", "b"):
             (self.root / f"{item}.m4a").write_bytes(payload)
@@ -187,6 +198,61 @@ class SharedMusicTest(unittest.TestCase):
         self.store["audio"]["a"]["Path"] = "/outside/a.m4a"
         with self.assertRaises(ServiceError):
             self.backend.exact_audio("a")
+
+    def test_local_recording_ingest_static_playback_and_download(self):
+        from music_service import DownloadService, LocalLibrary, run_probe
+        from cast_sources import factory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        ffmpeg = os.environ.get("MUSIC_TEST_FFMPEG") or shutil.which("ffmpeg")
+        ffprobe = os.environ.get("MUSIC_TEST_FFPROBE") or shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg unavailable")
+        owned = self.root / "owned"
+        owned.mkdir()
+        subprocess.run([ffmpeg,"-hide_banner","-loglevel","error","-f","lavfi","-i","sine=frequency=440:duration=2",
+                        "-c:a","pcm_s16le",str(owned/"tone.wav")], check=True)
+        library = LocalLibrary(owned, ffprobe)
+        download = DownloadService(self.root / "stage", library, ffmpeg, ffprobe)
+        self.addCleanup(download.closed.set)
+        owner = ("account", str(uuid.uuid4()))
+        track = {"provider":"local", "id":next(iter(library.files())), "title":"Tagged fixture", "artist":"Fixture artist", "year":"2026"}
+        ingest = Ingest(self.backend, download, {owner[0]})
+        with self.assertRaises(ServiceError):
+            ingest.prepare(("outsider", owner[1]), track, lambda:None)
+        audio = ingest.prepare(owner, track, lambda:None)
+        self.assertEqual(audio.item, "indexed")
+        file = self.root / "Nuvio" / "local" / track["id"] / "audio.m4a"
+        self.assertEqual(run_probe(file, ffprobe)["format"]["tags"]["title"], track["title"])
+        self.assertEqual(ingest.prepare(owner, track, lambda:None).item, "indexed")
+        logical = str(uuid.uuid4())
+        backend_id = self.backend.create(logical)
+        self.backend.append(backend_id, audio.item)
+        entry_id = str(uuid.uuid4())
+        row = {"id":entry_id, "listId":logical, "backendId":backend_id, "backendItemId":audio.item,
+               "backendEntryId":self.backend.members(backend_id)[0][0]}
+        playlists = Mock()
+        playlists.resolve_many.return_value = [row]
+        source_for = factory(SimpleNamespace(shared=self.backend, playlists=playlists), None)
+        descriptor = {"kind":"music-shared","id":entry_id,"playlistId":logical,"profile":1,
+                      "sharedQueue":[{"id":entry_id,"playlistId":logical}]}
+        source = source_for(owner, descriptor, {"Authorization":"Bearer fixture", "apikey":"fixture"})
+        self.assertEqual(len(source.native_items), 1)
+        with source.prepared_items[source.entry]("bytes=2-5")[1] as response:
+            self.assertEqual(response.read(), file.read_bytes()[2:6])
+        job = download.start(owner, {"provider":"shared","id":entry_id,"playlistId":logical,"kind":"music",
+                                    "quality":"standard","purpose":"play","requestId":str(uuid.uuid4())}, (self.backend,audio))
+        import time
+        deadline = time.monotonic()+30
+        while job.state == "preparing" and time.monotonic()<deadline:
+            time.sleep(.1)
+        self.assertEqual(job.state, "ready", job.error)
+        download.status(owner, job.id)
+        _,handle,start,end,partial = download.read(job.id,job.filename,job.secret,"bytes=2-5")
+        with handle:
+            self.assertEqual(len(handle.read(end-start+1)),4)
+        download.done(job)
+        download.release(owner,job.id)
 
 
 if __name__ == "__main__":

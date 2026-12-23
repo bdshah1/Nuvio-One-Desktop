@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from cast_service import Controller, Source, serve
 from media_service import MIME_HLS, ServiceError
 from test_cast_service import DEVICE, MARKER, FakeDevices
-from voice_service import Preset, Voice, START_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
+from voice_service import Preset, Voice, START_PATH, ALIASES_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
 
 
 ACCOUNT = str(uuid.uuid4())
@@ -101,6 +101,46 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(len(self.controller.active(PRESET.owner)), 1)
         self.controller.stop(next(iter(self.controller.sessions.values())))
         self.release.assert_called_once()
+
+    def test_voice_playlist_uses_authorized_snapshot(self):
+        playlist = str(uuid.uuid4())
+        entries = [{"id":str(uuid.uuid4()),"listId":playlist,"backendId":"playlist","backendItemId":str(i),
+                    "backendEntryId":str(i),"track":{"provider":"shared"}} for i in range(2)]
+        row = {"grant_id":PRESET.id,"account_id":ACCOUNT,"profile_uuid":PROFILE,"profile_index":1,
+               "receiver_id":DEVICE,"title":"Family mix","playlist_id":playlist,"entries":entries}
+        self.authority.side_effect = None
+        self.authority.return_value = Preset.from_row(row)
+        self.source.return_value = Source("audio/mp4",entry="track0001.m4a",release=self.release)
+        job = self.voice.submit(AUTH, {**self.body(),"alias":"Family Mix"})
+        self.assertEqual(self.terminal(job)["state"], "playing")
+        descriptor=self.source.call_args.args[1]
+        self.assertEqual(descriptor["kind"],"music-shared")
+        self.assertEqual(descriptor["sharedRows"],tuple(entries))
+        self.assertTrue(self.source.call_args.kwargs["voice"])
+        self.authority.mark_verified.assert_called_once_with(TOKEN,"Family Mix",PRESET.id)
+
+    def test_voice_personal_playlist_passes_complete_online_queue(self):
+        playlist = str(uuid.uuid4())
+        tracks = [{"id":"fixture1234","title":"First","provider":"youtube"},
+                  {"id":"second12345","title":"Second","provider":"youtube"}]
+        entries = [{"id":str(uuid.uuid4()),"listId":playlist,"track":track} for track in tracks]
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET,video=None,playlist_id=playlist,entries=tuple(entries))
+        self.source.return_value.next_music = Mock()
+        job = self.voice.submit(AUTH, {**self.body(),"alias":"Personal Mix"})
+        self.assertEqual(self.terminal(job)["state"], "playing")
+        descriptor=self.source.call_args.args[1]
+        self.assertEqual(descriptor["video"], tracks[0]["id"])
+        self.assertEqual([row["video"] for row in descriptor["queue"]],[tracks[1]["id"]])
+        self.assertEqual(next(iter(self.controller.sessions.values())).queue,[(tracks[1]["id"],tracks[1]["title"])])
+
+    def test_aliases_require_room_capability(self):
+        self.authority.aliases.return_value=["Family Mix"]
+        self.assertEqual(self.request("GET",ALIASES_PATH),(200,{"aliases":["Family Mix"]}))
+        self.assertEqual(self.request("GET",ALIASES_PATH,marker=None)[0],403)
+        self.assertEqual(self.request("GET",ALIASES_PATH,auth=None)[0],401)
+        self.authority.aliases.side_effect=ServiceError(401,"voice_unauthorized")
+        self.assertEqual(self.request("GET",ALIASES_PATH)[0],401)
 
     def test_radio_preset_uses_existing_autonomous_station(self):
         seeds = (PRESET.video, "second12345")

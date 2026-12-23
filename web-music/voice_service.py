@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -16,6 +18,7 @@ from catalog import long_radio_track
 
 VOICE_PREFIX = "/cast/web/voice/v1/"
 START_PATH = VOICE_PREFIX + "start"
+ALIASES_PATH = VOICE_PREFIX + "aliases"
 JOB_PATH = re.compile(VOICE_PREFIX + r"jobs/([a-f0-9-]{36})")
 TOKEN = re.compile(r"[a-f0-9]{64}")
 START_SECONDS = 150
@@ -112,11 +115,11 @@ class Authority:
             raise ValueError("Invalid voice API key")
         self.api_key = api_key
 
-    def call(self, token, rpc, maximum):
+    def call(self, rpc, fields, maximum):
         conn = http.client.HTTPSConnection(media.HOME_ACCOUNT_HOST, timeout=3, context=media.TLS)
         try:
             conn.request("POST", "/rest/v1/rpc/" + rpc,
-                         json.dumps({"p_token": token}),
+                         json.dumps(fields),
                          {"Content-Type": "application/json", "apikey": self.api_key})
             with conn.getresponse() as response:
                 if response.status in (401, 403):
@@ -126,30 +129,44 @@ class Authority:
                 body = response.read(maximum + 1)
                 if len(body) > maximum:
                     raise ValueError()
-                rows = json.loads(body)
-                if rows == []:
-                    raise fail(401, "voice_unauthorized")
-                if not isinstance(rows, list) or len(rows) != 1:
-                    raise ValueError()
-                return Preset.from_row(rows[0])
+                return json.loads(body)
         except (OSError, ValueError, http.client.HTTPException):
             raise fail(503, "voice_authority_unavailable") from None
         finally:
             conn.close()
 
-    def __call__(self, token):
+    def __call__(self, token, alias=None):
+        if alias is None:
+            rows = self.call("nuvio_voice_resolve", {"p_token":token}, 4096)
+        else:
+            rows = self.call("nuvio_music_voice_resolve", {"p_token":token,"p_alias":alias}, 2*1024**2)
+        if rows == []:
+            raise fail(401, "voice_unauthorized")
+        if not isinstance(rows,list) or len(rows)!=1:
+            raise fail(503,"voice_authority_unavailable")
+        return Preset.from_row(rows[0])
+
+    def aliases(self,token):
+        result=self.call("nuvio_music_voice_aliases",{"p_token":token},65536)
+        if not isinstance(result,list) or len(result)>500 or any(not isinstance(alias,str) or not 1<=len(alias)<=80 for alias in result):
+            raise fail(503,"voice_authority_unavailable")
+        return result
+
+    def mark_verified(self, token, alias, grant_id):
         try:
-            return self.call(token, "nuvio_voice_resolve", 4096)
-        except media.ServiceError as error:
-            if error.code != "voice_unauthorized":
-                raise
-        return self.call(token, "nuvio_music_voice_resolve", 2*1024**2)
+            key = Path(os.environ["MUSIC_PLAYLIST_WORKER_TOKEN_FILE"]).read_text(encoding="ascii").strip()
+        except (KeyError,OSError,ValueError):
+            raise fail(503,"voice_authority_unavailable") from None
+        result = self.call("nuvio_music_voice_verified", {"p_token":token,"p_alias":alias,"p_provider_token":key,"p_grant_id":grant_id}, 4096)
+        if result is not True:
+            raise fail(403,"voice_unauthorized")
 
 
 @dataclass
 class Job:
     preset: Preset
     digest: bytes
+    alias: str | None = None
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created: float = field(default_factory=time.monotonic)
     updated: float = field(default_factory=time.monotonic)
@@ -172,14 +189,20 @@ class Voice:
         self.attempts = deque()
         self.radio_start_cache = OrderedDict()
 
-    def resolve(self, token):
-        preset = self.authority(token)
+    def resolve(self, token, alias=None):
+        preset = self.authority(token) if alias is None else self.authority(token,alias)
         if preset.owner[0] not in self.accounts:
             raise fail(403, "voice_unauthorized")
+        if (alias is not None) != bool(preset.playlist_id):
+            raise fail(403,"voice_unauthorized")
         return preset
 
-    def recheck(self, token, preset):
-        if self.resolve(token) != preset:
+    def aliases(self,authorization):
+        token=token_for(authorization)
+        return {"aliases":self.authority.aliases(token)}
+
+    def recheck(self, token, preset, alias=None):
+        if self.resolve(token,alias) != preset:
             raise fail(403, "voice_unauthorized")
 
     def station_tracks(self, seeds):
@@ -241,9 +264,12 @@ class Voice:
 
     def submit(self, authorization, body):
         token = token_for(authorization)
-        if not isinstance(body, dict) or set(body) != {"requestId"}:
+        if not isinstance(body, dict) or set(body) not in ({"requestId"},{"requestId","alias"}):
             raise fail(400, "invalid_voice_request")
         request = uuid_for(body["requestId"])
+        alias=body.get("alias")
+        if "alias" in body and (not isinstance(alias,str) or not 1<=len(alias)<=80 or alias!=alias.strip() or any(ord(c)<32 for c in alias)):
+            raise fail(400,"invalid_voice_request")
         with self.lock:
             now = self.clock()
             while self.attempts and now - self.attempts[0] >= 60:
@@ -251,20 +277,20 @@ class Voice:
             if len(self.attempts) >= 30:
                 raise fail(429, "voice_busy")
             self.attempts.append(now)
-        preset = self.resolve(token)
+        preset = self.resolve(token,alias)
         digest = hashlib.sha256(token.encode("ascii")).digest()
         with self.lock:
             self.prune()
             existing = self.requests.get(request)
             if existing:
-                if existing.preset != preset or not hmac.compare_digest(existing.digest, digest):
+                if existing.preset != preset or existing.alias!=alias or not hmac.compare_digest(existing.digest, digest):
                     raise fail(409, "invalid_voice_request")
                 return existing.snapshot()
             if len(self.requests) >= MAX_REQUESTS:
                 raise fail(429, "voice_busy")
             for job in self.jobs.values():
                 recent_failure = job.state != "playing" and self.clock() - job.updated <= DEDUPE_SECONDS
-                if (job.preset == preset and hmac.compare_digest(job.digest, digest)
+                if (job.preset == preset and job.alias==alias and hmac.compare_digest(job.digest, digest)
                         and (job.state == "starting" or recent_failure
                              or self.still_playing(job, include_paused=not preset.radio_seeds))):
                     self.requests[request] = job
@@ -272,7 +298,7 @@ class Voice:
             if len(self.jobs) >= MAX_JOBS or not self.slots.acquire(blocking=False):
                 raise fail(429, "voice_busy")
             now = self.clock()
-            job = Job(preset, digest, created=now, updated=now)
+            job = Job(preset, digest, alias=alias, created=now, updated=now)
             self.jobs[job.id] = self.requests[request] = job
             try:
                 threading.Thread(target=self.run, args=(job, token), daemon=True).start()
@@ -373,7 +399,7 @@ class Voice:
                     if preset.radio_seeds:
                         # Activating a station explicitly authorizes replacement on
                         # the receiver bound to this grant, including paused apps.
-                        self.recheck(token, preset)
+                        self.recheck(token, preset,job.alias)
                         data["takeover"] = True
                     prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
                     break
@@ -404,7 +430,7 @@ class Voice:
             session = self.controller.owned(prepared["id"], preset.owner)
             session.voice_owned = True
             job.session = session.id
-            self.recheck(token, preset)
+            self.recheck(token, preset,job.alias)
             prime = session.source.warm
             if preset.radio_seeds and prime and self.warm_slots.acquire(blocking=False):
                 # Prepare the first remuxed fragment while Cast connects and
@@ -431,10 +457,12 @@ class Voice:
                     raise fail(409, "voice_cancelled")
                 current = self.controller.status(session, touch=False)
                 if current["state"] == "playing" and receiver and self.controller.owns_media(session, receiver.content_id):
-                    self.recheck(token, preset)
+                    self.recheck(token, preset,job.alias)
                     receiver = session.cast.media_controller.status if session.cast else None
                     if not receiver or receiver.player_state != "PLAYING" or not self.controller.owns_media(session, receiver.content_id):
                         raise fail(409, "voice_cancelled")
+                    if job.alias is not None:
+                        self.authority.mark_verified(token,job.alias,preset.id)
                     succeeded = True
                     timings["castMs"] = round((time.monotonic() - cast_started) * 1000)
                     timings["totalMs"] = round((time.monotonic() - started) * 1000)

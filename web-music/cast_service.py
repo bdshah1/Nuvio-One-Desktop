@@ -13,7 +13,7 @@ from pathlib import Path
 
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
-from voice_service import Authority, Voice, JOB_PATH, START_PATH, VOICE_PREFIX
+from voice_service import Authority, Voice, ALIASES_PATH, JOB_PATH, START_PATH, VOICE_PREFIX
 from ha_dlna import HomeAssistant, movie_playlist
 
 CONTROL = "/cast/web"
@@ -1553,7 +1553,7 @@ class Handler(media.Handler):
             if self.headers.get("Sec-Fetch-Site") == "cross-site":
                 raise fault(403, "cross_site_request")
             authorizations = self.headers.get_all("Authorization", [])
-            result = voice.submit(authorizations[0] if len(authorizations) == 1 else None, self.json_body(256))
+            result = voice.submit(authorizations[0] if len(authorizations) == 1 else None, self.json_body(512))
             self.reply_json(202, result)
             return
         if self.path.startswith(CONTROL + "/chunk/"):
@@ -1619,11 +1619,15 @@ class Handler(media.Handler):
         controller = self.server.service
         if self.path.startswith(VOICE_PREFIX):
             match = JOB_PATH.fullmatch(self.path)
-            if not self.server.voice or not match or self.command != "GET":
+            if not self.server.voice or (not match and self.path!=ALIASES_PATH) or self.command != "GET":
                 raise fault(404, "not_found")
             self.local_control()
             authorizations = self.headers.get_all("Authorization", [])
-            self.reply_json(200, self.server.voice.status(authorizations[0] if len(authorizations) == 1 else None, match.group(1)))
+            authorization=authorizations[0] if len(authorizations)==1 else None
+            if self.path==ALIASES_PATH:
+                self.reply_json(200,self.server.voice.aliases(authorization))
+            else:
+                self.reply_json(200,self.server.voice.status(authorization,match.group(1)))
             return
         if self.path.startswith(CONTROL + "/next/"):
             self.local_control()

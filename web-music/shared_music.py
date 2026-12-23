@@ -207,6 +207,13 @@ class Emby:
                 return
             raise
         self.json(f"/Items/{playlist_id}", method="DELETE")
+        try:
+            self.playlist(playlist_id)
+        except media.ServiceError as error:
+            if error.status == 404:
+                return
+            raise
+        raise fail(503, "shared_playlist_update_failed")
 
     def append(self, playlist_id, item):
         self.json(f"/Playlists/{identifier(playlist_id)}/Items", {"Ids": identifier(item), "UserId": self.user}, "POST")
@@ -287,7 +294,7 @@ class Ingest:
         if destination.exists():
             try:
                 saved = json.loads(manifest.read_text(encoding="utf-8"))
-                if (not destination.resolve().is_relative_to(root) or audio.is_symlink() or manifest.is_symlink()
+                if (destination.is_symlink() or not destination.resolve().is_relative_to(root) or audio.is_symlink() or manifest.is_symlink()
                         or saved != {"provider": provider, "id": source, "sha256": digest_file(audio)}):
                     raise ValueError()
             except (OSError, ValueError, KeyError):
@@ -474,6 +481,9 @@ class Worker:
                         self.mutate(job, op="move", entryId=entry, index=position)
                     results.append({"id": row["id"], "state": "ready", "backendEntryId": entry, "backendItemId": row["backendItemId"]})
                     position += 1
+                self.checkpoint(job)
+                if self.backend.members(job["backendId"]) != self.members(job):
+                    raise fail(409, "shared_backend_conflict")
             self.authority({"action": "commit", "jobId": job["id"], "leaseId": job["leaseId"],
                             "backendId": job.get("backendId"), "entries": results})
         except media.ServiceError as error:
