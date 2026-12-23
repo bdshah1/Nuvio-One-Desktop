@@ -35,7 +35,10 @@ data class VideoCard(
 )
 
 data class FeedRow(val title: String, val items: List<VideoCard>, val continuation: String? = null)
-data class Page(val items: List<VideoCard>, val continuation: String? = null, val rows: List<FeedRow> = emptyList())
+data class SubscriptionSections(val relevant: List<VideoCard>, val latest: List<VideoCard>, val shorts: List<VideoCard>,
+                                val topChannels: List<VideoCard>, val directory: Page)
+data class Page(val items: List<VideoCard>, val continuation: String? = null, val rows: List<FeedRow> = emptyList(),
+                val sections: SubscriptionSections? = null)
 data class Caption(val url: String, val language: String, val name: String?)
 data class Segment(val startMs: Long, val endMs: Long, val category: String)
 data class Playback(

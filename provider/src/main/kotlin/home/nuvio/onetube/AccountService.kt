@@ -496,6 +496,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
                 .let { it ?: throw EngineException(400, "invalid_playlist") }
             else -> throw EngineException(400, "invalid_request")
         }
+        var sections: SubscriptionSections? = null
         val projection = try {
             var result = accountRead(owner, grant, transport) {
                 if (filter == "related") transport.related(grant.tokens, grant.identity, relatedVideoId, previous?.token, grant.visitorData)
@@ -504,6 +505,20 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             }
             if (filter == "home")
                 result.obj("responseContext")?.text("visitorData")?.takeIf { printableToken(it, 4096) }?.let { grant.visitorData = it }
+            if (action == "subscriptions" && args.has("sections")) {
+                val requested = args.get("sections")
+                if (!requested.isJsonPrimitive || !requested.asJsonPrimitive.isBoolean) throw EngineException(400, "invalid_request")
+                if (requested.asBoolean) {
+                    val rich = AccountBrowseProjection.subscriptions(result)
+                    fun cards(items: List<MediaItem>) = items.mapNotNull(::toAccountCard).distinctBy(::cardKey)
+                    val channels = cards(rich.channels).filter { it.kind == "CHANNEL" }
+                    if (channels.size > 5000) throw EngineException(502, "channel_list_too_large")
+                    sections = SubscriptionSections(cards(rich.relevant).take(40), cards(rich.latest).take(100),
+                        cards(rich.shorts).filter { it.kind == "VIDEO" }.map { it.copy(isShorts = true) }.take(40),
+                        cards(rich.topChannels).filter { it.kind == "CHANNEL" }.take(40),
+                        channelPage(grant, channels.sortedBy { it.title.lowercase() }))
+                }
+            }
             if (action == "channels") {
                 val channels = AccountBrowseProjection.channels(result)
                 if (channels.groups.any { group -> group.mediaItems.orEmpty().mapNotNull(::toAccountCard).any { it.kind == "CHANNEL" } }) channels
@@ -519,7 +534,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         val page = project(grant, projection, type, grouped, filter, previous?.seen.orEmpty())
         // Retryable errors preserve the existing cursor.
         if (handle != null) grant.cursors.remove(handle)
-        return page
+        return if (sections == null) page else page.copy(sections = sections)
     }
 
     private fun project(grant: Grant, result: AccountBrowseProjection.Result, type: Int, grouped: Boolean,

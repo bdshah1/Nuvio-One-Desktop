@@ -212,6 +212,23 @@ class AccountServiceTest {
         }.status)
     }
 
+    @Test fun richSubscriptionsAreAdditiveAndClassifyOnlyExplicitShelves() {
+        connect(owner, identity.id)
+        transport.richSubscriptions = true
+        val legacy = service.dispatch(owner, "subscriptions", JsonObject()) as Page
+        assertNull(legacy.sections)
+        val enhanced = service.dispatch(owner, "subscriptions", jsonObject("sections" to true)) as Page
+        val rich = assertNotNull(enhanced.sections)
+        assertTrue(enhanced.rows.isEmpty())
+        assertEquals(listOf("11111111111", "22222222222"), rich.relevant.map { it.videoId })
+        assertEquals(listOf("33333333333", "44444444444", "55555555555"), rich.latest.map { it.videoId })
+        assertEquals(listOf("66666666666"), rich.shorts.map { it.videoId })
+        assertTrue(rich.shorts.single().isShorts)
+        assertEquals(legacy.items, enhanced.items)
+        assertEquals(2, rich.directory.items.size)
+        assertEquals(1, rich.topChannels.size)
+    }
+
     @Test fun accountRelatedKeepsPrivateOrderedRowsAndScopedNextContinuations() {
         connect(owner, brand.id)
         val page = service.dispatch(owner, "related", jsonObject("videoId" to "11111111111", "grouped" to true)) as Page
@@ -457,6 +474,7 @@ class AccountServiceTest {
         var ignorePlaylistWrite = false
         var throwAfterPlaylistWrite = false
         var channelCount = 0
+        var richSubscriptions = false
         var relatedIdentity: String? = null
         var historySupport = false
         var historyIdentity: String? = null
@@ -507,6 +525,14 @@ class AccountServiceTest {
             if (continuation != null) return JsonParser.parseString("""{"continuationContents":{"sectionListContinuation":{
                 "contents":[${shelf("Next shelf", "33333333333")}]}}}""").asJsonObject
             if (browseId == "FEhistory") return wrap("""{"gridRenderer":{"items":[${video("44444444444")},${video("55555555555")}]}}""")
+            if (browseId == "FEsubscriptions" && richSubscriptions) {
+                fun channel(index: Int) = """{"tabRenderer":{"title":"Channel $index","endpoint":{"browseEndpoint":{"browseId":"UC${index.toString().padStart(22,'0')}"}}}}"""
+                val relevant = """{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[${video("11111111111")},${video("22222222222")}]}}}}"""
+                val latest = """{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[${video("33333333333")},${video("44444444444")},${video("55555555555")}]}}}}"""
+                val shorts = """{"shelfRenderer":{"tvhtml5ShelfRendererType":"TVHTML5_SHELF_RENDERER_TYPE_SHORTS","content":{"horizontalListRenderer":{"items":[${video("66666666666")}]}}}}"""
+                val all = """{"tabRenderer":{"endpoint":{"browseEndpoint":{"browseId":"FEsubscriptions"}},"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[$relevant,$latest,$shorts]}}}}}}"""
+                return JsonParser.parseString("""{"contents":{"tvBrowseRenderer":{"content":{"tvSecondaryNavRenderer":{"sections":[{"tvSecondaryNavSectionRenderer":{"tabs":[$all,${channel(1)},${channel(1)},${channel(2)}]}}]}}}}}""").asJsonObject
+            }
             if (browseId == "FEsubscriptions" && channelCount > 0) {
                 val tabs = (1..channelCount).joinToString(",") { index -> """{"tabRenderer":{"title":"Channel $index","endpoint":{"browseEndpoint":{"browseId":"UC${index.toString().padStart(22,'0')}"}}}}""" }
                 return JsonParser.parseString("""{"contents":{"tvBrowseRenderer":{"content":{"tvSecondaryNavRenderer":{"sections":[
