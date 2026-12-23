@@ -15,6 +15,7 @@ ERRORS = {
     "playlist_duplicate": 409, "playlist_conflict": 409, "playlist_busy": 409,
     "playlist_operation_conflict": 409, "playlist_alias_conflict": 409,
     "playlist_permission_denied": 403, "profile_unverified": 403,
+    "playlist_entry_authorization_revoked": 403,
     "playlist_not_found": 404, "playlist_capacity": 422, "invalid_playlist_request": 400,
     "playlist_entry_not_ready": 409, "playlist_shared_unavailable": 503,
     "playlist_worker_unauthorized": 403, "playlist_worker_lease": 409,

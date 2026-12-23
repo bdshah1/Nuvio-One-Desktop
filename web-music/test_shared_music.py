@@ -100,9 +100,17 @@ class Authority:
         self.job = copy.deepcopy(job)
         self.commits = []
         self.lose_append_checkpoint = False
+        self.revoked = set()
+        self.revoke_on_mapping = False
 
     def __call__(self, data):
         if data["action"] == "checkpoint":
+            if self.revoke_on_mapping and data.get("entryMappings"):
+                self.revoke_on_mapping = False
+                self.revoked.add(data["entryMappings"][0]["id"])
+            requester_id = data.get("requesterEntryId") or (data.get("intent") or {}).get("logicalEntryId")
+            if requester_id in self.revoked:
+                raise ServiceError(403, "playlist_entry_authorization_revoked")
             if self.lose_append_checkpoint and data.get("entryMappings"):
                 self.lose_append_checkpoint = False
                 # Crash after the remote mutation and before durable checkpoint.
@@ -115,10 +123,19 @@ class Authority:
                         for row in self.job["entries"]:
                             if row["id"] == mapping["id"]:
                                 row.update(mapping)
+                elif key == "entryUnmappings":
+                    for row in self.job["entries"]:
+                        if row["id"] in value:
+                            row.pop("backendEntryId", None)
+                            row.pop("backendItemId", None)
                 else:
                     self.job[key] = copy.deepcopy(value)
             return {"ok": True}
         self.commits.append(copy.deepcopy(data))
+        for result in data.get("entries", []):
+            for row in self.job["entries"]:
+                if row["id"] == result["id"]:
+                    row.update(result)
         return {"ok": True}
 
 
@@ -155,7 +172,9 @@ class SharedMusicTest(unittest.TestCase):
 
     def job(self):
         return {"id": "job1", "leaseId": "lease1", "action": "create", "listId": str(uuid.uuid4()), "owner": ["account", "profile"],
-                "name": "Family", "entries": [{"id": str(uuid.uuid4()), "track": {"id": item}} for item in ("a", "missing", "b", "a")],
+                "name": "Family", "entries": [{"id":str(uuid.uuid4()), "track":{"id":item}, "state":"pending",
+                    "requester":["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"],
+                    "requesterProfile":1} for item in ("a", "missing", "b", "a")],
                 "expectedBackendEntryIds": [], "expectedBackendItems": [], "intent": None}
 
     def test_crash_recovery_partial_duplicate_order_and_delete(self):
@@ -178,6 +197,56 @@ class SharedMusicTest(unittest.TestCase):
         authority.job["action"] = "delete"
         worker.run_job(copy.deepcopy(authority.job))
         self.assertFalse(self.store["lists"])
+        self.assertTrue((self.root / "a.m4a").is_file())
+
+    def test_later_owner_edit_cannot_widen_original_requester(self):
+        from unittest.mock import Mock
+        job = self.job()
+        job["entries"] = job["entries"][:1]
+        row = job["entries"][0]
+        permitted = ["00000000-0000-4000-8000-000000000010","00000000-0000-4000-8000-000000000011"]
+        job["owner"] = permitted
+        row["track"]["provider"] = "local"
+        ingest = Mock()
+        def prepare(owner, track, heartbeat):
+            heartbeat()
+            if owner != tuple(permitted):
+                raise ServiceError(403, "shared_source_not_permitted")
+            return self.backend.exact_audio(track["id"])
+        ingest.prepare.side_effect = prepare
+        authority = Authority(job)
+        worker = Worker(self.backend, authority, ingest)
+        worker.run_job(copy.deepcopy(job))
+        self.assertEqual(ingest.prepare.call_args.args[0], tuple(row["requester"]))
+        self.assertEqual(authority.commits[-1]["entries"][0]["error"], "shared_source_not_permitted")
+        self.assertEqual(self.store["members"], [])
+
+    def test_requester_revoked_during_append_removes_only_pending_membership(self):
+        job = self.job()
+        job["entries"] = job["entries"][:1]
+        authority = Authority(job)
+        authority.revoke_on_mapping = True
+        worker = Worker(self.backend, authority, FixtureIngest(self.backend))
+        worker.run_job(copy.deepcopy(job))
+        self.assertEqual(authority.commits[-1]["entries"][0]["error"], "playlist_entry_authorization_revoked")
+        self.assertEqual(self.store["members"], [])
+        self.assertIsNone(authority.job["intent"])
+        self.assertTrue((self.root / "a.m4a").is_file())
+
+    def test_lost_append_checkpoint_then_revocation_cannot_publish(self):
+        job = self.job()
+        job["entries"] = job["entries"][:1]
+        authority = Authority(job)
+        authority.lose_append_checkpoint = True
+        worker = Worker(self.backend, authority, FixtureIngest(self.backend))
+        with self.assertRaises(RuntimeError):
+            worker.run_job(copy.deepcopy(job))
+        self.assertEqual(len(self.store["members"]), 1)
+        authority.revoked.add(job["entries"][0]["id"])
+        worker.run_job(copy.deepcopy(authority.job))
+        self.assertEqual(authority.commits[-1]["error"], "playlist_entry_authorization_revoked")
+        self.assertEqual(self.store["members"], [])
+        self.assertIsNone(authority.job["intent"])
         self.assertTrue((self.root / "a.m4a").is_file())
 
     def test_scope_range_and_outside_edit(self):

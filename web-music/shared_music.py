@@ -379,6 +379,30 @@ class Worker:
     def members(self, job):
         return list(zip(job["expectedBackendEntryIds"], job["expectedBackendItems"], strict=True))
 
+    def check_requester(self, job, row):
+        # Job ownership authorizes the list operation. Each addition retains
+        # its original requester independently of later coalesced edits.
+        requester = row.get("requester")
+        if (not isinstance(requester, list) or len(requester) != 2
+                or type(row.get("requesterProfile")) is not int
+                or not 1 <= row["requesterProfile"] <= 6):
+            raise fail(422, "shared_job_invalid")
+        owner = tuple(media.canonical_uuid(value) for value in requester)
+        self.checkpoint(job, requesterEntryId=row["id"])
+        return owner
+
+    def cancel_append(self, job, old, actual, after):
+        # A revoked author may have lost access during the remote mutation.
+        # Compensate only the exact still-pending member, never its audio file.
+        if actual != old:
+            if not after(actual):
+                raise fail(409, "shared_backend_conflict")
+            self.checkpoint(job)
+            self.backend.remove(job["backendId"], actual[-1][0])
+            if self.backend.members(job["backendId"]) != old:
+                raise fail(409, "shared_backend_conflict")
+        self.checkpoint(job, intent=None)
+
     def apply_intent(self, job):
         intent = job["intent"]
         op = intent["op"]
@@ -404,6 +428,12 @@ class Worker:
             return
         if op == "append":
             after = lambda rows: (len(rows) == len(old) + 1 and rows[:-1] == old and rows[-1][1] == intent["itemId"])
+            try:
+                self.checkpoint(job, requesterEntryId=intent["logicalEntryId"])
+            except media.ServiceError as error:
+                if error.code == "playlist_entry_authorization_revoked":
+                    self.cancel_append(job, old, actual, after)
+                raise
             mutate = lambda: self.backend.append(playlist, intent["itemId"])
         else:
             desired = [row for row in old if row[0] != intent["entryId"]]
@@ -426,10 +456,18 @@ class Worker:
         if op == "append":
             mapping = {"id": intent["logicalEntryId"], "backendEntryId": actual[-1][0], "backendItemId": actual[-1][1]}
             fields["entryMappings"] = [mapping]
+            fields["requesterEntryId"] = mapping["id"]
+            try:
+                self.checkpoint(job, **fields)
+            except media.ServiceError as error:
+                if error.code == "playlist_entry_authorization_revoked":
+                    self.cancel_append(job, old, actual, after)
+                raise
             for row in job["entries"]:
                 if row["id"] == mapping["id"]:
                     row.update(mapping)
-        self.checkpoint(job, **fields)
+        else:
+            self.checkpoint(job, **fields)
 
     def mutate(self, job, **intent):
         self.checkpoint(job, intent=intent)
@@ -455,13 +493,42 @@ class Worker:
                         self.mutate(job, op="remove", entryId=entry)
                 position = 0
                 for row in job["entries"]:
-                    if row.get("backendEntryId") is None:
+                    entry = row.get("backendEntryId")
+                    if entry is not None and row.get("state") != "ready":
+                        # A crash may have removed a revoked pending member
+                        # before its mapping was cleared. Resume that cleanup.
+                        if (entry, row.get("backendItemId")) not in self.members(job):
+                            self.checkpoint(job, entryUnmappings=[row["id"]])
+                            row.pop("backendEntryId", None)
+                            row.pop("backendItemId", None)
+                            entry = None
+                        else:
+                            try:
+                                self.check_requester(job, row)
+                            except media.ServiceError as error:
+                                if error.code != "playlist_entry_authorization_revoked":
+                                    raise
+                                self.mutate(job, op="remove", entryId=entry)
+                                self.checkpoint(job, entryUnmappings=[row["id"]])
+                                row.pop("backendEntryId", None)
+                                row.pop("backendItemId", None)
+                                results.append({"id":row["id"],"state":"failed","error":error.code})
+                                continue
+                    if entry is None:
                         try:
-                            audio = self.ingest.prepare(tuple(job["owner"]), row["track"], lambda: self.checkpoint(job))
+                            requester = self.check_requester(job, row)
+                            audio = self.ingest.prepare(requester, row["track"],
+                                                        lambda: self.check_requester(job, row))
                         except media.ServiceError as error:
                             results.append({"id": row["id"], "state": "failed", "error": error.code})
                             continue
-                        self.mutate(job, op="append", itemId=audio.item, logicalEntryId=row["id"])
+                        try:
+                            self.mutate(job, op="append", itemId=audio.item, logicalEntryId=row["id"])
+                        except media.ServiceError as error:
+                            if error.code != "playlist_entry_authorization_revoked":
+                                raise
+                            results.append({"id": row["id"], "state": "failed", "error": error.code})
+                            continue
                     entry = row["backendEntryId"]
                     members = self.members(job)
                     current = next((i for i, pair in enumerate(members) if pair == (entry, row["backendItemId"])), None)
@@ -477,8 +544,12 @@ class Worker:
             self.authority({"action": "commit", "jobId": job["id"], "leaseId": job["leaseId"],
                             "backendId": job.get("backendId"), "entries": results})
         except media.ServiceError as error:
+            # A final requester revocation can race the last backend
+            # checkpoint. Do not publish any uncommitted mappings in that
+            # transaction; the failed job retains them for safe cleanup.
+            failed_results = [] if error.code == "playlist_entry_authorization_revoked" else results
             self.authority({"action": "commit", "jobId": job["id"], "leaseId": job["leaseId"],
-                            "backendId": job.get("backendId"), "entries": results, "error": error.code})
+                            "backendId": job.get("backendId"), "entries": failed_results, "error": error.code})
 
     def run(self):
         while not self.closed.is_set():

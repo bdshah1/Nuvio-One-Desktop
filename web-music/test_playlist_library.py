@@ -24,6 +24,10 @@ class PlaylistTests(unittest.TestCase):
                          {"action": "read", "profile": 1, "profileUuid": PROFILE}), {"ok": True})
         self.assertEqual(calls[-1], ("nuvio_music_library", {"p_profile_index": 1,
                          "p_profile_uuid": PROFILE, "p_request": {"action": "read"}}, "key", "Bearer fixture"))
+        library.request("Bearer fixture", "key", 1, PROFILE, {"action":"access","profile":1,"profileUuid":PROFILE,
+            "targetProfileUuid":ENTRY,"accountId":LIST,"listId":LIST,"role":"viewer"})
+        self.assertEqual(calls[-1][1]["p_request"]["targetProfileUuid"], ENTRY)
+        self.assertNotIn("profileUuid", calls[-1][1]["p_request"])
         with self.assertRaises(media.ServiceError) as denied:
             library.request("Bearer fixture", "key", 1, PROFILE, {"action": "resolve-many"})
         self.assertEqual(denied.exception.code, "invalid_playlist_request")
