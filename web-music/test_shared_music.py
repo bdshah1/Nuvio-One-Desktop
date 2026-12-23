@@ -199,6 +199,32 @@ class SharedMusicTest(unittest.TestCase):
         with self.assertRaises(ServiceError):
             self.backend.exact_audio("a")
 
+    def test_detail_refresh_sends_actual_order_for_reconciliation(self):
+        from music_service import MusicService
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        logical=self.job()["listId"]
+        backend_id=self.backend.create(logical)
+        self.backend.append(backend_id,"a")
+        self.backend.append(backend_id,"b")
+        original=self.backend.members(backend_id)
+        self.backend.move(backend_id,original[1][0],0)
+        authority=Mock()
+        snapshot={"backendId":backend_id,"canReconcile":True,"expectedBackendEntryIds":[row[0] for row in original],
+                  "expectedBackendItems":[row[1] for row in original],"revision":5,"accountId":"account",
+                  "profileUuid":"profile","profile":1}
+        playlists=Mock()
+        playlists.snapshot.return_value=snapshot
+        service=SimpleNamespace(shared=self.backend,shared_worker=SimpleNamespace(authority=authority),playlists=playlists)
+        MusicService.refresh_shared(service,"Bearer fixture","key",1,"profile",logical)
+        request=authority.call_args.args[0]
+        self.assertEqual(request["expectedBackendItems"],["b","a"])
+        self.assertEqual(request["expectedBackendEntryIds"],[original[1][0],original[0][0]])
+        snapshot["canReconcile"]=False
+        authority.reset_mock()
+        MusicService.refresh_shared(service,"Bearer fixture","key",1,"profile",logical)
+        authority.assert_not_called()
+
     def test_local_recording_ingest_static_playback_and_download(self):
         from music_service import DownloadService, LocalLibrary, run_probe
         from cast_sources import factory

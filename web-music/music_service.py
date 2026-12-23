@@ -449,7 +449,7 @@ class MusicService:
             return
         entry_ids=[entry for entry,_ in members]
         item_ids=[item for _,item in members]
-        if (entry_ids,item_ids)==(snapshot["expectedBackendEntryIds"],snapshot["expectedBackendItems"]):
+        if (entry_ids,item_ids)==(snapshot["expectedBackendEntryIds"],snapshot["expectedBackendItems"]) and snapshot.get("syncError")!="shared_backend_conflict":
             return
         try:
             self.shared_worker.authority({"action":"reconcile","listId":list_id,"expectedRevision":snapshot["revision"],

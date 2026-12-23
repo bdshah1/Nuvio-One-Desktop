@@ -332,6 +332,7 @@ class Voice:
         session = None
         succeeded = False
         station_tracks = None
+        playlist_track_title = None
         transient_source = ("no_browser_hls", "media_unavailable", "cast_source_unavailable")
         try:
             if preset.playlist_id:
@@ -348,6 +349,7 @@ class Voice:
                                                 for track in tracks if track.get("provider")=="youtube"])
                     if not songs:
                         raise fail(422, "shared_playlist_empty")
+                    playlist_track_title=songs[0]["title"]
                     descriptor = {"kind":"music", "id":preset.id.replace("-", ""), "profile":preset.profile,
                                   "video":songs[0]["video"], "queue":songs[1:]}
                 def prepare_source(owner, description, headers):
@@ -387,7 +389,7 @@ class Voice:
             attempted = []
             attempts = 3 if station_tracks else 1
             for index in range(attempts):
-                title = preset.title
+                title = playlist_track_title or preset.title
                 if station_tracks:
                     first = candidates.pop(0)
                     title = first["title"]
