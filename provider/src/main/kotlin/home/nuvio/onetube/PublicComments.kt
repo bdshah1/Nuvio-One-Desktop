@@ -36,7 +36,7 @@ internal class PublicComments(private val now: () -> Long = System::currentTimeM
         val items = group.comments.orEmpty().filterNotNull().filter { !it.message.isNullOrBlank() }.take(20).map {
             PublicComment(it.authorName.orEmpty().take(200), it.message.orEmpty().take(4000), safeAccountThumbnail(it.authorPhoto),
                 it.publishedDate?.take(100), it.likeCount?.take(100), it.replyCount?.take(100),
-                if (replyHandles < 15) mint(owner, video, sort, true, it.nestedCommentsKey)?.also { replyHandles++ } else null)
+                if (!reply && replyHandles < 15) mint(owner, video, sort, true, it.nestedCommentsKey)?.also { replyHandles++ } else null)
         }
         return PublicCommentsPage(items, mint(owner, video, sort, reply, group.nextCommentsKey))
     }

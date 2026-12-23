@@ -25,6 +25,7 @@ private val backend = OkHttpClient.Builder().followRedirects(false).callTimeout(
 private val resolverSlot = Semaphore(1)
 private val resolver = Executors.newSingleThreadExecutor()
 private val requestSlots = Semaphore(8)
+private val branding = PublicBranding()
 
 private fun readJson(response: okhttp3.Response): com.google.gson.JsonElement {
     if (response.code == 401 || response.code == 403) throw EngineException(401)
@@ -60,7 +61,7 @@ internal fun verifiedOwner(userRow: JsonObject, profiles: com.google.gson.JsonAr
 
 internal fun verifiedGuestOwner(guest: String?, profile: Int, action: String): String {
     if (profile !in 1..6) throw EngineException(400)
-    if (action !in setOf("home", "feed", "search", "search-more", "channel", "playlist", "related", "more", "suggestions", "comments", "replies")) throw EngineException(403)
+    if (action !in setOf("home", "feed", "search", "search-more", "channel", "playlist", "related", "more", "suggestions", "comments", "replies", "branding")) throw EngineException(403)
     val id = guest?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,64}")) } ?: throw EngineException(400)
     return "guest:$id/$profile"
 }
@@ -127,8 +128,17 @@ fun main() {
                 val guest = path.startsWith("/onetube/v1/guest/")
                 val action = path.removePrefix(if (guest) "/onetube/v1/guest/" else "/onetube/v1/")
                 if (!nativeEnabled && action in setOf("resolve", "segments")) throw EngineException(403)
+                if (!guest && action in setOf("comments", "replies", "branding")) throw EngineException(403)
                 val user = if (guest) verifiedGuestOwner(h.requestHeaders.getFirst("X-OneTube-Guest"), profile, action)
                     else owner(h, profile)
+                if (action == "branding") {
+                    if (!guest) throw EngineException(403)
+                    val list = args.get("ids")?.takeIf { it.isJsonArray }?.asJsonArray ?: throw EngineException(400)
+                    if (list.size() !in 1..6) throw EngineException(400)
+                    val ids = list.map { it.takeIf { item -> item.isJsonPrimitive && item.asJsonPrimitive.isString }?.asString ?: throw EngineException(400) }
+                    reply(h, 200, branding.lookup(user, ids))
+                    return@createContext
+                }
                 if (!resolverSlot.tryAcquire(if (action == "comments" || action == "replies") 0 else 2, TimeUnit.SECONDS)) throw EngineException(429)
                 val searchCompletion = SearchCompletion()
                 val resolution = CompletableFuture.supplyAsync({
@@ -160,6 +170,7 @@ fun main() {
                 } catch (e: ExecutionException) {
                     throw (e.cause as? EngineException ?: EngineException(502))
                 }
+                if (guest && action in setOf("home", "feed", "search", "search-more") && value is Page) branding.remember(user, value)
                 reply(h, 200, value)
             } catch (e: EngineException) {
                 reply(h, e.status, mapOf("error" to e.reason))
