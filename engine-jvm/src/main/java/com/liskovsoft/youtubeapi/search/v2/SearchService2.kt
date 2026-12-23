@@ -13,6 +13,7 @@ import com.liskovsoft.youtubeapi.search.v2.gen.SearchResult
 import com.liskovsoft.youtubeapi.search.v2.gen.SearchTags
 import com.liskovsoft.youtubeapi.search.v2.gen.getSections
 import retrofit2.Call
+import com.liskovsoft.youtubeapi.common.helpers.PostDataHelper
 
 private val TAG = SearchService2::class.simpleName
 
@@ -20,6 +21,13 @@ internal open class SearchService2 {
     private val mSearchApi: SearchApi = RetrofitHelper.create(SearchApi::class.java)
     private val mSearchApi2: SearchApi2 = RetrofitHelper.create(SearchApi2::class.java)
     private val mAppService = AppService.instance()
+
+    fun getShorts(searchText: String): List<MediaGroup>? {
+        val body = shortsSearchQuery(searchText)
+        val call = mSearchApi.getSearchResult(body, mAppService.visitorData)
+        val result = RetrofitHelper.get(call) ?: RetrofitHelper.get(call.clone(), false)
+        return result?.getSections()?.mapNotNull { it?.let { section -> SearchSectionMediaGroup(section) } }
+    }
 
     open fun getSearch(searchText: String?): List<MediaGroup>? {
         return getSearch(searchText, -1)
@@ -103,4 +111,13 @@ internal open class SearchService2 {
     open fun removeTag(tag: String?) {
         // NOP
     }
+}
+
+internal fun shortsSearchQuery(query: String): String = PostDataHelper.createQueryTV(
+    SearchApiHelper.searchFields(query, "EgIQCQ%3D%3D")
+)
+
+/** Fixed adapter: callers cannot supply arbitrary upstream search parameters. */
+object ShortsSearch {
+    @JvmStatic fun search(query: String): List<MediaGroup> = SearchService2().getShorts(query).orEmpty()
 }

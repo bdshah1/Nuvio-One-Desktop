@@ -60,7 +60,7 @@ internal fun verifiedOwner(userRow: JsonObject, profiles: com.google.gson.JsonAr
 
 internal fun verifiedGuestOwner(guest: String?, profile: Int, action: String): String {
     if (profile !in 1..6) throw EngineException(400)
-    if (action !in setOf("home", "feed", "search", "channel", "playlist", "related", "more", "suggestions")) throw EngineException(403)
+    if (action !in setOf("home", "feed", "search", "search-more", "channel", "playlist", "related", "more", "suggestions")) throw EngineException(403)
     val id = guest?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,64}")) } ?: throw EngineException(400)
     return "guest:$id/$profile"
 }
@@ -75,6 +75,20 @@ internal fun relatedGrouped(args: JsonObject): Boolean {
     val value = args.get("grouped") ?: return false
     if (!value.isJsonPrimitive || !value.asJsonPrimitive.isBoolean) throw EngineException(400)
     return value.asBoolean
+}
+
+enum class SearchFilter { ALL, VIDEOS, SHORTS, CHANNELS, LIVE }
+internal fun searchFilter(args: JsonObject): SearchFilter? {
+    val value = args.get("filter") ?: return null
+    if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) throw EngineException(400)
+    return when (value.asString) {
+        "all" -> SearchFilter.ALL
+        "videos" -> SearchFilter.VIDEOS
+        "shorts" -> SearchFilter.SHORTS
+        "channels" -> SearchFilter.CHANNELS
+        "live" -> SearchFilter.LIVE
+        else -> throw EngineException(400)
+    }
 }
 
 private fun reply(h: HttpExchange, status: Int, body: Any) {
@@ -121,7 +135,8 @@ fun main() {
                         when (action) {
                             "home" -> engine.home(user)
                             "feed" -> engine.feed(user, args.string("section", 16))
-                            "search" -> engine.search(user, args.string("query", 120))
+                            "search" -> engine.search(user, args.string("query", 120), searchFilter(args))
+                            "search-more" -> engine.searchMore(user, args.string("continuation", 40), args.string("query", 120), searchFilter(args) ?: throw EngineException(400), args.get("shelf")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber && it.toString().matches(Regex("[0-9]{1,2}")) }?.asInt?.takeIf { it in 0..19 } ?: throw EngineException(400))
                             "channel" -> engine.channel(user, args.string("channelId", 24).takeIf { it.matches(Regex("UC[A-Za-z0-9_-]{22}")) } ?: throw EngineException(400))
                             "playlist" -> engine.playlist(user, args.string("playlistId", 100).takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) } ?: throw EngineException(400))
                             "related" -> engine.related(user, args.videoId(), grouped = guest && relatedGrouped(args))

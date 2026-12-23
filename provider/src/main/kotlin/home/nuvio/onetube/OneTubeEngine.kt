@@ -2,6 +2,8 @@ package home.nuvio.onetube
 
 import com.liskovsoft.mediaserviceinterfaces.data.MediaFormat
 import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup
+import com.liskovsoft.mediaserviceinterfaces.data.SearchOptions
+import com.liskovsoft.youtubeapi.search.v2.ShortsSearch
 import com.liskovsoft.mediaserviceinterfaces.ServiceManager
 import com.liskovsoft.sharedutils.platform.EngineContext
 import com.liskovsoft.sharedutils.platform.EnginePlatform
@@ -14,7 +16,6 @@ import com.liskovsoft.googlecommon.common.helpers.RetrofitHelper.PublicPlaybackE
 import com.liskovsoft.googlecommon.common.helpers.RetrofitHelper
 import com.liskovsoft.youtubeapi.app.AppService
 import java.nio.file.Path
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -51,9 +52,8 @@ data class Playback(
 class EngineException(val status: Int, val reason: String = "unavailable") : RuntimeException(reason)
 
 class OneTubeEngine(stateDir: Path) {
-    private data class Continuation(val owner: String, val group: MediaGroup, val expires: Long)
     private data class CachedFeed(val groups: List<MediaGroup>, val expires: Long)
-    private val pageTokens = LinkedHashMap<String, Continuation>()
+    private val pageTokens = PageCursors<MediaGroup>()
     private val publicFeeds = mutableMapOf<String, CachedFeed>()
     private val manager: ServiceManager
     private val mediaProbe = MediaProbe()
@@ -89,7 +89,24 @@ class OneTubeEngine(stateDir: Path) {
         return load().also { publicFeeds[section] = CachedFeed(it, System.currentTimeMillis() + 60_000L) }
     }
     fun channel(owner: String, id: String) = page(owner, manager.contentService.getChannelObserve(id).blockingFirst(emptyList()), grouped = true)
-    fun search(owner: String, query: String) = page(owner, manager.contentService.getSearch(query).orEmpty())
+    fun search(owner: String, query: String, filter: SearchFilter? = null): Page {
+        val content = manager.contentService
+        val groups = when (filter) {
+            null, SearchFilter.ALL -> content.getSearch(query)
+            SearchFilter.VIDEOS -> content.getSearch(query, SearchOptions.TYPE_VIDEO)
+            SearchFilter.CHANNELS -> content.getSearch(query, SearchOptions.TYPE_CHANNEL)
+            SearchFilter.LIVE -> content.getSearch(query, SearchOptions.FEATURE_LIVE)
+            SearchFilter.SHORTS -> ShortsSearch.search(query)
+        }.orEmpty()
+        if (filter == null) return page(owner, groups)
+        val now = System.currentTimeMillis()
+        var shelf = 0
+        val result = projectBrowsePage(groups, true, "Results", filter == SearchFilter.SHORTS) { group ->
+            val index = shelf++
+            continuation(owner, group, now, SearchScope(query, filter, index))
+        }
+        return result.copy(items = emptyList())
+    }
     fun playlist(owner: String, id: String) = page(owner, listOfNotNull(manager.contentService.getPlaylist(id)))
     fun related(owner: String, id: String, grouped: Boolean = false) = page(
         owner, manager.mediaItemService.getMetadata(id)?.suggestions.orEmpty().filterNotNull(),
@@ -113,23 +130,34 @@ class OneTubeEngine(stateDir: Path) {
     }
 
     fun more(owner: String, token: String): Page {
-        val entry = pageTokens[token]?.takeIf { it.owner == owner && it.expires > System.currentTimeMillis() }
+        val entry = pageTokens.get(token, owner, null, System.currentTimeMillis())
             ?: throw EngineException(404)
-        val next = page(owner, listOfNotNull(manager.contentService.continueGroup(entry.group)))
+        val next = page(owner, listOfNotNull(manager.contentService.continueGroup(entry)))
+        pageTokens.remove(token)
+        return next
+    }
+
+    fun searchMore(owner: String, token: String, query: String, filter: SearchFilter, shelf: Int): Page {
+        val scope = SearchScope(query, filter, shelf)
+        val entry = pageTokens.get(token, owner, scope, System.currentTimeMillis())
+            ?: throw EngineException(404, "cursor_expired")
+        val group = manager.contentService.continueGroup(entry) ?: throw EngineException(502)
+        val now = System.currentTimeMillis()
+        val next = projectBrowsePage(listOf(group), false, null, filter == SearchFilter.SHORTS) {
+            continuation(owner, it, now, scope)
+        }
         pageTokens.remove(token)
         return next
     }
 
     private fun page(owner: String, groups: List<MediaGroup>, grouped: Boolean = false, unnamedTitle: String? = null): Page {
         val now = System.currentTimeMillis()
-        pageTokens.entries.removeIf { it.value.expires <= now }
         return projectBrowsePage(groups, grouped, unnamedTitle) { group -> continuation(owner, group, now) }
     }
 
-    private fun continuation(owner: String, group: MediaGroup, now: Long): String? {
+    private fun continuation(owner: String, group: MediaGroup, now: Long, scope: SearchScope? = null): String? {
         if (group.nextPageKey.isNullOrBlank()) return null
-        while (pageTokens.size >= 128) pageTokens.remove(pageTokens.keys.first())
-        return UUID.randomUUID().toString().also { pageTokens[it] = Continuation(owner, group, now + 300_000) }
+        return pageTokens.put(owner, group, now, scope)
     }
 
     fun resolve(id: String, maxHeight: Int): Playback {
