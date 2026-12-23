@@ -529,8 +529,22 @@ class Catalog:
                             track["year"]=year
                 return {"rows":[shelf]}
             if kind=="playlist":
-                result=client.get_playlist(item_id.removeprefix("VL"),limit=100)
-                return {"rows":[self.shelf(result.get("title","Playlist"),result.get("tracks"))]}
+                # Fetch one extra source row to identify the bounded copy
+                # limit. Keep duplicate recording identities and their order.
+                result=client.get_playlist(item_id.removeprefix("VL"),limit=501)
+                tracks=result.get("tracks")
+                if not isinstance(tracks,list):
+                    raise upstream_error("catalog_unavailable")
+                declared=result.get("trackCount")
+                source_count=max(len(tracks),declared) if type(declared) is int and declared>=0 else len(tracks)
+                cards=[]
+                for item in tracks[:500]:
+                    card=self.card(item) if isinstance(item,dict) else None
+                    if card and card["kind"]=="song":
+                        cards.append(card)
+                return {"rows":[{"title":text(result.get("title","Playlist"),120),"items":cards}],
+                        "sourceCount":source_count,"truncated":source_count>len(tracks[:500]),
+                        "unavailableCount":len(tracks[:500])-len(cards)}
             if kind=="artist" and item_id.startswith("UC"):
                 result=client.get_artist(item_id)
                 return {"rows":[self.shelf(k.title(),result.get(k,{}).get("results"),"album" if k in ("albums","singles") else None) for k in ("songs","albums","singles","videos") if isinstance(result.get(k),dict)]}

@@ -23,6 +23,7 @@ import uuid
 import media_service as media
 from catalog import Artwork, Catalog, text
 from retained_music import MusicRetention
+from playlist_library import PlaylistLibrary, MAX_REQUEST
 
 PREFIX = "/music/web"
 PLAY_PREFIX = PREFIX + "/play"
@@ -387,7 +388,7 @@ class DownloadService:
 
 class MusicService:
     def __init__(self,root,local_root=None,ffmpeg="ffmpeg",ffprobe="ffprobe",owner_verifier=media.verify_home_owner):
-        self.owner_verifier=owner_verifier;self.art=Artwork();self.library=LocalLibrary(local_root,ffprobe)
+        self.owner_verifier=owner_verifier;self.playlists=PlaylistLibrary();self.art=Artwork();self.library=LocalLibrary(local_root,ffprobe)
         self.catalog=Catalog(self.art,local_tracks=self.library.tracks)
         self.public_catalog=Catalog(self.art)
         self.local_accounts={x.strip() for x in os.environ.get("MUSIC_LOCAL_ACCOUNTS","").split(",") if x.strip()}
@@ -415,6 +416,7 @@ def cookie_value(headers):
 
 class Handler(media.Handler):
     def json_body(self):
+        if self.path==PREFIX+"/library":return super().json_body(MAX_REQUEST)
         if self.path not in (PREFIX+"/import",PREFIX+"/artwork-refs"):return super().json_body()
         lengths=self.headers.get_all("Content-Length",[])
         if len(lengths)!=1 or not lengths[0].isdecimal() or len(lengths[0])>5 or self.headers.get("Transfer-Encoding") or self.headers.get_content_type()!="application/json":raise fault(400,"invalid_body")
@@ -434,6 +436,11 @@ class Handler(media.Handler):
         if type(profile) is not int or not 1<=profile<=6:raise fault(403,"profile_unverified")
         service=self.server.service
         owner=service.owner_verifier(self.headers.get("Authorization"),self.headers.get("apikey"),profile,profile_uuid)
+        if self.path==PREFIX+"/library":
+            if data.get("action")=="detail" and hasattr(service,"refresh_shared"):
+                service.refresh_shared(self.headers.get("Authorization"),self.headers.get("apikey"),profile,profile_uuid,data.get("listId"))
+            result=service.playlists.request(self.headers.get("Authorization"),self.headers.get("apikey"),profile,profile_uuid,data)
+            self.reply_json(200,result);return
         catalog=service.catalog if owner[0] in service.local_accounts else service.public_catalog
         if self.path==PLAY_PREFIX+"/open":
             video=data.get("id")
