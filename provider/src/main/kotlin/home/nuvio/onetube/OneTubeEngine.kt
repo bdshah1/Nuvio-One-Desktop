@@ -35,7 +35,10 @@ data class VideoCard(
 )
 
 data class FeedRow(val title: String, val items: List<VideoCard>, val continuation: String? = null)
-data class Page(val items: List<VideoCard>, val continuation: String? = null, val rows: List<FeedRow> = emptyList())
+data class SubscriptionSections(val relevant: List<VideoCard>, val latest: List<VideoCard>, val shorts: List<VideoCard>,
+                                val topChannels: List<VideoCard>, val directory: Page)
+data class Page(val items: List<VideoCard>, val continuation: String? = null, val rows: List<FeedRow> = emptyList(),
+                val sections: SubscriptionSections? = null)
 data class Caption(val url: String, val language: String, val name: String?)
 data class Segment(val startMs: Long, val endMs: Long, val category: String)
 data class Playback(
@@ -64,6 +67,14 @@ class OneTubeEngine(stateDir: Path) {
         selectedCaptionFormat = CaptionFormat.VTT
         manager = YouTubeServiceManager.instance()
     }
+
+    private val comments = PublicComments()
+    internal fun comments(owner: String, id: String, sort: String, reply: Boolean, cursor: String?): PublicCommentsPage =
+        RetrofitHelper.withPublicPlaybackDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(8)) {
+            comments.read(owner, id, sort, reply, cursor,
+                { manager.mediaItemService.getMetadata(id)?.let { if (sort == "newest") it.newestCommentsKey else it.commentsKey } },
+                { com.liskovsoft.youtubeapi.comments.ReadOnlyComments.page(it) })
+        }
 
     // The upstream engine is a singleton. All calls go through the server's single resolver slot.
     fun home(owner: String) = page(owner, cachedFeed("home") { manager.contentService.homeObserve.blockingFirst(emptyList()) }, grouped = true)

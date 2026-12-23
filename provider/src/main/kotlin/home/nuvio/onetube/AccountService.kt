@@ -56,13 +56,13 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         var forceRefreshPending: Boolean = false,
         var visitorData: String? = null,
         val cursors: LinkedHashMap<String, Cursor> = linkedMapOf(),
-        var channelSlice: ChannelSlice? = null,
+        val channelSlices: LinkedHashMap<String, ChannelSlice> = linkedMapOf(),
         var history: AccountHistoryTracker? = null,
         var touched: Long,
     )
     private data class Cursor(val token: String, val type: Int, val grouped: Boolean,
                               val filter: String?, val expires: Long, val seen: Set<String>)
-    private data class ChannelSlice(val handle: String, val remaining: List<VideoCard>, val expires: Long)
+    private data class ChannelSlice(val remaining: List<VideoCard>, val expires: Long)
 
     private val pending = ConcurrentHashMap<AccountOwnerKey, Pending>()
     private val grants = ConcurrentHashMap<AccountOwnerKey, Grant>()
@@ -463,9 +463,13 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         grant.cursors.entries.removeIf { it.value.expires <= now() }
 
         val handle = if (action == "more") args.requiredText("continuation", 40) else null
-        grant.channelSlice?.let { slice ->
-            if (slice.expires <= now()) grant.channelSlice = null
-            else if (handle == slice.handle) return channelPage(grant, slice.remaining)
+        grant.channelSlices.entries.removeIf { it.value.expires <= now() }
+        handle?.let { key ->
+            grant.channelSlices[key]?.let { slice ->
+                val page = channelPage(grant, slice.remaining)
+                grant.channelSlices.remove(key)
+                return page
+            }
         }
         val previous = handle?.let { grant.cursors[it] ?: throw EngineException(404, "continuation_not_found") }
         val filter = previous?.filter ?: action
@@ -492,6 +496,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
                 .let { it ?: throw EngineException(400, "invalid_playlist") }
             else -> throw EngineException(400, "invalid_request")
         }
+        var sections: SubscriptionSections? = null
         val projection = try {
             var result = accountRead(owner, grant, transport) {
                 if (filter == "related") transport.related(grant.tokens, grant.identity, relatedVideoId, previous?.token, grant.visitorData)
@@ -500,6 +505,20 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             }
             if (filter == "home")
                 result.obj("responseContext")?.text("visitorData")?.takeIf { printableToken(it, 4096) }?.let { grant.visitorData = it }
+            if (action == "subscriptions" && args.has("sections")) {
+                val requested = args.get("sections")
+                if (!requested.isJsonPrimitive || !requested.asJsonPrimitive.isBoolean) throw EngineException(400, "invalid_request")
+                if (requested.asBoolean) sections = optionalSubscriptionSections {
+                    val rich = AccountBrowseProjection.subscriptions(result)
+                    fun cards(items: List<MediaItem>) = items.mapNotNull(::toAccountCard).distinctBy(::cardKey)
+                    val channels = cards(rich.channels).filter { it.kind == "CHANNEL" }
+                    if (channels.size > 5000) throw EngineException(502, "channel_list_too_large")
+                    SubscriptionSections(cards(rich.relevant).take(40), cards(rich.latest).take(100),
+                        cards(rich.shorts).filter { it.kind == "VIDEO" }.map { it.copy(isShorts = true) }.take(40),
+                        cards(rich.topChannels).filter { it.kind == "CHANNEL" }.take(40),
+                        channelPage(grant, channels.sortedBy { it.title.lowercase() }))
+                }
+            }
             if (action == "channels") {
                 val channels = AccountBrowseProjection.channels(result)
                 if (channels.groups.any { group -> group.mediaItems.orEmpty().mapNotNull(::toAccountCard).any { it.kind == "CHANNEL" } }) channels
@@ -515,7 +534,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         val page = project(grant, projection, type, grouped, filter, previous?.seen.orEmpty())
         // Retryable errors preserve the existing cursor.
         if (handle != null) grant.cursors.remove(handle)
-        return page
+        return if (sections == null) page else page.copy(sections = sections)
     }
 
     private fun project(grant: Grant, result: AccountBrowseProjection.Result, type: Int, grouped: Boolean,
@@ -551,7 +570,10 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     private fun channelPage(grant: Grant, cards: List<VideoCard>): Page {
         val remaining = cards.drop(100)
         val handle = if (remaining.isEmpty()) null else UUID.randomUUID().toString()
-        grant.channelSlice = handle?.let { ChannelSlice(it, remaining, now() + 300_000L) }
+        if (handle != null) {
+            reserveCursor(grant)
+            grant.channelSlices[handle] = ChannelSlice(remaining, now() + 300_000L)
+        }
         return Page(cards.take(100), handle)
     }
 
@@ -559,9 +581,20 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         if (token == null || !printableToken(token, 16384) || seen.size >= 64) return null
         val fingerprint = Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(token.toByteArray()))
         if (fingerprint in seen) return null
-        while (grant.cursors.size >= 64) grant.cursors.remove(grant.cursors.keys.first())
+        reserveCursor(grant)
         return UUID.randomUUID().toString().also { grant.cursors[it] = Cursor(token, type, grouped, filter,
             now() + 300_000L, seen + fingerprint) }
+    }
+
+    private fun reserveCursor(grant: Grant) {
+        while (grant.cursors.size + grant.channelSlices.size >= 64) {
+            val browseKey = grant.cursors.keys.firstOrNull()
+            val channelKey = grant.channelSlices.keys.firstOrNull()
+            if (browseKey != null && (channelKey == null || grant.cursors.getValue(browseKey).expires <= grant.channelSlices.getValue(channelKey).expires))
+                grant.cursors.remove(browseKey)
+            else if (channelKey != null) grant.channelSlices.remove(channelKey)
+            else break
+        }
     }
 
     private fun cardKey(card: VideoCard) = card.videoId ?: card.playlistId ?: card.channelId
@@ -582,3 +615,7 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
             safeAccountThumbnail(item.cardImageUrl), item.badgeText?.take(100), item.isLive, item.isShorts, item.isUpcoming)
     }
 }
+
+/** Optional enhanced projection must never make a valid legacy response fail. */
+internal fun optionalSubscriptionSections(build: () -> SubscriptionSections): SubscriptionSections? =
+    try { build() } catch (_: Exception) { null }
