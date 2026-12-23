@@ -17,6 +17,16 @@ class PublicBrandingTest {
         assertEquals(403, assertFailsWith<EngineException> { service.lookup("guest-b/1", listOf("11111111111")) }.status)
         assertEquals(2, calls)
     }
+    @Test fun onlyFirstTrustedNonOriginalTitleIsUsed() {
+        val second = """{"original":false,"votes":4,"title":"Other"}"""
+        assertNull(parseBrandingTitle("""{"titles":[{"original":true,"votes":9,"title":"Original"},$second]}"""))
+        assertNull(parseBrandingTitle("""{"titles":[{"original":false,"votes":-1,"title":"Untrusted"},$second]}"""))
+        assertNull(parseBrandingTitle("""{"titles":[{"votes":1,"title":"Missing original flag"}]}"""))
+        assertNull(parseBrandingTitle("""{"titles":[{"original":false,"votes":"3","title":"String votes"}]}"""))
+        assertEquals("A Word > punctuation", parseBrandingTitle("""{"titles":[{"original":false,"votes":0,"title":"A >Word > punctuation"}]}"""))
+        assertEquals("Locked", parseBrandingTitle("""{"titles":[{"original":false,"locked":true,"votes":-2,"title":"Locked"}]}"""))
+        assertNull(parseBrandingTitle("""{"titles":[]}"""))
+    }
     @Test fun provenanceExpiresAndBatchIsBounded() {
         var now = 0L
         val service = PublicBranding({now}) { _, _ -> "title" }
