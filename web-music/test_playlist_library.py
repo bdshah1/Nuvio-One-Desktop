@@ -28,6 +28,9 @@ class PlaylistTests(unittest.TestCase):
             "targetProfileUuid":ENTRY,"accountId":LIST,"listId":LIST,"role":"viewer"})
         self.assertEqual(calls[-1][1]["p_request"]["targetProfileUuid"], ENTRY)
         self.assertNotIn("profileUuid", calls[-1][1]["p_request"])
+        library.request("Bearer fixture", "key", 1, PROFILE, {"action":"edit","listId":LIST,
+            "name":"Revised","entryIds":[ENTRY],"expectedRevision":3,"operationId":"edit"})
+        self.assertEqual(calls[-1][1]["p_request"]["entryIds"], [ENTRY])
         with self.assertRaises(media.ServiceError) as denied:
             library.request("Bearer fixture", "key", 1, PROFILE, {"action": "resolve-many"})
         self.assertEqual(denied.exception.code, "invalid_playlist_request")
