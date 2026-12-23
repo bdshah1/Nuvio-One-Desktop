@@ -56,13 +56,13 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         var forceRefreshPending: Boolean = false,
         var visitorData: String? = null,
         val cursors: LinkedHashMap<String, Cursor> = linkedMapOf(),
-        var channelSlice: ChannelSlice? = null,
+        val channelSlices: LinkedHashMap<String, ChannelSlice> = linkedMapOf(),
         var history: AccountHistoryTracker? = null,
         var touched: Long,
     )
     private data class Cursor(val token: String, val type: Int, val grouped: Boolean,
                               val filter: String?, val expires: Long, val seen: Set<String>)
-    private data class ChannelSlice(val handle: String, val remaining: List<VideoCard>, val expires: Long)
+    private data class ChannelSlice(val remaining: List<VideoCard>, val expires: Long)
 
     private val pending = ConcurrentHashMap<AccountOwnerKey, Pending>()
     private val grants = ConcurrentHashMap<AccountOwnerKey, Grant>()
@@ -463,9 +463,13 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         grant.cursors.entries.removeIf { it.value.expires <= now() }
 
         val handle = if (action == "more") args.requiredText("continuation", 40) else null
-        grant.channelSlice?.let { slice ->
-            if (slice.expires <= now()) grant.channelSlice = null
-            else if (handle == slice.handle) return channelPage(grant, slice.remaining)
+        grant.channelSlices.entries.removeIf { it.value.expires <= now() }
+        handle?.let { key ->
+            grant.channelSlices[key]?.let { slice ->
+                val page = channelPage(grant, slice.remaining)
+                grant.channelSlices.remove(key)
+                return page
+            }
         }
         val previous = handle?.let { grant.cursors[it] ?: throw EngineException(404, "continuation_not_found") }
         val filter = previous?.filter ?: action
@@ -551,7 +555,10 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
     private fun channelPage(grant: Grant, cards: List<VideoCard>): Page {
         val remaining = cards.drop(100)
         val handle = if (remaining.isEmpty()) null else UUID.randomUUID().toString()
-        grant.channelSlice = handle?.let { ChannelSlice(it, remaining, now() + 300_000L) }
+        if (handle != null) {
+            reserveCursor(grant)
+            grant.channelSlices[handle] = ChannelSlice(remaining, now() + 300_000L)
+        }
         return Page(cards.take(100), handle)
     }
 
@@ -559,9 +566,20 @@ internal class AccountService(private val transport: TVAccountTransport?, privat
         if (token == null || !printableToken(token, 16384) || seen.size >= 64) return null
         val fingerprint = Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(token.toByteArray()))
         if (fingerprint in seen) return null
-        while (grant.cursors.size >= 64) grant.cursors.remove(grant.cursors.keys.first())
+        reserveCursor(grant)
         return UUID.randomUUID().toString().also { grant.cursors[it] = Cursor(token, type, grouped, filter,
             now() + 300_000L, seen + fingerprint) }
+    }
+
+    private fun reserveCursor(grant: Grant) {
+        while (grant.cursors.size + grant.channelSlices.size >= 64) {
+            val browseKey = grant.cursors.keys.firstOrNull()
+            val channelKey = grant.channelSlices.keys.firstOrNull()
+            if (browseKey != null && (channelKey == null || grant.cursors.getValue(browseKey).expires <= grant.channelSlices.getValue(channelKey).expires))
+                grant.cursors.remove(browseKey)
+            else if (channelKey != null) grant.channelSlices.remove(channelKey)
+            else break
+        }
     }
 
     private fun cardKey(card: VideoCard) = card.videoId ?: card.playlistId ?: card.channelId

@@ -195,6 +195,23 @@ class AccountServiceTest {
         assertEquals(105, (first.items + last.items).distinctBy { it.channelId }.size)
     }
 
+    @Test fun channelDirectorySnapshotsAreIndependentAndSingleUse() {
+        connect(owner, identity.id)
+        transport.channelCount = 205
+        val first = service.dispatch(owner, "channels", JsonObject()) as Page
+        val second = service.dispatch(owner, "channels", JsonObject()) as Page
+        val firstHandle = assertNotNull(first.continuation)
+        val secondHandle = assertNotNull(second.continuation)
+        val firstNext = service.dispatch(owner, "more", jsonObject("continuation" to firstHandle)) as Page
+        val secondNext = service.dispatch(owner, "more", jsonObject("continuation" to secondHandle)) as Page
+        assertEquals(firstNext.items, secondNext.items)
+        assertEquals(5, (service.dispatch(owner, "more", jsonObject("continuation" to assertNotNull(firstNext.continuation))) as Page).items.size)
+        assertEquals(5, (service.dispatch(owner, "more", jsonObject("continuation" to assertNotNull(secondNext.continuation))) as Page).items.size)
+        assertEquals(404, assertFailsWith<EngineException> {
+            service.dispatch(owner, "more", jsonObject("continuation" to firstHandle))
+        }.status)
+    }
+
     @Test fun accountRelatedKeepsPrivateOrderedRowsAndScopedNextContinuations() {
         connect(owner, brand.id)
         val page = service.dispatch(owner, "related", jsonObject("videoId" to "11111111111", "grouped" to true)) as Page
