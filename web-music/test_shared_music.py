@@ -50,11 +50,13 @@ class FakeEmby(http.server.BaseHTTPRequestHandler):
             row = store["lists"].get(parts[3]) or store["audio"].get(parts[3])
             return self.reply(row, status=200 if row else 404)
         if parts == ["Playlists"] and self.command == "POST":
-            store["lists"]["playlist1"] = {"Id": "playlist1", "Name": query["Name"], "Type": "Playlist", "MediaType": "Audio"}
+            store["lists"]["playlist1"] = {"Id": "playlist1", "Name": query["Name"], "Type": "Playlist", "IsFolder": True}
             store["members"] = []
             store["creates"] += 1
             return self.reply({"Id": "playlist1"})
         if parts == ["Items", "playlist1"] and self.command == "POST":
+            if store.get("deny_rename"):
+                return self.reply(status=403)
             store["lists"]["playlist1"].update(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             return self.reply()
         if parts == ["Items", "playlist1"] and self.command == "DELETE":
@@ -70,7 +72,9 @@ class FakeEmby(http.server.BaseHTTPRequestHandler):
         if parts[:3] == ["Playlists", "playlist1", "Items"]:
             members = store["members"]
             if self.command == "GET":
-                return self.reply({"Items": [{"PlaylistItemId": e, "Id": i} for e, i in members], "TotalRecordCount": len(members)})
+                return self.reply({"Items": [{"PlaylistItemId": e, "Id": i, "Type":store["audio"].get(i,{}).get("Type","Audio"),
+                                              "MediaType":store["audio"].get(i,{}).get("MediaType","Audio")} for e, i in members],
+                                   "TotalRecordCount": len(members)})
             if self.command == "DELETE":
                 store["members"] = [row for row in members if row[0] != query["EntryIds"]]
                 return self.reply()
@@ -198,6 +202,31 @@ class SharedMusicTest(unittest.TestCase):
         worker.run_job(copy.deepcopy(authority.job))
         self.assertFalse(self.store["lists"])
         self.assertTrue((self.root / "a.m4a").is_file())
+
+    def test_emby_4_8_playlist_without_mediatype_and_metadata_denial(self):
+        self.store["deny_rename"] = True
+        job = self.job()
+        logical = job["listId"]
+        playlist = self.backend.create(logical)
+        # A lost creation acknowledgement must recover the same empty playlist
+        # from its unique marker despite the absent MediaType in the DTO.
+        self.assertEqual(self.backend.create(logical),playlist)
+        self.assertEqual(self.store["creates"],1)
+        self.assertEqual(self.backend.members(playlist),[])
+        authority = Authority(job)
+        worker = Worker(self.backend,authority,FixtureIngest(self.backend))
+        worker.run_job(copy.deepcopy(job))
+        self.assertIsNone(authority.commits[-1].get("error"))
+        self.assertEqual(self.store["lists"][playlist]["Name"],"Nuvio "+logical)
+        self.assertEqual([item for _,item in self.backend.members(playlist)],["a","b","a"])
+        # Null playlist MediaType must never authorize a video membership.
+        self.store["audio"]["b"]["Type"]="Video"
+        with self.assertRaises(ServiceError) as raised:
+            self.backend.members(playlist)
+        self.assertEqual(raised.exception.code,"shared_backend_identity_invalid")
+        self.store["audio"]["b"]["Type"]="Audio"
+        self.backend.delete(playlist)
+        self.assertFalse(self.store["lists"])
 
     def test_later_owner_edit_cannot_widen_original_requester(self):
         from unittest.mock import Mock

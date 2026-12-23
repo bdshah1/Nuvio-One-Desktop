@@ -158,7 +158,11 @@ class Emby:
 
     def playlist(self, playlist_id):
         data = self.item(playlist_id)
-        if data.get("Id") != playlist_id or data.get("Type") != "Playlist" or data.get("MediaType") != "Audio":
+        # Emby 4.8.10 omits MediaType on playlists, even when all of their
+        # members are audio. The membership read verifies the actual type of
+        # every item before an ordered audio playlist can be used.
+        if (not isinstance(data, dict) or data.get("Id") != playlist_id or data.get("Type") != "Playlist"
+                or data.get("MediaType") not in (None, "Audio")):
             raise fail(422, "shared_backend_identity_invalid")
         return data
 
@@ -166,6 +170,8 @@ class Emby:
         self.playlist(playlist_id)
         data = self.json(f"/Playlists/{identifier(playlist_id)}/Items", {"UserId": self.user, "Limit": MAX_ITEMS + 1})
         rows = self.result_items(data)
+        if any(not isinstance(row,dict) or row.get("Type") != "Audio" or row.get("MediaType") not in (None,"Audio") for row in rows):
+            raise fail(422,"shared_backend_identity_invalid")
         members = [(identifier(row.get("PlaylistItemId")), identifier(row.get("Id"))) for row in rows]
         if len(set(entry for entry, _ in members)) != len(members):
             raise fail(409, "shared_backend_conflict")
@@ -174,20 +180,33 @@ class Emby:
     def create(self, logical_id):
         marker = "Nuvio " + str(uuid.UUID(logical_id))
         found = [item for item in self.items(IncludeItemTypes="Playlist", SearchTerm=marker)
-                 if item.get("Name") == marker and item.get("MediaType") == "Audio"]
+                 if item.get("Name") == marker]
         if len(found) > 1:
             raise fail(409, "shared_backend_conflict")
         if found:
-            return identifier(found[0]["Id"])
+            playlist_id = identifier(found[0].get("Id"))
+            self.playlist(playlist_id)
+            return playlist_id
         result = self.json("/Playlists", {"Name": marker, "UserId": self.user, "MediaType": "Audio"}, "POST")
         return identifier(result.get("Id") if isinstance(result, dict) else None)
 
     def rename(self, playlist_id, name):
         item = self.playlist(playlist_id)
         if item.get("Name") != name:
-            self.json(f"/Items/{playlist_id}", method="POST", body={**item, "Name": name})
+            try:
+                self.json(f"/Items/{playlist_id}", method="POST", body={**item, "Name": name})
+            except media.ServiceError as error:
+                if error.status != 403:
+                    raise
+                # Emby 4.8.10 permits the playlist owner to manage ordered
+                # membership and delete its own playlist, while restricting
+                # generic metadata updates. Home owns the displayed name;
+                # retain the existing backend identity without admin access.
+                self.playlist(playlist_id)
+                return False
         if self.playlist(playlist_id).get("Name") != name:
             raise fail(503, "shared_playlist_update_failed")
+        return True
 
     def delete(self, playlist_id):
         try:
