@@ -567,6 +567,8 @@ class Controller:
         kind, identifier = descriptor.get("kind"), descriptor.get("id")
         if not isinstance(kind, str):
             raise fault(400, "invalid_cast_source")
+        if descriptor.get("subtitle") is not None and kind not in ("relay-vod","onetube"):
+            raise fault(422,"cast_subtitle_unavailable")
         if dlna and (kind not in ("relay", "relay-vod", "onetube", "local") or (kind == "local" and descriptor.get("mime") != "video/mp4")):
             raise fault(422, "cast_dlna_video_only")
         radio=radio_station(descriptor.get("radio"),queue)

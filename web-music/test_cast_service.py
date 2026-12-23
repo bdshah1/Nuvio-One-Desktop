@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from cast_audio import AudioTransport
 from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
-from cast_sources import OnlineMusicQueue,factory
+from cast_sources import OnlineMusicQueue,cast_subtitle,factory
 from media_service import MIME_HLS, ServiceError, Upstream
 from ha_dlna import DlnaReceiver, Renderer, State, select_movie_playlist
 from datetime import datetime, timezone
@@ -827,6 +827,16 @@ class CastTests(unittest.TestCase):
             call.assert_called_with("/iptv/cast/receiver",{}, {"action":"renew","grant":grant},"r2")
             source.release()
             call.assert_called_with("/iptv/cast/receiver",{}, {"action":"release","grant":grant},"r2")
+
+    def test_selected_cast_subtitle_is_validated_and_forwarded_to_the_owned_relay(self):
+        grant="/iptv/cast/access/r2-11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222/a1.m3u8"
+        subtitle={"kind":"text","cues":[{"startMs":1000,"endMs":3000,"text":"Example subtitle"}]}
+        with patch("cast_sources.owner_call",return_value={"url":grant}) as call:
+            factory(Mock(),Mock())(OWNER,{"kind":"relay-vod","url":"https://example.org/movie.mp4","profile":1,"subtitle":subtitle},{})
+            self.assertEqual(call.call_args.args[2]["subtitle"],subtitle)
+        self.assertEqual(cast_subtitle({"kind":"embedded","index":2}),{"kind":"embedded","index":2})
+        for invalid in ({"kind":"embedded","index":2,"ordinal":0},{"kind":"text","cues":[{"startMs":3000,"endMs":1000,"text":"bad"}]},{"kind":"text","cues":[{"startMs":0,"endMs":1000,"text":"\x00"}]}):
+            with self.assertRaises(ServiceError):cast_subtitle(invalid)
 
     def test_music_cast_detects_packed_aac_and_corrects_segment_mime(self):
         from media_service import PREFIX

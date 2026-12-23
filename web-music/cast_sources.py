@@ -21,6 +21,31 @@ ONETUBE_CAST = re.compile(r"/onetube/web/media/receiver/([a-f0-9]{32})/([a-f0-9]
 MUSIC_QUEUE_PATH = re.compile(r"track([0-9]{4})/([a-zA-Z0-9._/-]{1,96})")
 
 
+def cast_subtitle(value):
+    if value is None:
+        return None
+    if not isinstance(value,dict) or len(json.dumps(value).encode()) > 400*1024:
+        raise fault(400,"invalid_cast_subtitle")
+    if value.get("kind") == "embedded":
+        selectors = set(value) - {"kind"}
+        if selectors == {"index"} and type(value["index"]) is int and 0 <= value["index"] <= 127:
+            return value
+        if selectors == {"ordinal"} and type(value["ordinal"]) is int and 0 <= value["ordinal"] <= 11:
+            return value
+        if selectors == {"language"} and isinstance(value["language"],str) and re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?",value["language"]):
+            return value
+    elif value.get("kind") == "text" and set(value)=={"kind","cues"}:
+        cues=value["cues"]
+        if isinstance(cues,list) and 1<=len(cues)<=5000 and all(
+            isinstance(cue,dict) and set(cue)=={"startMs","endMs","text"}
+            and type(cue["startMs"]) is int and type(cue["endMs"]) is int
+            and 0<=cue["startMs"]<cue["endMs"]<=43200000
+            and isinstance(cue["text"],str) and 1<=len(cue["text"])<=1500 and cue["text"].strip()
+            and not any(ord(c)<32 and c not in "\n\t" or 127<=ord(c)<=159 for c in cue["text"]) for cue in cues):
+            return value
+    raise fault(400,"invalid_cast_subtitle")
+
+
 class OnlineMusicQueue:
     """Stable HLS URLs for the receiver queue, with only three resolved tracks."""
     def __init__(self, first, upcoming, source):
@@ -161,6 +186,8 @@ def owner_call(path, headers, fields, hint=None, timeout=8):
             if len(body)>4096: raise ValueError()
             return json.loads(body)
     except urllib.error.HTTPError as e:
+        if e.code==422 and fields.get("subtitle") is not None:
+            raise fault(422,"cast_subtitle_unavailable") from None
         raise fault(e.code if e.code in (400,401,403,404,410,429,503) else 502, "cast_source_unavailable") from None
     except (OSError, ValueError):
         raise fault(502, "cast_source_unavailable") from None
@@ -204,6 +231,8 @@ def factory(service, select_hls):
                 raise fault(400,"invalid_cast_source")
             fields = {"action":"open","profile":profile,"profileId":owner[1],"url":url,"languages":languages}
             if track is not None: fields["track"] = track
+            subtitle=cast_subtitle(descriptor.get("subtitle"))
+            if subtitle is not None: fields["subtitle"]=subtitle
             value = owner_call("/iptv/cast/receiver",headers,fields,slot,timeout=45)
             return independent_relay_source(value.get("url",""))
         if kind == "relay":
@@ -222,7 +251,10 @@ def factory(service, select_hls):
             video,profile=descriptor.get("video"),descriptor.get("profile")
             if not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) or type(profile) is not int or not 1<=profile<=6:
                 raise fault(400,"invalid_cast_source")
-            value=owner_call("/iptv/cast/receiver",headers,{"action":"open","sourceKind":"onetube","profile":profile,"profileId":owner[1],"sessionId":sid,"videoId":video},"pool",timeout=60)
+            fields={"action":"open","sourceKind":"onetube","profile":profile,"profileId":owner[1],"sessionId":sid,"videoId":video}
+            subtitle=cast_subtitle(descriptor.get("subtitle"))
+            if subtitle is not None: fields["subtitle"]=subtitle
+            value=owner_call("/iptv/cast/receiver",headers,fields,"pool",timeout=60)
             if value.get("live") is not True:
                 return independent_relay_source(value.get("url",""))
             url=value.get("url","");match=ONETUBE_CAST.fullmatch(url) if isinstance(url,str) else None
