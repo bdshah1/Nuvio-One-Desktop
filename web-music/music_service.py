@@ -435,6 +435,31 @@ class MusicService:
             self.shared_worker=worker
             threading.Thread(target=worker.run,daemon=True).start()
 
+    def refresh_shared(self,bearer,key,profile,profile_uuid,list_id):
+        if self.shared is None:
+            return
+        snapshot=self.playlists.snapshot(bearer,key,profile,profile_uuid,list_id)
+        if not snapshot.get("canReconcile"):
+            return
+        try:
+            members=self.shared.members(snapshot["backendId"])
+        except media.ServiceError:
+            # Preserve the last known list during a backend outage. The
+            # existing playback and mutation operations still verify scope.
+            return
+        entry_ids=[entry for entry,_ in members]
+        item_ids=[item for _,item in members]
+        if (entry_ids,item_ids)==(snapshot["expectedBackendEntryIds"],snapshot["expectedBackendItems"]):
+            return
+        try:
+            self.shared_worker.authority({"action":"reconcile","listId":list_id,"expectedRevision":snapshot["revision"],
+                "accountId":snapshot["accountId"],"profileUuid":snapshot["profileUuid"],"profile":snapshot["profile"],
+                "expectedBackendEntryIds":entry_ids,"expectedBackendItems":item_ids})
+        except media.ServiceError as error:
+            # A concurrent edit or newly claimed job owns the newer revision.
+            if error.status not in (409,503):
+                raise
+
     def radio_tracks(self,seeds,excluded):
         # Recommendations are the same public guest catalog as the Radio UI.
         # No browser token, cookie, or external recipient is needed after handoff.

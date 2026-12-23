@@ -144,20 +144,10 @@ class Emby:
 
     def exact_index(self, relative):
         path = str(self.server_folder / PurePosixPath(relative))
-        # Page through the dedicated configured library. Emby's legacy API
-        # documents returning Path as a field but does not require it as a filter.
-        exact = []
-        for start in range(0, 50000, MAX_ITEMS):
-            data = self.json(f"/Users/{self.user}/Items", {"ParentId": self.library, "Recursive": "true",
-                             "IncludeItemTypes": "Audio", "Fields": "Path", "StartIndex": start, "Limit": MAX_ITEMS})
-            rows = data.get("Items") if isinstance(data, dict) else None
-            if not isinstance(rows, list) or len(rows) > MAX_ITEMS:
-                raise fail(503, "shared_backend_invalid_response")
-            exact.extend(item for item in rows if item.get("Path") == path and item.get("Type") == "Audio")
-            if len(rows) < MAX_ITEMS or start + len(rows) >= data.get("TotalRecordCount", 50001):
-                break
-        else:
-            raise fail(422, "shared_backend_list_limit")
+        # Emby 4.8.10 exposes a Path query parameter in its public Swagger.
+        # Verify the returned path as well, including its exact case and scope.
+        rows = self.items(ParentId=self.library, IncludeItemTypes="Audio", Fields="Path", Path=path)
+        exact = [item for item in rows if item.get("Path") == path and item.get("Type") == "Audio"]
         if len(exact) > 1:
             raise fail(409, "shared_index_ambiguous")
         return self.exact_audio(identifier(exact[0]["Id"])) if exact else None
@@ -219,7 +209,7 @@ class Emby:
         self.json(f"/Playlists/{identifier(playlist_id)}/Items", {"Ids": identifier(item), "UserId": self.user}, "POST")
 
     def remove(self, playlist_id, entry):
-        self.json(f"/Playlists/{identifier(playlist_id)}/Items", {"EntryIds": identifier(entry)}, "DELETE")
+        self.json(f"/Playlists/{identifier(playlist_id)}/Items", {"EntryIds": identifier(entry), "UserId": self.user}, "DELETE")
 
     def move(self, playlist_id, entry, index):
         self.json(f"/Playlists/{identifier(playlist_id)}/Items/{identifier(entry)}/Move/{index}", {"UserId": self.user}, "POST")
