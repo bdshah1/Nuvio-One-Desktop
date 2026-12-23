@@ -1,5 +1,6 @@
 """Bounded guest music catalog. Provider URLs stay behind signed artwork references."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -211,7 +212,7 @@ class Catalog:
             tracks=self.radio_tracks(client.search(prompt,filter="songs",limit=12))
         return [track for track in tracks if not long_radio_track(track)] or tracks
 
-    def radio(self, data):
+    def radio(self, data, *, parallel_seeds=False):
         from ytmusicapi.exceptions import YTMusicError
 
         def ids(key, limit, pattern):
@@ -292,13 +293,22 @@ class Catalog:
             if not seeds:
                 raise ServiceError(422,"radio_no_tracks")
 
-        pools=[]
-        for seed in seeds:
+        def watch_tracks(index_seed):
+            index,seed=index_seed
             try:
-                response=client.get_watch_playlist(videoId=seed,radio=True,limit=25)
-                pools.append(iter(self.radio_tracks(response.get("tracks"))))
+                # YTMusic owns a mutable HTTP session. Parallel seed lookups
+                # use independent clients and keep the original seed order.
+                seed_client=self.client_factory() if parallel_seeds and index else client
+                response=seed_client.get_watch_playlist(videoId=seed,radio=True,limit=25)
+                return self.radio_tracks(response.get("tracks"))
             except failures:
-                continue
+                return None
+        if parallel_seeds and len(seeds)>1:
+            with ThreadPoolExecutor(max_workers=len(seeds)) as executor:
+                results=list(executor.map(watch_tracks,enumerate(seeds)))
+        else:
+            results=[watch_tracks(item) for item in enumerate(seeds)]
+        pools=[iter(tracks) for tracks in results if tracks is not None]
         if not pools:
             raise upstream_error("catalog_unavailable")
 

@@ -1,6 +1,6 @@
 """Scoped, asynchronous Home Assistant voice presets for the existing Cast controller."""
 from dataclasses import dataclass, field
-from collections import deque
+from collections import deque, OrderedDict
 import hashlib
 import hmac
 import http.client
@@ -22,6 +22,8 @@ JOB_SECONDS = 600
 DEDUPE_SECONDS = 10
 MAX_JOBS = 64
 MAX_REQUESTS = 256
+RADIO_START_CACHE_SECONDS = 120
+RADIO_START_CACHE_LIMIT = 32
 ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_load_failed",
                     "cast_source_unavailable", "cast_stop_failed", "cast_takeover_failed", "resolver_busy", "resolver_timeout",
                     "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
@@ -142,8 +144,10 @@ class Voice:
         self.source_for, self.clock, self.wait = source_for, clock, wait
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(2)
+        self.warm_slots = threading.BoundedSemaphore(2)
         self.jobs, self.requests = {}, {}
         self.attempts = deque()
+        self.radio_start_cache = OrderedDict()
 
     def resolve(self, token):
         preset = self.authority(token)
@@ -154,6 +158,26 @@ class Voice:
     def recheck(self, token, preset):
         if self.resolve(token) != preset:
             raise fail(403, "voice_unauthorized")
+
+    def station_tracks(self, seeds):
+        # Initial recommendations are public catalog data, independent of the
+        # owner and receiver. Media grants and audio sources remain job-scoped.
+        key = tuple(seeds)
+        with self.lock:
+            cached = self.radio_start_cache.get(key)
+            if cached and self.clock() < cached[0]:
+                self.radio_start_cache.move_to_end(key)
+                return [track.copy() for track in cached[1]]
+            self.radio_start_cache.pop(key, None)
+        tracks = self.controller.radio_tracks(list(seeds), [])
+        if tracks:
+            with self.lock:
+                self.radio_start_cache[key] = (self.clock() + RADIO_START_CACHE_SECONDS,
+                                               tuple(track.copy() for track in tracks))
+                self.radio_start_cache.move_to_end(key)
+                while len(self.radio_start_cache) > RADIO_START_CACHE_LIMIT:
+                    self.radio_start_cache.popitem(last=False)
+        return tracks
 
     def prune(self):
         now = self.clock()
@@ -229,15 +253,17 @@ class Voice:
                 raise fail(404, "voice_job_missing")
             return job.snapshot()
 
-    def finish(self, job, state, error=None):
+    def finish(self, job, state, error=None, timings=None):
         with self.lock:
             job.state, job.error, job.updated = state, error, self.clock()
         # Never log bearer, account, source ID, title, media URL or receiver address.
-        print(json.dumps({"voiceJob": job.id[:8], "state": state, "error": error}), flush=True)
+        print(json.dumps({"voiceJob": job.id[:8], "state": state, "error": error, **(timings or {})}), flush=True)
 
     def run(self, job, token):
         preset = job.preset
-        deadline = time.monotonic() + START_SECONDS
+        started = time.monotonic()
+        deadline = started + START_SECONDS
+        timings = {}
         session = None
         succeeded = False
         station_tracks = None
@@ -253,15 +279,17 @@ class Voice:
                 if preset.radio_seeds:
                     if not self.controller.radio_tracks:
                         raise fail(503, "radio_no_tracks")
+                    catalog_started = time.monotonic()
                     try:
-                        station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
+                        station_tracks = self.station_tracks(preset.radio_seeds)
                     except media.ServiceError as error:
                         if error.code not in ("catalog_busy", "catalog_unavailable") or time.monotonic()+75 >= deadline:
                             raise
                         self.wait(1)
-                        station_tracks = self.controller.radio_tracks(list(preset.radio_seeds), [])
+                        station_tracks = self.station_tracks(preset.radio_seeds)
                     if not station_tracks:
                         raise fail(422, "radio_no_tracks")
+                    timings["catalogMs"] = round((time.monotonic() - catalog_started) * 1000)
                 def prepare_source(owner, description, headers):
                     source_deadline = min(deadline-70, time.monotonic()+65)
                     try:
@@ -271,6 +299,7 @@ class Voice:
                             raise
                         self.wait(1)
                         return self.source_for(owner, description, headers, voice=True, deadline=source_deadline)
+            prepare_started = time.monotonic()
             attempts = min(3, len(station_tracks)) if station_tracks else 1
             for index in range(attempts):
                 title = preset.title
@@ -290,12 +319,33 @@ class Voice:
                     prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
                     break
                 except media.ServiceError as error:
+                    if station_tracks and error.code in transient_source:
+                        with self.lock:
+                            self.radio_start_cache.pop(tuple(preset.radio_seeds), None)
                     if index+1 == attempts or error.code not in transient_source or time.monotonic()+75 >= deadline:
                         raise
+            timings["prepareMs"] = round((time.monotonic() - prepare_started) * 1000)
+            cast_started = time.monotonic()
             session = self.controller.owned(prepared["id"], preset.owner)
             session.voice_owned = True
             job.session = session.id
             self.recheck(token, preset)
+            prime = session.source.warm
+            if preset.radio_seeds and prime and self.warm_slots.acquire(blocking=False):
+                # Prepare the first remuxed fragment while Cast connects and
+                # loads the queue. Playback still lazily retries if warming fails.
+                def warm():
+                    try:
+                        if not session.closed:
+                            prime()
+                    except Exception:
+                        pass
+                    finally:
+                        self.warm_slots.release()
+                try:
+                    threading.Thread(target=warm, daemon=True).start()
+                except RuntimeError:
+                    self.warm_slots.release()
             self.controller.start(session, 0, True)
             receiver_deadline = min(deadline, time.monotonic() + session.startup_seconds)
             seen_owned = False
@@ -311,7 +361,9 @@ class Voice:
                     if not receiver or receiver.player_state != "PLAYING" or not self.controller.owns_media(session, receiver.content_id):
                         raise fail(409, "voice_cancelled")
                     succeeded = True
-                    self.finish(job, "playing")
+                    timings["castMs"] = round((time.monotonic() - cast_started) * 1000)
+                    timings["totalMs"] = round((time.monotonic() - started) * 1000)
+                    self.finish(job, "playing", timings=timings)
                     return
                 if current["state"] in ("finished", "disconnected"):
                     raise fail(503, "cast_load_failed")
@@ -321,9 +373,11 @@ class Voice:
             code = "cast_receiver_busy" if error.code in ("cast_receiver_preparing", "cast_capacity", "cast_source_busy") else error.code
             if code not in ERRORS:
                 code = "voice_start_failed"
-            self.finish(job, "busy" if code == "cast_receiver_busy" else "failed", code)
+            timings["totalMs"] = round((time.monotonic() - started) * 1000)
+            self.finish(job, "busy" if code == "cast_receiver_busy" else "failed", code, timings)
         except Exception:
-            self.finish(job, "failed", "voice_start_failed")
+            timings["totalMs"] = round((time.monotonic() - started) * 1000)
+            self.finish(job, "failed", "voice_start_failed", timings)
         finally:
             try:
                 if session and not session.closed and not succeeded and not session.disconnect_pending:

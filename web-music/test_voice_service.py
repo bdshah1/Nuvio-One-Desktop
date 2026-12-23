@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from cast_service import Controller, Source, serve
 from media_service import MIME_HLS, ServiceError
 from test_cast_service import DEVICE, MARKER, FakeDevices
-from voice_service import Preset, Voice, START_PATH, VOICE_PREFIX
+from voice_service import Preset, Voice, START_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
 
 
 ACCOUNT = str(uuid.uuid4())
@@ -162,6 +162,42 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.devices.media.play_media.call_count, 2)
         self.assertEqual(len(self.controller.sessions), 1)
 
+    def test_initial_station_cache_is_seed_scoped_and_expires(self):
+        now=[1000]
+        self.voice.clock=lambda:now[0]
+        track={"video":"first123456", "title":"First", "artist":"Artist", "duration":100}
+        self.controller.radio_tracks=Mock(side_effect=lambda *_:[track.copy()])
+        seeds=(PRESET.video,)
+        first=self.voice.station_tracks(seeds)
+        first[0]["title"]="Mutated"
+        self.assertEqual(self.voice.station_tracks(seeds),[track])
+        self.controller.radio_tracks.assert_called_once_with(list(seeds),[])
+        self.voice.station_tracks(("second12345",))
+        self.assertEqual(self.controller.radio_tracks.call_count,2)
+        now[0]+=RADIO_START_CACHE_SECONDS
+        self.assertEqual(self.voice.station_tracks(seeds),[track])
+        self.assertEqual(self.controller.radio_tracks.call_count,3)
+
+    def test_radio_fragment_warming_does_not_block_receiver_start(self):
+        self.authority.side_effect=None
+        self.authority.return_value=replace(PRESET,radio_seeds=(PRESET.video,))
+        self.controller.radio_tracks=Mock(return_value=[
+            {"video":"first123456","title":"First","artist":"Artist","duration":100}])
+        entered,proceed=threading.Event(),threading.Event()
+        def warm():
+            entered.set()
+            proceed.wait(3)
+            raise ServiceError(503,"cast_source_unavailable")
+        self.source.return_value.next_music=Mock()
+        self.source.return_value.warm=warm
+        try:
+            job=self.voice.submit(AUTH,self.body())
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.terminal(job)["state"],"playing")
+            self.devices.media.play_media.assert_called_once()
+        finally:
+            proceed.set()
+
     def test_radio_grant_rejects_malformed_seeds_or_retained_source(self):
         row = {"grant_id":PRESET.id,"account_id":ACCOUNT,"profile_uuid":PROFILE,"profile_index":1,
                "receiver_id":DEVICE,"video_id":PRESET.video,"title":"Fixture Party Radio"}
@@ -188,6 +224,7 @@ class VoiceTests(unittest.TestCase):
         session = next(iter(self.controller.sessions.values()))
         self.assertEqual(session.radio.recent, [tracks[0]["video"]])
         self.devices.media.play_media.assert_called_once()
+        self.assertNotIn((PRESET.video,),self.voice.radio_start_cache)
 
     def test_google_duplicate_while_source_is_preparing(self):
         entered, proceed = threading.Event(), threading.Event()

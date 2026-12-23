@@ -402,7 +402,7 @@ class MusicService:
         # No browser token, cookie, or external recipient is needed after handoff.
         if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
         try:
-            page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded})
+            page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded},parallel_seeds=not excluded)
             return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
                      "duration":card.get("duration") or 0} for row in page["rows"] for card in row["items"]
                     if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]

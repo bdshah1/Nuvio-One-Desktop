@@ -969,6 +969,10 @@ class CastTests(unittest.TestCase):
                 playback.open.assert_called_once_with(video,OWNER,profile=1,deadline=123.0)
                 self.assertEqual(bool(source.online_queue),finite)
                 self.assertIsNotNone(source.next_music)
+                if finite:
+                    with patch("cast_audio.AudioTransport.segment") as segment:
+                        source.warm()
+                        segment.assert_called_once_with(0)
                 source.release()
                 playback.close.assert_called_once_with(relay_id,video,OWNER)
 

@@ -337,7 +337,8 @@ def factory(service, select_hls):
             first = {**descriptor["radio"]["current"], "duration": initial.info.get("duration", 0)}
             queue = OnlineMusicQueue(first, descriptor["queue"], initial)
             return Source(media.MIME_HLS, entry=queue.entry(0), read=queue.read, info={"hlsSegmentFormat":"ts"},
-                          native_items=queue.items(), release=queue.close, next_music=initial.next_music, online_queue=queue)
+                          native_items=queue.items(), release=queue.close, next_music=initial.next_music, online_queue=queue,
+                          warm=(lambda: initial.warm(1)) if initial.warm else None)
         except media.ServiceError:
             return music_source(owner, session, owned=True)
 
@@ -391,8 +392,8 @@ def factory(service, select_hls):
                 raise
         def fallback():
             transport=AudioTransport(manifest.body,original_read,original_prefix,service.download.ffmpeg,packed=audio_format=="aac",muxed_ts=not audio and not fragmented)
-            def warm():
-                for index in range(min(2,len(transport.segments))):transport.segment(index)
+            def warm(count=2):
+                for index in range(min(count,len(transport.segments))):transport.segment(index)
             return Source("application/vnd.apple.mpegurl",entry="audio.m3u8",read=transport.response,
                           info={"hlsSegmentFormat":"ts",**duration},release=close if owned else None, next_music=next_music,warm=warm,available=available)
         def read(child,range_header,receiver_prefix):
