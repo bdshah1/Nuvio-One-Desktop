@@ -14,7 +14,7 @@ from pathlib import Path
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 from voice_service import Authority, Voice, ALIASES_PATH, JOB_PATH, START_PATH, VOICE_PREFIX
-from ha_dlna import HomeAssistant, movie_playlist
+from ha_dlna import HomeAssistant, movie_playlist, shifted_movie_playlist
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -428,6 +428,8 @@ class Session:
     disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
     dlna: bool = False
+    dlna_movie_variant: str | None = None
+    dlna_loaded_urls: set = field(default_factory=set)
     takeover: bool = False
     voice_owned: bool = False
     voice_paused_at: float = 0
@@ -851,7 +853,7 @@ class Controller:
             try:
                 session.last_position = position
                 if session.dlna and session.relay_movie:
-                    session.url = movie_playlist(session.url)
+                    session.dlna_movie_variant = movie_playlist(session.url)
                 self.load(session, position, autoplay)
                 self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
@@ -929,7 +931,7 @@ class Controller:
                         or previous.owner != session.owner or previous.device != session.device):
                     raise fault(409, "cast_not_owned")
                 if session.dlna and session.relay_movie:
-                    session.url = movie_playlist(session.url)
+                    session.dlna_movie_variant = movie_playlist(session.url)
                 app_session = self.check_replacement_owner(previous)
                 cast = previous.cast
                 if session.dlna:
@@ -1056,6 +1058,18 @@ class Controller:
             except media.ServiceError:
                 if not session.source.online_queue or session.queue_offset!=0:raise
                 self.sequential_music(session)
+        if session.dlna and session.dlna_movie_variant:
+            cast = session.cast
+            # HA's idle feature mask may omit SEEK even on a capable device.
+            # Only use a trimmed playlist once the playing receiver's native
+            # seek has failed, and retain that mode for subsequent recovery.
+            if position and (cast.timeline_offset is not None or cast.seek_error):
+                session.url, cast.timeline_offset = shifted_movie_playlist(session.dlna_movie_variant, position)
+                position = 0
+            else:
+                session.url = session.dlna_movie_variant
+                cast.timeline_offset = None
+            session.dlna_loaded_urls.add(session.url)
         session.started = True
         session.started_at = time.monotonic()
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
@@ -1508,14 +1522,28 @@ class Controller:
             startup_pending = not session.loaded and time.monotonic() - session.started_at < session.startup_seconds
             m = session.cast.media_controller.status if session.cast else None
             if session.dlna and session.cast and session.cast.seek_error:
+                if session.dlna_movie_variant and session.cast.timeline_offset is None and m and m.content_id == session.url:
+                    # A receiver can advertise SEEK before loading a format
+                    # that cannot seek. Reopen at the relay offset in the
+                    # same owned grant instead of terminating playback.
+                    try:
+                        self.load(session, session.last_position, session.wants_playback)
+                        self.record(session, "dlna_resume_shifted", offset=session.cast.timeline_offset)
+                        return self.snapshot(session, "loading", session.last_position)
+                    except Exception:
+                        pass
                 result = self.snapshot(session, "disconnected", session.last_position)
                 result["error"] = "cast_seek_unsupported"
                 return result
             if not m or m.content_id != session.url:
                 if self.can_resume_file(session,m):return self.snapshot(session,"paused",session.last_position)
                 state = "loading" if not session.started or startup_pending else "disconnected"
+                # HA can keep reporting the previous exact DLNA URL while a
+                # same-grant resume LOAD settles. Allow its bounded startup
+                # period without confirming or stopping that previous load.
+                previous_dlna_load = bool(session.dlna and m and m.content_id in session.dlna_loaded_urls)
                 if (session.relay_movie and session.started and m and m.content_id and m.player_state in ("PLAYING","PAUSED")
-                        and time.monotonic()-session.started_at>=2):
+                        and time.monotonic()-session.started_at>=2 and not (startup_pending and previous_dlna_load)):
                     state="disconnected"
                 if session.loaded and m and not m.content_id and m.player_state == "IDLE" and m.idle_reason == "FINISHED":
                     state = "finished"
@@ -1632,6 +1660,8 @@ class Controller:
                 session.relay_retry_at=0
                 m.pause()
             elif action == "seek" and not session.source.live and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 86400:
+                if session.dlna and not session.cast.can_seek:
+                    raise fault(409, "cast_action_unsupported")
                 if session.relay_movie:
                     session.last_position=value
                     session.relay_last_motion=session.relay_sample_at=time.monotonic()
@@ -1698,7 +1728,10 @@ class Controller:
         if not cast or not session.started:
             return
         if session.dlna:
-            cast.stop_owned(session.url, alternate.url if alternate is not None else None)
+            urls = {session.url, *session.dlna_loaded_urls}
+            if alternate is not None:
+                urls.update({alternate.url, *alternate.dlna_loaded_urls})
+            cast.stop_owned(*urls)
             return
         def owns(content):
             return self.owns_media(session, content) or (alternate is not None and self.owns_media(alternate, content))

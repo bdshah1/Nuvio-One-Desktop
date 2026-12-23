@@ -16,7 +16,7 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,cast_subtitle,factory
 from media_service import MIME_HLS, ServiceError, Upstream
-from ha_dlna import DlnaReceiver, Renderer, State, select_movie_playlist
+from ha_dlna import DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist
 from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -1481,7 +1481,7 @@ class AudioTests(unittest.TestCase):
 class HaDlnaTests(unittest.TestCase):
     def setUp(self):
         playlist = patch("cast_service.movie_playlist", side_effect=lambda url: url)
-        playlist.start()
+        self.playlist = playlist.start()
         self.addCleanup(playlist.stop)
         self.renderer = Renderer("00000000-0000-4000-8000-000000000010", "media_player.test_dlna",
                                  "Fixture DLNA", DEVICE, "media_player.test_cast")
@@ -1489,6 +1489,7 @@ class HaDlnaTests(unittest.TestCase):
         self.state = "idle"
         self.position = 0
         self.duration = 0
+        self.features = 1|2|4|8|4096|16384
         self.actions = []
         self.peer_state = "off"
         self.ha = Mock()
@@ -1509,7 +1510,7 @@ class HaDlnaTests(unittest.TestCase):
         return State.read({"state":self.peer_state if peer else self.state,"attributes":{
             "media_content_id":"" if peer else self.url,"media_duration":self.duration,
             "media_position":self.position,"media_position_updated_at":datetime.now(timezone.utc).isoformat(),
-            "supported_features":1|2|4|8|4096|16384,"volume_level":.25,"is_volume_muted":False}})
+            "supported_features":self.features,"volume_level":.25,"is_volume_muted":False}})
 
     def service(self, renderer, action, **data):
         self.assertEqual(renderer, self.renderer)
@@ -1517,7 +1518,8 @@ class HaDlnaTests(unittest.TestCase):
         if action == "play_media":
             self.url=data["media_content_id"]
             self.state="playing"
-            self.duration=60
+            offset=int(self.url.rsplit("-start",1)[-1].split(".")[0]) if "-start" in self.url else 0
+            self.duration=60-offset
             self.position=1
         elif action == "media_stop":
             self.state="idle"
@@ -1609,6 +1611,136 @@ class HaDlnaTests(unittest.TestCase):
         self.controller.stop(session)
         self.assertEqual(self.state,"idle")
         self.source.release.assert_called_once()
+
+    def stub_shifted_movie(self):
+        self.playlist.side_effect=lambda url: url.rsplit("/",1)[0]+"/a0-v720.m3u8"
+        def shift(url, position):
+            offset=int(position//2)*2
+            return url.removesuffix(".m3u8")+f"-start{offset}.m3u8",offset
+        shifted=patch("cast_service.shifted_movie_playlist", side_effect=shift)
+        shifted.start()
+        self.addCleanup(shifted.stop)
+
+    def test_nonseekable_movie_and_onetube_resume_and_stop_on_original_timeline(self):
+        self.features &= ~2
+        self.stub_shifted_movie()
+        for kind in ("relay-vod", "onetube"):
+            with self.subTest(kind=kind):
+                session=self.prepare(kind)
+                self.controller.start(session,12.9,True)
+                session.cast.started_at-=9
+                self.assertEqual(self.controller.status(session)["state"],"loading")
+                status=self.controller.status(session)
+                self.assertEqual(status["state"],"playing")
+                self.assertEqual(status["position"],13)
+                self.assertEqual(status["duration"],60)
+                self.assertFalse(status["seekable"])
+                self.assertTrue(self.url.endswith("a0-v720-start12.m3u8"))
+                self.controller.authorize_external(self.url.removeprefix(self.controller.base))
+                with self.assertRaises(ServiceError): self.controller.command(session,"seek",40)
+                self.assertNotIn("media_seek",self.actions)
+                self.controller.stop(session)
+                self.assertEqual(self.actions[-1],"media_stop")
+        self.assertEqual(self.actions,["play_media","play_media","media_stop","play_media","play_media","media_stop"])
+
+    def test_dlna_idle_capability_mask_does_not_override_native_seek_after_load(self):
+        self.features &= ~2
+        self.stub_shifted_movie()
+        def discover_seek(renderer,action,**data):
+            self.service(renderer,action,**data)
+            if action=="play_media": self.features |= 2
+        self.ha.service.side_effect=discover_seek
+        session=self.prepare()
+        self.controller.start(session,24,True)
+        self.assertEqual(self.controller.status(session)["state"],"playing")
+        self.assertTrue(self.controller.status(session)["seekable"])
+        self.assertTrue(self.url.endswith("a0-v720.m3u8"))
+        self.assertEqual(self.actions,["play_media","media_seek"])
+        self.assertEqual(self.position,24)
+        self.controller.stop(session)
+
+    def test_failed_initial_native_seek_falls_back_to_relay_resume(self):
+        self.stub_shifted_movie()
+        def fail_seek(renderer,action,**data):
+            if action=="media_seek":
+                self.actions.append(action)
+                raise ServiceError(409,"cast_action_unsupported")
+            self.service(renderer,action,**data)
+        self.ha.service.side_effect=fail_seek
+        session=self.prepare("onetube")
+        self.controller.start(session,24,True)
+        self.assertEqual(self.controller.status(session)["state"],"loading")
+        status=self.controller.status(session)
+        self.assertEqual(status["state"],"playing")
+        self.assertEqual(status["position"],25)
+        self.assertEqual(status["duration"],60)
+        self.assertFalse(status["seekable"])
+        self.assertEqual(self.actions,["play_media","media_seek","play_media"])
+        self.controller.stop(session)
+        self.assertEqual(self.actions[-1],"media_stop")
+
+    def test_shifted_resume_waits_for_new_exact_url_while_old_url_is_playing(self):
+        self.stub_shifted_movie()
+        def delay_shift(renderer,action,**data):
+            if action=="media_seek":
+                raise ServiceError(409,"cast_action_unsupported")
+            if action=="play_media" and "-start" in data["media_content_id"]:
+                return
+            self.service(renderer,action,**data)
+        self.ha.service.side_effect=delay_shift
+        session=self.prepare("onetube")
+        self.controller.start(session,24,True)
+        self.assertEqual(self.controller.status(session)["state"],"loading")
+        session.started_at-=3
+        self.assertNotEqual(self.url,session.url)
+        self.assertEqual(self.state,"playing")
+        self.assertEqual(self.controller.status(session)["state"],"loading")
+        self.assertFalse(session.loaded)
+        self.service(self.renderer,"play_media",media_content_id=session.url)
+        session.cast.cached_at=0
+        self.assertEqual(self.controller.status(session)["state"],"playing")
+        self.assertEqual(self.controller.status(session)["position"],25)
+        self.ha.service.side_effect=self.service
+        self.controller.stop(session)
+        self.assertEqual(self.actions[-1],"media_stop")
+
+    def test_disconnect_confirms_either_exact_shifted_url_during_uncertain_reload(self):
+        self.features &= ~2
+        self.stub_shifted_movie()
+        session=self.prepare()
+        self.controller.start(session,12,True)
+        session.cast.started_at-=9
+        self.assertEqual(self.controller.status(session)["state"],"loading")
+        old_url=session.url
+        self.assertEqual(self.controller.status(session)["position"],13)
+        # Successful recovery resumes from the latest absolute position.
+        self.controller.load(session,26,True)
+        self.assertNotEqual(session.url,old_url)
+        self.assertEqual(self.controller.status(session)["position"],27)
+        self.assertEqual(self.controller.status(session)["duration"],60)
+        still_playing=session.url
+        self.ha.service.side_effect=OSError("uncertain playback response")
+        with self.assertRaises(OSError): self.controller.load(session,32,True)
+        self.assertEqual(self.url,still_playing)
+        self.assertNotEqual(session.url,self.url)
+        self.ha.service.side_effect=self.service
+        self.controller.disconnect_device(OWNER,self.renderer.id)
+        self.assertEqual(self.state,"idle")
+        self.assertEqual(self.actions,["play_media","play_media","play_media","media_stop"])
+        self.source.release.assert_called_once()
+
+    def test_shifted_playlist_is_same_grant_with_validation(self):
+        base="http://10.54.8.15:58103/iptv/cast/access/session/secret/a0-v720.m3u8"
+        with patch("ha_dlna.requests.Session") as mock:
+            response=mock.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code=200
+            response.raw.read.return_value=b"#EXTM3U\n#EXTINF:2.0,\na0-v720-296.ts\n"
+            url,offset=shifted_movie_playlist(base,296.5)
+            self.assertEqual(offset,296)
+            self.assertEqual(url,base.removesuffix(".m3u8")+"-start296.m3u8")
+            response.raw.read.return_value=b"#EXTM3U\n#EXTINF:2.0,\na0-v720-0.ts\n"
+            with self.assertRaises(ServiceError): shifted_movie_playlist(base,296.5)
+        with self.assertRaises(ServiceError): shifted_movie_playlist(base.replace("/cast/access/","/access/"),296)
 
     def test_foreign_media_is_never_stopped(self):
         session=self.prepare()

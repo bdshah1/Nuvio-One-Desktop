@@ -77,6 +77,39 @@ def movie_playlist(master_url):
         raise fault("cast_source_unavailable") from None
 
 
+def shifted_movie_playlist(variant_url, position):
+    # Relay movie segments start on two-second boundaries. Load a playlist
+    # whose first segment covers the desired position, so a DLNA renderer
+    # with no native seek capability can still resume the movie.
+    if type(position) not in (int, float) or not math.isfinite(position) or not 0 <= position <= 86400:
+        raise fault("cast_source_unavailable")
+    offset = int(position // 2) * 2
+    if not offset:
+        return variant_url, 0
+    path = urlsplit(variant_url)
+    match = re.fullmatch(r"(a\d{1,2}-v\d{3,4})\.m3u8", path.path.rsplit("/", 1)[-1])
+    if not match or not path.path.startswith("/iptv/cast/access/") or path.query or path.fragment:
+        raise fault("cast_source_unavailable")
+    rendition = match.group(1)
+    url = variant_url.removesuffix(".m3u8") + f"-start{offset}.m3u8"
+    # Fail before issuing LOAD if the relay does not support this resource or
+    # the requested position exceeds the movie. The playlist can be large,
+    # but only its header and first segment are needed for this validation.
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            with client.get(url, timeout=(3, 8), allow_redirects=False, stream=True) as response:
+                if response.status_code != 200:
+                    raise fault("cast_source_unavailable")
+                lines = response.raw.read(1024).decode("utf-8").splitlines()
+        media_lines = [line for line in lines if line and not line.startswith("#")]
+        if not lines or lines[0] != "#EXTM3U" or not media_lines or media_lines[0] != f"{rendition}-{offset}.ts":
+            raise fault("cast_source_unavailable")
+    except (requests.RequestException, UnicodeError, OSError):
+        raise fault("cast_source_unavailable") from None
+    return url, offset
+
+
 @dataclass(frozen=True)
 class Renderer:
     id: str
@@ -246,6 +279,9 @@ class DlnaReceiver:
         self.pending_seek = None
         self.pending_pause = False
         self.seek_error = False
+        # None is the original movie timeline. A trimmed playlist reports
+        # relative time and cannot seek to the earlier, omitted part.
+        self.timeline_offset = None
 
     def refresh(self, fresh=False):
         now = time.monotonic()
@@ -327,16 +363,14 @@ class DlnaReceiver:
     @property
     def can_seek(self):
         state = self.refresh()
-        return bool(state and state.features & SEEK)
+        return bool(not self.timeline_offset and state and state.features & SEEK)
 
     def owns(self, url):
         state = self.refresh(True)
         return bool(state and state.url == url)
 
-    def stop_owned(self, url, alternate_url=None):
-        owned_urls = {url}
-        if alternate_url:
-            owned_urls.add(alternate_url)
+    def stop_owned(self, *urls):
+        owned_urls = {url for url in urls if url}
         state = self.required()
         if state.url and state.url not in owned_urls:
             return
@@ -425,8 +459,9 @@ class DlnaMedia:
                 reason = "FINISHED"
             else:
                 reason = "CANCELLED"
+        offset = (receiver.timeline_offset or 0) if own else 0
         return SimpleNamespace(content_id=state.url or None, player_state=player_state, idle_reason=reason,
-                               adjusted_current_time=state.position, duration=state.duration)
+                               adjusted_current_time=state.position + offset, duration=state.duration + offset if state.duration else 0)
 
     def play(self):
         self.receiver.action("media_play", PLAY)
@@ -435,4 +470,6 @@ class DlnaMedia:
         self.receiver.action("media_pause", PAUSE)
 
     def seek(self, value):
+        if not self.receiver.can_seek:
+            raise fault("cast_action_unsupported", 409)
         self.receiver.action("media_seek", SEEK, seek_position=value)
