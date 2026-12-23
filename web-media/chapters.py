@@ -3,7 +3,7 @@ import math
 
 
 def validated_chapters(chapters, duration_ms, live):
-    if live is not False or type(duration_ms) is not int or duration_ms <= 0 or not isinstance(chapters, list):
+    if live is not False or type(duration_ms) is not int or not 0 < duration_ms <= 30 * 86400 * 1000 or not isinstance(chapters, list):
         return []
     result = []
     previous = -1.0

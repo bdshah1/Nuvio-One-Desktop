@@ -1,5 +1,7 @@
 import hashlib
 from chapters import validated_chapters
+from storyboard import descriptor, checked_descriptor
+from media_service import jpeg_dimensions, webp_dimensions
 import http.client
 import io
 import json
@@ -147,6 +149,15 @@ class SecurityTests(unittest.TestCase):
                 fetch("https://r1.googlevideo.com/path", 1024)
             connection.assert_called_once_with("r1.googlevideo.com", timeout=12)
             connection.return_value.request.assert_called_once()
+
+    def test_sprite_redirect_is_never_followed(self):
+        with patch("media_service.PinnedHttps") as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            response.getheader.return_value = "https://127.0.0.1/private"
+            with self.assertRaises(ServiceError):
+                fetch(f"https://i.ytimg.com/sb/{VIDEO}/storyboard3_L2/M0.jpg?sqp=x", 1024, sprite=True, media_redirects=2)
+            connection.assert_called_once()
 
     def test_media_segment_redirects_preserve_range_and_revalidate_destination(self):
         first, second = MagicMock(), MagicMock()
@@ -1068,6 +1079,59 @@ class ChapterMetadataTest(unittest.TestCase):
             self.assertEqual(validated_chapters(raw, duration, live), [])
         self.assertEqual(len(validated_chapters([
             {"start_time": i, "title": str(i)} for i in range(200)], 200000, False)), 100)
+
+
+class StoryboardTests(unittest.TestCase):
+    def format(self):
+        return {"format_note": "storyboard", "width": 160, "height": 90, "rows": 5, "columns": 5,
+                "fps": .5, "fragments": [{"url": f"https://i.ytimg.com/sb/{VIDEO}/storyboard3_L2/M{i}.jpg?sqp=fixture&sigh=fixture"} for i in range(2)]}
+
+    def test_descriptor_requires_exact_contiguous_session_video_and_query(self):
+        fmt = self.format()
+        data = descriptor(VIDEO, 100000, False, [fmt])
+        self.assertIsNotNone(data)
+        self.assertEqual(checked_descriptor(data, VIDEO, 100000, False), data)
+        for bad in ("https://evil.invalid/sb/", "https://i.ytimg.com/sb/other/storyboard3_L2/M1.jpg?sqp=fixture&sigh=fixture",
+                    f"https://i.ytimg.com/sb/{VIDEO}/storyboard3_L2/M2.jpg?sqp=fixture&sigh=fixture",
+                    f"https://i.ytimg.com/sb/{VIDEO}/storyboard3_L2/M1.jpg?changed=1"):
+            fmt = self.format()
+            fmt["fragments"][1]["url"] = bad
+            self.assertIsNone(descriptor(VIDEO, 100000, False, [fmt]))
+        self.assertIsNone(descriptor(VIDEO, 100000, True, [self.format()]))
+
+    def test_jpeg_header_limits(self):
+        image = b"\xff\xd8\xff\xc0\x00\x0b\x08\x01\xc2\x03\x20\x01\x01\x11\x00\xff\xda\x00\x02\xff\xd9"
+        self.assertEqual(jpeg_dimensions(image), (800, 450))
+        self.assertIsNone(jpeg_dimensions(image[:-2]))
+        self.assertIsNone(jpeg_dimensions(b"x" * (2 * 1024 * 1024 + 1)))
+        webp = b"RIFF" + (22).to_bytes(4, "little") + b"WEBPVP8 " + (10).to_bytes(4, "little") + b"\x00\x00\x00\x9d\x01\x2a\x20\x03\xc2\x01"
+        self.assertEqual(webp_dimensions(webp), (800, 450))
+        self.assertIsNone(webp_dimensions(webp[:-1]))
+
+    def test_sprite_cookie_no_touch_expiry_and_receiver_denial(self):
+        now = [1000]
+        fmt = self.format()
+        data = descriptor(VIDEO, 100000, False, [fmt])
+        image = b"\xff\xd8\xff\xc0\x00\x0b\x08\x01\xc2\x03\x20\x01\x01\x11\x00\xff\xda\x00\x02\xff\xd9"
+        def image_fetch(url, limit, **kwargs):
+            if kwargs.get("sprite"):
+                self.assertEqual(limit, 2 * 1024 * 1024)
+                return Upstream(200, "image/jpeg", image)
+            return fetcher(url, limit, **kwargs)
+        service = MediaService(lambda video, timeout: {"masters": [MASTER_URL], "durationMs": 100000,
+            "isLive": False, "storyboard": data}, image_fetch, lambda: now[0])
+        payload, session = service.open(VIDEO, OWNER)
+        self.assertNotIn("query", payload["storyboard"])
+        now[0] += 100
+        self.assertEqual(service.sprite(session.key, "0", session.cookie).body, image)
+        self.assertEqual(session.last_used, 1000)
+        for index, cookie in [("2", session.cookie), ("0", "f" * 64)]:
+            with self.assertRaises(ServiceError): service.sprite(session.key, index, cookie)
+        grant = service.receiver_grant(session.key, VIDEO, OWNER)["url"]
+        key, secret, _ = grant.removeprefix(PREFIX + "/receiver/").split("/", 2)
+        with self.assertRaises(ServiceError): service.receiver_media(key, secret, "sprite/0.jpg", None)
+        now[0] += 301
+        with self.assertRaises(ServiceError): service.sprite(key, "0", session.cookie)
 
 
 if __name__ == "__main__":

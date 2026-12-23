@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 import uuid
 import zlib
 from chapters import validated_chapters
+from storyboard import checked_descriptor
 
 
 PREFIX = "/onetube/web/media"
@@ -40,6 +41,7 @@ SESSION_PATH = re.compile(
 COMPACT_SEGMENT_PATH = re.compile(
     PREFIX + r"/session/([a-f0-9]{32})/segment/([a-f0-9]{32})/(\d{1,5})-([a-f0-9]{24})\.([a-z0-9]{1,5})"
 )
+SPRITE_PATH = re.compile(PREFIX + r"/session/([a-f0-9]{32})/sprite/(0|[1-9][0-9]{0,3})\.jpg")
 RECEIVER_PATH = re.compile(PREFIX + r"/receiver/([a-f0-9]{32})/([a-f0-9]{64})/(.+)")
 BYTE_RANGE = re.compile(r"bytes=(\d{1,18})?-(\d{1,18})?")
 CONTENT_RANGE = re.compile(r"bytes (\d{1,19})-(\d{1,19})/(\d{1,19}|\*)")
@@ -112,7 +114,7 @@ def media_cookie(headers):
     return None
 
 
-def checked_url(url, sponsor=False):
+def checked_url(url, sponsor=False, sprite=False):
     if (
         not isinstance(url, str) or not VISIBLE_ASCII_URL.fullmatch(url)
         or "\\" in url
@@ -121,7 +123,7 @@ def checked_url(url, sponsor=False):
     try:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
-        valid_host = host == "sponsor.ajay.app" if sponsor else (
+        valid_host = host == "i.ytimg.com" if sprite else host == "sponsor.ajay.app" if sponsor else (
             host == "googlevideo.com" or host.endswith(".googlevideo.com")
         )
         if (
@@ -130,6 +132,7 @@ def checked_url(url, sponsor=False):
             or parsed.username is not None or parsed.password is not None or parsed.fragment
             or parsed.netloc.lower() not in (host, host + ":443")
             or not parsed.path.startswith("/")
+            or (sprite and not re.fullmatch(r"/sb/[A-Za-z0-9_-]{11}/storyboard[0-9]+_L[0-9]+/M(?:0|[1-9][0-9]{0,3})\.jpg", parsed.path))
         ):
             raise ValueError()
     except ValueError:
@@ -281,6 +284,55 @@ class Upstream:
     history_delivery: bool = False
 
 
+def jpeg_dimensions(data):
+    """Read bounded baseline/progressive JPEG dimensions before browser decoding."""
+    if not isinstance(data, bytes) or len(data) > 2 * 1024 * 1024 or len(data) < 12 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        return None
+    pos, dimensions = 2, None
+    while pos + 4 <= len(data):
+        if data[pos] != 0xff:
+            return None
+        while pos < len(data) and data[pos] == 0xff:
+            pos += 1
+        if pos >= len(data):
+            return None
+        marker = data[pos]
+        pos += 1
+        if marker == 0xda:
+            return dimensions
+        if marker in (0xd8, 0xd9, 0x00) or pos + 2 > len(data):
+            return None
+        length = int.from_bytes(data[pos:pos + 2], "big")
+        if length < 2 or pos + length > len(data):
+            return None
+        if marker in (0xc0, 0xc2):
+            if dimensions is not None or length < 8 or data[pos + 2] != 8:
+                return None
+            height = int.from_bytes(data[pos + 3:pos + 5], "big")
+            width = int.from_bytes(data[pos + 5:pos + 7], "big")
+            if not width or not height or width * height > 16_000_000:
+                return None
+            dimensions = width, height
+        elif 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc):
+            return None
+        pos += length
+    return None
+
+
+def webp_dimensions(data):
+    # Only a single, non-animated lossy VP8 image is admitted.
+    if (not isinstance(data, bytes) or len(data) < 30 or len(data) > 2 * 1024 * 1024 or
+            data[:4] != b"RIFF" or data[8:16] != b"WEBPVP8 " or
+            int.from_bytes(data[4:8], "little") + 8 != len(data)):
+        return None
+    size = int.from_bytes(data[16:20], "little")
+    if 20 + size + (size & 1) != len(data) or size < 10 or data[20] & 1 or data[23:26] != b"\x9d\x01\x2a":
+        return None
+    width = int.from_bytes(data[26:28], "little") & 0x3fff
+    height = int.from_bytes(data[28:30], "little") & 0x3fff
+    return (width, height) if width and height and width * height <= 16_000_000 else None
+
+
 def validate_range(value):
     if value is None:
         return None
@@ -319,9 +371,9 @@ def validate_content_range(value, size, requested=None):
     return value
 
 
-def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None, media_redirects=0):
+def fetch(url, limit, *, byte_range=None, sponsor=False, sprite=False, deadline=None, media_redirects=0):
     """Bounded pinned HTTPS fetch. Only media segments may follow CDN redirects."""
-    parsed = checked_url(url, sponsor)
+    parsed = checked_url(url, sponsor, sprite)
     deadline = min(time.monotonic() + 25, deadline if deadline is not None else math.inf)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -338,7 +390,7 @@ def fetch(url, limit, *, byte_range=None, sponsor=False, deadline=None, media_re
         target = parsed.path + ("?" + parsed.query if parsed.query else "")
         conn.request("GET", target, headers=headers)
         with conn.getresponse() as response:
-            if not sponsor and media_redirects > 0 and response.status in (301, 302, 303, 307, 308):
+            if not sponsor and not sprite and media_redirects > 0 and response.status in (301, 302, 303, 307, 308):
                 locations = response.headers.get_all("Location", [])
                 if len(locations) != 1 or not VISIBLE_ASCII_URL.fullmatch(locations[0]) or "\\" in locations[0]:
                     raise upstream_error("unapproved_destination")
@@ -595,6 +647,7 @@ class Session:
         self.receiver_idle = 0
         self.receiver_master = b""
         self.detached = False
+        self.storyboard = None
         self.handle_key = secrets.token_bytes(32)
         self.video_id = video_id
         self.owner = owner
@@ -1043,6 +1096,7 @@ class MediaService:
         self.resolvers = threading.BoundedSemaphore(2)
         self.segment_requests = threading.BoundedSemaphore(4)
         self.playlist_requests = threading.BoundedSemaphore(2)
+        self.sprite_requests = threading.BoundedSemaphore(2)
 
     def prune(self, now):
         for key, session in list(self.sessions.items()):
@@ -1108,6 +1162,10 @@ class MediaService:
             chapters = validated_chapters(info.get("chapters"), session.duration_ms, session.is_live)
             if chapters:
                 response["chapters"] = chapters
+            sprite = checked_descriptor(info.get("storyboard"), video_id, session.duration_ms, session.is_live)
+            if sprite:
+                session.storyboard = sprite
+                response["storyboard"] = {k: sprite[k] for k in ("width", "height", "rows", "columns", "fps", "frames", "sheets")}
             channel_id = info.get("channelId")
             if isinstance(channel_id, str) and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
                 response["channelId"] = channel_id
@@ -1149,6 +1207,34 @@ class MediaService:
                 raise ServiceError(403, "media_access_denied")
             session.last_used = now
             return session
+
+    def sprite(self, key, index_text, cookie):
+        with self.lock:
+            now = self.clock()
+            self.prune(now)
+            session = self.sessions.get(key)
+            if not session or session.detached or not cookie or not secrets.compare_digest(session.cookie, cookie):
+                raise ServiceError(403, "media_access_denied")
+            data = session.storyboard
+            index = int(index_text)
+            if not data or str(index) != index_text or index >= data["sheets"]:
+                raise ServiceError(404, "not_found")
+            url = f"https://i.ytimg.com/sb/{session.video_id}/{data['level']}/M{index}.jpg?{data['query']}"
+        if not self.sprite_requests.acquire(blocking=False):
+            raise ServiceError(429, "sprite_busy")
+        try:
+            response = self.fetcher(url, 2 * 1024 * 1024, sprite=True)
+            dimensions = jpeg_dimensions(response.body) if response.content_type == "image/jpeg" else webp_dimensions(response.body) if response.content_type == "image/webp" else None
+            if response.status != 200 or dimensions != (data["width"] * data["columns"], data["height"] * data["rows"]):
+                raise upstream_error("invalid_sprite")
+            with self.lock:
+                now = self.clock()
+                self.prune(now)
+                if self.sessions.get(key) is not session or session.detached or not secrets.compare_digest(session.cookie, cookie):
+                    raise ServiceError(410, "session_expired")
+            return response
+        finally:
+            self.sprite_requests.release()
 
     def receiver_grant(self, key, video_id, owner, relay=False):
         with self.lock:
@@ -1545,6 +1631,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.service.record_media_delivery(receiver.group(1))
             return
         cookie = media_cookie(self.headers.get_all("Cookie", []))
+        sprite = SPRITE_PATH.fullmatch(self.path)
+        if sprite is not None:
+            self.reply(self.server.service.sprite(*sprite.groups(), cookie))
+            return
         compact = COMPACT_SEGMENT_PATH.fullmatch(self.path)
         if compact is not None:
             response = self.server.service.compact_segment(*compact.groups(), cookie, self.headers.get("Range"))

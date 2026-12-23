@@ -11,6 +11,7 @@ import sys
 os.environ["YTDLP_NO_PLUGINS"] = "1"
 import yt_dlp
 from chapters import validated_chapters
+from storyboard import descriptor
 
 
 class QuietLogger:
@@ -69,12 +70,23 @@ def main(video_id):
         elif info.get("live_status") in ("is_live", "was_live", "not_live", "post_live"):
             result["isLive"] = info.get("live_status") == "is_live"
         duration = info.get("duration")
-        if isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0:
+        if type(duration) in (float, int) and math.isfinite(duration) and 0 < duration <= 30 * 86400:
             result["durationMs"] = int(duration * 1000)
         chapters = validated_chapters(info.get("chapters"), result.get("durationMs"), result.get("isLive"))
         if chapters:
             result["chapters"] = chapters
-        print(json.dumps(result, separators=(",", ":")))
+        sprite = descriptor(video_id, result.get("durationMs"), result.get("isLive"), info.get("formats"))
+        if sprite:
+            result["storyboard"] = sprite
+        encoded = json.dumps(result, separators=(",", ":"))
+        for optional in ("storyboard", "chapters"):
+            if len(encoded.encode("utf-8")) <= 40000:
+                break
+            result.pop(optional, None)
+            encoded = json.dumps(result, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 40000:
+            return 1
+        print(encoded)
         return 0
     except Exception:
         # Extractor exceptions may contain signed URLs and must stay in this process.
