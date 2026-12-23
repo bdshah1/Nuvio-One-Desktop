@@ -5,12 +5,12 @@ import time
 import unittest
 import uuid
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cast_service import Controller, Source, serve
 from media_service import MIME_HLS, ServiceError
 from test_cast_service import DEVICE, MARKER, FakeDevices
-from voice_service import Preset, Voice, START_PATH, ALIASES_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
+from voice_service import Authority, Preset, Voice, START_PATH, ALIASES_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
 
 
 ACCOUNT = str(uuid.uuid4())
@@ -118,6 +118,40 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(descriptor["sharedRows"],tuple(entries))
         self.assertTrue(self.source.call_args.kwargs["voice"])
         self.authority.mark_verified.assert_called_once_with(TOKEN,"Family Mix",PRESET.id)
+
+    def test_playlist_voice_verification_outage_keeps_owned_playback(self):
+        playlist = str(uuid.uuid4())
+        entries = ({"id":str(uuid.uuid4()),"listId":playlist,"track":{"provider":"youtube","id":"fixture1234","title":"Fixture"}},)
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET,video=None,playlist_id=playlist,entries=entries)
+        self.authority.mark_verified.side_effect = ServiceError(503,"voice_authority_unavailable")
+        job = self.voice.submit(AUTH,{**self.body(),"alias":"Fixture mix"})
+        self.assertEqual(self.terminal(job)["state"],"playing")
+        self.assertEqual(len(self.controller.active(PRESET.owner)),1)
+        self.release.assert_not_called()
+        self.authority.mark_verified.assert_called_once_with(TOKEN,"Fixture mix",PRESET.id)
+
+    def test_playlist_voice_verification_denial_stops_owned_playback(self):
+        playlist = str(uuid.uuid4())
+        entries = ({"id":str(uuid.uuid4()),"listId":playlist,"track":{"provider":"youtube","id":"fixture1234","title":"Fixture"}},)
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET,video=None,playlist_id=playlist,entries=entries)
+        self.authority.mark_verified.side_effect = ServiceError(403,"voice_unauthorized")
+        job = self.voice.submit(AUTH,{**self.body(),"alias":"Fixture mix"})
+        self.assertEqual(self.terminal(job)["error"],"voice_unauthorized")
+        deadline=time.monotonic()+3
+        while (self.controller.active(PRESET.owner) or not self.release.called) and time.monotonic()<deadline:
+            time.sleep(.025)
+        self.assertEqual(self.controller.active(PRESET.owner),[])
+        self.release.assert_called_once()
+
+    def test_false_verification_result_is_authority_denial(self):
+        authority=Authority("fixture-key")
+        authority.call=Mock(return_value=False)
+        with patch.dict("os.environ",{"MUSIC_PLAYLIST_WORKER_TOKEN_FILE":"fixture"}), patch("voice_service.Path.read_text",return_value="a"*64):
+            with self.assertRaises(ServiceError) as raised:
+                authority.mark_verified(TOKEN,"Fixture mix",PRESET.id)
+        self.assertEqual(raised.exception.status,403)
 
     def test_voice_personal_playlist_passes_complete_online_queue(self):
         playlist = str(uuid.uuid4())

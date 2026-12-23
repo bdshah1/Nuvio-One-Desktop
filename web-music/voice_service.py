@@ -465,7 +465,20 @@ class Voice:
                     if not receiver or receiver.player_state != "PLAYING" or not self.controller.owns_media(session, receiver.content_id):
                         raise fail(409, "voice_cancelled")
                     if job.alias is not None:
-                        self.authority.mark_verified(token,job.alias,preset.id)
+                        try:
+                            self.authority.mark_verified(token,job.alias,preset.id)
+                        except media.ServiceError as error:
+                            # The recheck above already authorized this exact
+                            # grant and the receiver confirmed owned playback.
+                            # A temporary failure to record verification should
+                            # leave the alias eligible for a later verification.
+                            # An explicit denial/revocation still stops playback.
+                            if error.status != 503:
+                                raise
+                            timings["verificationDeferred"] = True
+                        receiver = session.cast.media_controller.status if session.cast else None
+                        if not receiver or receiver.player_state != "PLAYING" or not self.controller.owns_media(session, receiver.content_id):
+                            raise fail(409, "voice_cancelled")
                     succeeded = True
                     timings["castMs"] = round((time.monotonic() - cast_started) * 1000)
                     timings["totalMs"] = round((time.monotonic() - started) * 1000)
