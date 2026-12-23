@@ -23,6 +23,7 @@ import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 import uuid
 import zlib
+from chapters import validated_chapters
 
 
 PREFIX = "/onetube/web/media"
@@ -1101,6 +1102,9 @@ class MediaService:
             response = {"url": session.root_url, "expiresAt": int(session.expires_at * 1000)}
             if session.duration_ms is not None:
                 response["durationMs"] = session.duration_ms
+            chapters = validated_chapters(info.get("chapters"), session.duration_ms, session.is_live)
+            if chapters:
+                response["chapters"] = chapters
             channel_id = info.get("channelId")
             if isinstance(channel_id, str) and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
                 response["channelId"] = channel_id

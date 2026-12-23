@@ -10,6 +10,7 @@ import sys
 # subprocess is invoked directly, outside the service's sanitized environment.
 os.environ["YTDLP_NO_PLUGINS"] = "1"
 import yt_dlp
+from chapters import validated_chapters
 
 
 class QuietLogger:
@@ -70,6 +71,9 @@ def main(video_id):
         duration = info.get("duration")
         if isinstance(duration, (float, int)) and math.isfinite(duration) and duration > 0:
             result["durationMs"] = int(duration * 1000)
+        chapters = validated_chapters(info.get("chapters"), result.get("durationMs"), result.get("isLive"))
+        if chapters:
+            result["chapters"] = chapters
         print(json.dumps(result, separators=(",", ":")))
         return 0
     except Exception:

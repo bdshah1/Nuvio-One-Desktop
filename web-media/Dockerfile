@@ -17,11 +17,11 @@ RUN test -s /etc/ssl/certs/ca-certificates.crt \
     && python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt
 
 FROM base AS tested
-COPY resolve.py media_service.py test_media_service.py ./
+COPY chapters.py resolve.py media_service.py test_media_service.py ./
 RUN python -m unittest -q
 
 FROM base AS runtime
-COPY --from=tested /app/resolve.py /app/media_service.py ./
+COPY --from=tested /app/chapters.py /app/resolve.py /app/media_service.py ./
 
 USER 65532:65532
 EXPOSE 8101

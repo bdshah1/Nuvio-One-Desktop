@@ -1,4 +1,5 @@
 import hashlib
+from chapters import validated_chapters
 import http.client
 import io
 import json
@@ -993,5 +994,19 @@ class ResponseWriteTests(unittest.TestCase):
         self.assertEqual(handler.connection.settimeout.call_args.args, (12,))
 
 
+class ChapterMetadataTest(unittest.TestCase):
+    def test_bounded_valid_chapters_and_missing_metadata(self):
+        raw = [{"start_time": 0, "title": " Intro "}, {"start_time": 50, "title": "Next"},
+               {"start_time": 50, "title": "Duplicate"}, {"start_time": float("nan"), "title": "Bad"},
+               {"start_time": 100, "title": "At end"}, {"start_time": 70, "title": "x" * 201}]
+        self.assertEqual(validated_chapters(raw, 100000, False), [
+            {"start_time": 0, "title": "Intro"}, {"start_time": 50, "title": "Next"}])
+        for duration, live in [(None, False), (100000, True), (100000, None)]:
+            self.assertEqual(validated_chapters(raw, duration, live), [])
+        self.assertEqual(len(validated_chapters([
+            {"start_time": i, "title": str(i)} for i in range(200)], 200000, False)), 100)
+
+
 if __name__ == "__main__":
     unittest.main()
+
