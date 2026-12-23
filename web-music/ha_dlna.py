@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
 
 import requests
 import media_service as media
@@ -39,6 +39,42 @@ def timestamp(value):
         return datetime.fromisoformat(value).timestamp()
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def select_movie_playlist(master_url, manifest):
+    lines = [line.strip() for line in manifest.splitlines() if line.strip()]
+    if not lines or lines[0] != "#EXTM3U":
+        raise fault("cast_source_unavailable")
+    variants = [lines[index+1] for index,line in enumerate(lines[:-1]) if line.startswith("#EXT-X-STREAM-INF:")]
+    if not variants and any(line.startswith("#EXTINF:") for line in lines):
+        return master_url
+    if len(variants) != 1:
+        raise fault("cast_source_unavailable")
+    candidate = urljoin(master_url, variants[0])
+    base, selected = urlsplit(master_url), urlsplit(candidate)
+    prefix = base.path.rsplit("/",1)[0]+"/"
+    if (selected.scheme != base.scheme or selected.netloc != base.netloc or selected.query or selected.fragment
+            or not selected.path.startswith(prefix)
+            or not re.fullmatch(r"a\d{1,2}-v\d{3,4}\.m3u8",selected.path.removeprefix(prefix))):
+        raise fault("cast_source_unavailable")
+    return candidate
+
+
+def movie_playlist(master_url):
+    # The Cast relay advertises one muxed rendition. Send its media playlist
+    # directly for DLNA renderers that reject an HLS master at transport load.
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            with client.get(master_url, timeout=(3, 8), allow_redirects=False, stream=True) as response:
+                if response.status_code != 200:
+                    raise fault("cast_source_unavailable")
+                body = response.raw.read(65537)
+                if len(body) > 65536:
+                    raise fault("cast_source_unavailable")
+        return select_movie_playlist(master_url,body.decode("utf-8"))
+    except (requests.RequestException, UnicodeError, OSError):
+        raise fault("cast_source_unavailable") from None
 
 
 @dataclass(frozen=True)
@@ -126,6 +162,7 @@ class HomeAssistant:
                                        json=payload, headers={"Authorization": "Bearer " + self.token},
                                        timeout=(2, 8 if payload is not None else 3), allow_redirects=False)
                 if reply.status_code != 200:
+                    print(json.dumps({"haDlna":"request_failed","method":"POST" if payload is not None else "GET","status":reply.status_code}),flush=True)
                     raise fault("cast_receiver_unavailable")
                 return reply.json()
         except (requests.RequestException, ValueError):

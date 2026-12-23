@@ -16,7 +16,7 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,factory
 from media_service import MIME_HLS, ServiceError, Upstream
-from ha_dlna import DlnaReceiver, Renderer, State, HomeAssistant
+from ha_dlna import DlnaReceiver, Renderer, State, select_movie_playlist
 from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -1055,6 +1055,9 @@ class AudioTests(unittest.TestCase):
 
 class HaDlnaTests(unittest.TestCase):
     def setUp(self):
+        playlist = patch("cast_service.movie_playlist", side_effect=lambda url: url)
+        playlist.start()
+        self.addCleanup(playlist.stop)
         self.renderer = Renderer("00000000-0000-4000-8000-000000000010", "media_player.test_dlna",
                                  "Fixture DLNA", DEVICE, "media_player.test_cast")
         self.url = ""
@@ -1142,6 +1145,13 @@ class HaDlnaTests(unittest.TestCase):
             self.controller.start(session,0,True)
         self.assertEqual(error.exception.code,"cast_receiver_busy")
         self.assertFalse(self.actions)
+
+    def test_dlna_uses_single_media_variant_in_same_relay_grant(self):
+        base = "http://10.54.8.15:58103/iptv/cast/access/session/secret/a0.m3u8"
+        manifest = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\na0-v720.m3u8\n"
+        self.assertEqual(select_movie_playlist(base,manifest),base.rsplit('/',1)[0]+"/a0-v720.m3u8")
+        with self.assertRaises(ServiceError):
+            select_movie_playlist(base,manifest.replace("a0-v720.m3u8","https://foreign/a0-v720.m3u8"))
 
 
 if __name__ == "__main__":

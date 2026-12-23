@@ -14,7 +14,7 @@ from pathlib import Path
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 from voice_service import Authority, Voice, JOB_PATH, START_PATH, VOICE_PREFIX
-from ha_dlna import HomeAssistant
+from ha_dlna import HomeAssistant, movie_playlist
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -661,6 +661,8 @@ class Controller:
                 raise
             try:
                 session.last_position = position
+                if session.dlna and session.relay_movie:
+                    session.url = movie_playlist(session.url)
                 self.load(session, position, autoplay)
                 self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
