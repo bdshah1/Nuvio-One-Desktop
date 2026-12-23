@@ -111,8 +111,14 @@ class VoiceTests(unittest.TestCase):
                   {"video":"next1234567", "title":"Next", "artist":"Other", "duration":120}]
         self.controller.radio_tracks = Mock(return_value=tracks)
         self.source.return_value.next_music = Mock()
+        receiver = self.devices.receiver
+        receiver.is_idle = False
+        receiver.status.app_id = "FOREIGN_APP"
+        self.devices.media.status.player_state = "PAUSED"
         job = self.voice.submit(AUTH, self.body())
         self.assertEqual(self.terminal(job)["state"], "playing")
+        self.assertEqual(receiver.socket_client.receiver_controller.send_message.call_args.args[0],
+                         {"type": "STOP", "sessionId": "fixture-app"})
         self.controller.radio_tracks.assert_called_once_with(list(seeds), [])
         descriptor = self.source.call_args.args[1]
         self.assertEqual(descriptor["video"], tracks[0]["video"])
@@ -122,6 +128,21 @@ class VoiceTests(unittest.TestCase):
         self.assertIsNotNone(session.radio)
         self.assertEqual(session.radio.tracks, tracks)
         self.assertTrue(session.voice_owned)
+
+    def test_radio_preset_requires_confirmed_takeover(self):
+        self.authority.side_effect = None
+        self.authority.return_value = replace(PRESET, radio_seeds=(PRESET.video,))
+        self.controller.radio_tracks = Mock(return_value=[
+            {"video": "first123456", "title": "First", "artist": "Artist", "duration": 100}])
+        self.source.return_value.next_music = Mock()
+        receiver = self.devices.receiver
+        receiver.is_idle = False
+        receiver.status.app_id = "FOREIGN_APP"
+        receiver.socket_client.receiver_controller.send_message.side_effect = (
+            lambda message, callback_function: callback_function(True, self.devices.receiver_status()))
+        job = self.voice.submit(AUTH, self.body())
+        self.assertEqual(self.terminal(job)["error"], "cast_takeover_failed")
+        self.devices.media.play_media.assert_not_called()
 
     def test_radio_grant_rejects_malformed_seeds_or_retained_source(self):
         row = {"grant_id":PRESET.id,"account_id":ACCOUNT,"profile_uuid":PROFILE,"profile_index":1,

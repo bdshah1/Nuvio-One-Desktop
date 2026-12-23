@@ -23,7 +23,7 @@ DEDUPE_SECONDS = 10
 MAX_JOBS = 64
 MAX_REQUESTS = 256
 ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_load_failed",
-                    "cast_source_unavailable", "cast_stop_failed", "resolver_busy", "resolver_timeout",
+                    "cast_source_unavailable", "cast_stop_failed", "cast_takeover_failed", "resolver_busy", "resolver_timeout",
                     "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
                     "no_browser_hls", "media_unavailable", "retained_music_expired", "profile_unverified",
                     "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed",
@@ -280,6 +280,11 @@ class Voice:
                                              "current": first, "recentIds": [track["video"] for track in station_tracks[:index]]})
                 data = {"device": preset.device, "title": title, "source": descriptor}
                 try:
+                    if preset.radio_seeds:
+                        # Activating a station explicitly authorizes replacement on
+                        # the receiver bound to this grant, including paused apps.
+                        self.recheck(token, preset)
+                        data["takeover"] = True
                     prepared = self.controller.prepare(preset.owner, data, {}, source_for=prepare_source)
                     break
                 except media.ServiceError as error:
