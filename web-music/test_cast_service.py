@@ -16,6 +16,8 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,factory
 from media_service import MIME_HLS, ServiceError, Upstream
+from ha_dlna import DlnaReceiver, Renderer, State, HomeAssistant
+from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
 OWNER = ("account", "profile")
@@ -82,6 +84,21 @@ class PersistentCastTests(unittest.TestCase):
         cast.socket_client.is_connected = True
         cast.socket_client.receiver_controller.update_status.side_effect = lambda **kwargs: kwargs["callback_function"](True, {"type":"RECEIVER_STATUS", "status":{}})
         return cast
+
+    def test_discovery_loss_retains_connected_group_only(self):
+        self.device.known = Devices.known.__get__(self.device, Devices)
+        self.device.hosts = {"10.54.8.12", "10.54.8.10"}
+        self.device.allowed = {DEVICE}
+        old = SimpleNamespace(uuid=DEVICE, host="10.54.8.12", port=32100, cast_type="group", friendly_name="Group")
+        fresh = SimpleNamespace(uuid=DEVICE, host="10.54.8.10", port=32101, cast_type="group", friendly_name="Group")
+        self.device.connections[DEVICE] = (old, self.cast)
+        self.device.browser.devices = {}
+        self.assertEqual(self.device.known(), {DEVICE:old})
+        self.device.browser.devices = {DEVICE:fresh}
+        self.assertEqual(self.device.known(), {DEVICE:fresh})
+        self.device.browser.devices = {}
+        self.cast.socket_client.is_connected = False
+        self.assertEqual(self.device.known(), {})
 
     def test_reuses_one_connection_with_fresh_status_between_sessions(self):
         first = self.device.connect(DEVICE, "session-a")
@@ -1034,6 +1051,97 @@ class AudioTests(unittest.TestCase):
                 partial = transport.response(f"audio-{index}.ts", "bytes=0-187", "/cast/")
                 self.assertEqual(partial.status, 206)
                 self.assertEqual(partial.body, body[:188])
+
+
+class HaDlnaTests(unittest.TestCase):
+    def setUp(self):
+        self.renderer = Renderer("00000000-0000-4000-8000-000000000010", "media_player.test_dlna",
+                                 "Fixture DLNA", DEVICE, "media_player.test_cast")
+        self.url = ""
+        self.state = "idle"
+        self.position = 0
+        self.duration = 0
+        self.actions = []
+        self.peer_state = "off"
+        self.ha = Mock()
+        self.ha.renderers = {self.renderer.id:self.renderer}
+        self.ha.physical_id.side_effect = lambda device: DEVICE if device == self.renderer.id else device
+        self.ha.list.return_value = [{"id":self.renderer.id,"name":self.renderer.name,"kind":"dlna","castId":DEVICE}]
+        self.ha.state.side_effect = self.read_state
+        self.ha.service.side_effect = self.service
+        self.ha.connect.side_effect = self.connect
+        self.source = Source(MIME_HLS, external="/iptv/cast/access/example/master.m3u8", release=Mock())
+        self.controller = Controller("http://10.54.8.15:58103", FakeDevices(), lambda *_: OWNER,
+                                     lambda *_: self.source, dlna=self.ha)
+        self.addCleanup(self.controller.close)
+
+    def read_state(self, entity):
+        peer = entity == self.renderer.peer
+        return State.read({"state":self.peer_state if peer else self.state,"attributes":{
+            "media_content_id":"" if peer else self.url,"media_duration":self.duration,
+            "media_position":self.position,"media_position_updated_at":datetime.now(timezone.utc).isoformat(),
+            "supported_features":1|2|4|8|4096|16384,"volume_level":.25,"is_volume_muted":False}})
+
+    def service(self, renderer, action, **data):
+        self.assertEqual(renderer, self.renderer)
+        self.actions.append(action)
+        if action == "play_media":
+            self.url=data["media_content_id"]
+            self.state="playing"
+            self.duration=60
+            self.position=1
+        elif action == "media_stop":
+            self.state="idle"
+        elif action == "media_pause":
+            self.state="paused"
+        elif action == "media_seek":
+            self.position=data["seek_position"]
+
+    def connect(self, device):
+        self.assertEqual(device,self.renderer.id)
+        receiver=DlnaReceiver(self.ha,self.renderer)
+        receiver.check_available()
+        return receiver
+
+    def prepare(self, kind="relay-vod"):
+        result=self.controller.prepare(OWNER,{"device":self.renderer.id,"title":"Test","source":{"kind":kind}}, {})
+        return self.controller.owned(result["id"],OWNER)
+
+    def test_dedicated_dlna_video_uses_same_source_lifecycle_and_disconnect(self):
+        session=self.prepare()
+        self.controller.start(session,0,True)
+        status=self.controller.status(session)
+        self.assertEqual(status["state"],"playing")
+        self.assertTrue(status["seekable"])
+        self.controller.command(session,"seek",20)
+        self.assertEqual(self.position,20)
+        self.controller.stop(session)
+        self.assertEqual(self.state,"idle")
+        self.source.release.assert_called_once()
+
+    def test_foreign_media_is_never_stopped(self):
+        session=self.prepare()
+        self.controller.start(session,0,True)
+        self.url="http://foreign/media.mp4"
+        self.controller.stop(session)
+        self.assertNotIn("media_stop",self.actions)
+
+    def test_physical_cast_alias_and_unsupported_music_are_rejected(self):
+        self.prepare()
+        with self.assertRaises(ServiceError) as error:
+            self.controller.prepare(OWNER,{"device":DEVICE,"title":"Other","source":{"kind":"relay-vod"}},{})
+        self.assertEqual(error.exception.code,"cast_receiver_busy")
+        with self.assertRaises(ServiceError) as error:
+            self.prepare("music")
+        self.assertEqual(error.exception.code,"cast_dlna_video_only")
+
+    def test_peer_already_playing_is_protected(self):
+        self.peer_state="playing"
+        session=self.prepare()
+        with self.assertRaises(ServiceError) as error:
+            self.controller.start(session,0,True)
+        self.assertEqual(error.exception.code,"cast_receiver_busy")
+        self.assertFalse(self.actions)
 
 
 if __name__ == "__main__":

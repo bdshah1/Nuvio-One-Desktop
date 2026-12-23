@@ -1,4 +1,4 @@
-"""Nuvio's private LAN Cast controller. No Home Assistant or browser Cast SDK."""
+"""Nuvio private LAN receiver controller (Google Cast and optional HA DLNA)."""
 from dataclasses import dataclass, field
 import ipaddress
 import json
@@ -14,6 +14,7 @@ from pathlib import Path
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 from voice_service import Authority, Voice, JOB_PATH, START_PATH, VOICE_PREFIX
+from ha_dlna import HomeAssistant
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -84,8 +85,16 @@ class Devices:
 
     def known(self):
         # Never return a device address or accept one from the browser.
-        return {str(info.uuid): info for info in list(self.browser.devices.values())
-                if info.host in self.hosts and (self.allowed is None or str(info.uuid) in self.allowed)}
+        def authorized(info):
+            return info.host in self.hosts and (self.allowed is None or str(info.uuid) in self.allowed)
+        known = {str(info.uuid): info for info in list(self.browser.devices.values()) if authorized(info)}
+        # An established Cast connection remains usable when a unicast discovery
+        # round temporarily loses its host, including a group's coordinator.
+        # Prefer a fresh coordinator whenever discovery supplies one.
+        for device, (info, cast) in list(self.connections.items()):
+            if device not in known and authorized(info) and self.running(cast) and cast.socket_client.is_connected:
+                known[device] = info
+        return known
 
     def list(self):
         return [{"id": key, "name": info.friendly_name, "kind": info.cast_type or "cast"}
@@ -357,6 +366,7 @@ class Session:
     disconnect_pending: bool = False
     disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
+    dlna: bool = False
     voice_owned: bool = False
     voice_paused_at: float = 0
     radio: Radio | None = None
@@ -383,12 +393,13 @@ class Session:
 
 
 class Controller:
-    def __init__(self, base, devices, owner_verifier, source_for, radio_tracks=None):
+    def __init__(self, base, devices, owner_verifier, source_for, radio_tracks=None, dlna=None):
         parsed = urlsplit(base)
         if parsed.scheme != "http" or not private_host(parsed.hostname) or not parsed.port or parsed.path or parsed.query or parsed.fragment or parsed.username:
             raise ValueError("Cast media base must be a private LAN IP and port")
         self.base, self.devices, self.verify, self.source_for = base, devices, owner_verifier, source_for
         self.radio_tracks = radio_tracks
+        self.dlna = dlna
         self.sessions = {}
         self.reservations = {}
         self.lock = threading.RLock()
@@ -412,10 +423,19 @@ class Controller:
                 session.last_client_events[event] = now
                 self.record(session, event, origin="sender")
 
+    def device_list(self):
+        return self.devices.list() + (self.dlna.list() if self.dlna else [])
+
+    def physical_id(self, device):
+        return self.dlna.physical_id(device) if self.dlna else device
+
     def active(self, owner):
         with self.lock:
             sessions = [session for session in self.sessions.values() if session.owner == owner and not session.expired()]
-        devices = {item["id"]: item for item in self.devices.list()}
+        devices = {item["id"]: item for item in self.device_list()}
+        if self.dlna:
+            for item in self.dlna.renderers.values():
+                devices.setdefault(item.id, {"id":item.id,"name":item.name,"kind":"dlna"})
         result = []
         for session in sessions:
             try:
@@ -494,6 +514,8 @@ class Controller:
         for session in sessions:
             self.release(session)
         self.devices.close()
+        if self.dlna:
+            self.dlna.close()
 
     def lookup(self, key):
         if not isinstance(key, str) or not TOKEN.fullmatch(key):
@@ -535,21 +557,26 @@ class Controller:
         device, title, descriptor = data.get("device"), data.get("title"), data.get("source")
         if not isinstance(device, str) or not UUID.fullmatch(device) or not isinstance(title, str) or not title.strip() or len(title) > 200 or not isinstance(descriptor, dict):
             raise fault(400, "invalid_cast_request")
-        if device not in {item["id"] for item in self.devices.list()}:
+        selected = next((item for item in self.device_list() if item["id"] == device), None)
+        if selected is None:
             raise fault(404, "cast_receiver_unavailable")
+        dlna = selected.get("kind") == "dlna"
         queue = music_queue_items(descriptor.get("queue",[]))
         if queue and descriptor.get("kind")!="music":
             raise fault(400, "invalid_cast_queue")
         kind, identifier = descriptor.get("kind"), descriptor.get("id")
         if not isinstance(kind, str):
             raise fault(400, "invalid_cast_source")
+        if dlna and (kind not in ("relay", "relay-vod", "onetube", "local") or (kind == "local" and descriptor.get("mime") != "video/mp4")):
+            raise fault(422, "cast_dlna_video_only")
         radio=radio_station(descriptor.get("radio"),queue)
         if radio and (kind!="music" or not self.radio_tracks):
             raise fault(400,"invalid_radio_request")
         source_key = (kind, identifier) if kind != "local" and isinstance(identifier, str) else None
         with self.lock:
             if (self.stopped.is_set() or len(self.sessions) + len(self.reservations) >= MAX_SESSIONS
-                    or device in self.reservations or any(s.device == device for s in self.sessions.values())
+                    or any(self.physical_id(d) == self.physical_id(device) for d in self.reservations)
+                    or any(self.physical_id(s.device) == self.physical_id(device) for s in self.sessions.values())
                     or (source_key and (source_key in self.reservations.values() or any(s.source_key == source_key for s in self.sessions.values())))):
                 raise fault(409, "cast_receiver_busy")
             self.reservations[device] = source_key
@@ -585,7 +612,7 @@ class Controller:
             else:
                 prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
-            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio)
+            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna)
             if radio and not source.next_music:
                 raise fault(422,"cast_source_unavailable")
             if radio or source.online_queue:
@@ -624,9 +651,9 @@ class Controller:
             if session.closed or session.started:
                 raise fault(409, "cast_already_started")
             try:
-                cast = self.devices.connect(session.device, session.id)
+                cast = self.dlna.connect(session.device) if session.dlna else self.devices.connect(session.device, session.id)
                 session.cast = cast
-                if not cast.is_idle:
+                if not session.dlna and not cast.is_idle:
                     self.check_receiver_available(cast)
             except media.ServiceError as error:
                 self.record(session, "start_failed", reason=error.code)
@@ -638,7 +665,7 @@ class Controller:
                 self.record(session, "started", startupSeconds=session.startup_seconds)
             except Exception:
                 self.record(session, "start_failed", reason="cast_load_failed")
-                if session.voice_owned and session.started:
+                if (session.voice_owned or session.dlna) and session.started:
                     # A voice LOAD may have reached the receiver before the
                     # sender observed an exception. Retain pending ownership
                     # when the safe stop cannot yet be confirmed.
@@ -689,7 +716,7 @@ class Controller:
             except media.ServiceError:
                 if not session.source.online_queue or session.queue_offset!=0:raise
                 self.sequential_music(session)
-        if session.voice_owned:
+        if session.voice_owned or session.dlna:
             session.started = True
             session.started_at = time.monotonic()
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,
@@ -923,7 +950,7 @@ class Controller:
         # A browser-compatible rendition may still fail on an older receiver.
         # Retry only the same authorized source, before playback was confirmed.
         fallback = session.source.fallback
-        if (session.loaded or not fallback or not session.cast.status or session.cast.status.app_id != "CC1AD845"
+        if (session.dlna or session.loaded or not fallback or not session.cast.status or session.cast.status.app_id != "CC1AD845"
                 or (m and (m.content_id not in (None, "", session.url) or m.player_state in ("PLAYING", "PAUSED") or m.idle_reason not in (None, "ERROR")))):
             return False
         session.source.fallback = None
@@ -944,7 +971,7 @@ class Controller:
 
     def retry_relay_movie(self, session, status):
         if (not session.relay_movie or not session.started or not session.wants_playback or not session.cast
-                or not session.cast.status or session.cast.status.app_id != "CC1AD845"
+                or (not session.dlna and (not session.cast.status or session.cast.status.app_id != "CC1AD845"))
                 or (status and (status.content_id not in (None,"",session.url) or status.idle_reason in ("CANCELLED","INTERRUPTED","FINISHED")))):
             return False
         now = time.monotonic()
@@ -1072,6 +1099,8 @@ class Controller:
             result["queueLength"]=len(station.tracks)
         if waiting:
             result["waitingForDevice"]=True
+        if session.dlna and session.cast:
+            result["seekable"] = session.cast.can_seek and not session.source.live
         volume = getattr(session.cast.status, "volume_level", None) if session.cast else None
         if type(volume) in (int, float) and math.isfinite(volume) and 0 <= volume <= 1:
             result["volume"] = volume
@@ -1132,6 +1161,10 @@ class Controller:
                 return self.snapshot(session, "loading", session.last_position)
             startup_pending = not session.loaded and time.monotonic() - session.started_at < session.startup_seconds
             m = session.cast.media_controller.status if session.cast else None
+            if session.dlna and session.cast and session.cast.seek_error:
+                result = self.snapshot(session, "disconnected", session.last_position)
+                result["error"] = "cast_seek_unsupported"
+                return result
             if not m or m.content_id != session.url:
                 if self.can_resume_file(session,m):return self.snapshot(session,"paused",session.last_position)
                 state = "loading" if not session.started or startup_pending else "disconnected"
@@ -1198,7 +1231,7 @@ class Controller:
             return False
         if status.idle_reason in ("CANCELLED","INTERRUPTED"):
             return False
-        if not (session.cast.is_idle or getattr(session.cast.status,"app_id",None)=="CC1AD845"):
+        if not (session.dlna or session.cast.is_idle or getattr(session.cast.status,"app_id",None)=="CC1AD845"):
             return False
         # The receiver can abandon a range before the sender's HTTP timeout
         # runs, or report ERROR after a retry clears the failed-range flag.
@@ -1316,6 +1349,9 @@ class Controller:
         cast = session.cast
         if not cast or not session.started:
             return
+        if session.dlna:
+            cast.stop_owned(session.url)
+            return
         receiver = cast.socket_client.receiver_controller
         try:
             response = self.confirmed_response(receiver.update_status, "RECEIVER_STATUS")
@@ -1408,7 +1444,8 @@ class Controller:
                     # Bounded expiry and service shutdown still release local
                     # resources. Explicit Stop retains ownership for retries.
                     self.record(session, "disconnect_cleanup_failed")
-            self.devices.release(session.device, session.cast, session.id)
+            if not session.dlna:
+                self.devices.release(session.device, session.cast, session.id)
             if session.source.release:
                 try:session.source.release()
                 except Exception:pass
@@ -1475,7 +1512,7 @@ class Handler(media.Handler):
             raise fault(403, "profile_unverified")
         owner = controller.verify(self.headers.get("Authorization"), self.headers.get("apikey"), profile, media.canonical_uuid(data.get("profileUuid")))
         if action == "devices":
-            self.reply_json(200, {"devices": controller.devices.list()})
+            self.reply_json(200, {"devices": controller.device_list()})
             return
         if action == "active":
             self.reply_json(200, {"sessions":controller.active(owner)})
@@ -1669,7 +1706,12 @@ def configured(owner_verifier, source_for, radio_tracks=None):
             raise fault(403, "cast_account_denied")
         return owner
 
-    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks)
+    dlna = None
+    try:
+        dlna = HomeAssistant.configured(os.environ)
+    except (KeyError, OSError, ValueError):
+        print("HA DLNA initialization failed", flush=True)
+    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks, dlna=dlna)
     voice = None
     if os.environ.get("MUSIC_VOICE_ENABLED") == "1":
         try:

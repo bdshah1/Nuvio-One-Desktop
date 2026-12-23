@@ -1,0 +1,353 @@
+"""HA DLNA transport for explicitly admitted LAN media renderers.
+
+Nuvio retains media and session ownership. HA receives only the existing
+owner-scoped LAN media URL and commands for the two configured entities.
+"""
+from dataclasses import dataclass
+from datetime import datetime
+import ipaddress
+import json
+import math
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import requests
+import media_service as media
+
+
+ENTITY = re.compile(r"media_player\.[a-z0-9_]+")
+AVAILABLE = frozenset(("idle", "off", "on", "playing", "paused", "buffering", "standby"))
+ACTIVE = frozenset(("playing", "paused", "buffering"))
+PAUSE, SEEK, VOLUME, MUTE, STOP, PLAY = 1, 2, 4, 8, 4096, 16384
+
+
+def fault(code, status=503):
+    return media.ServiceError(status, code)
+
+
+def number(value, fallback=0):
+    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else fallback
+
+
+def timestamp(value):
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+@dataclass(frozen=True)
+class Renderer:
+    id: str
+    entity: str
+    name: str
+    cast_id: str
+    peer: str
+
+
+@dataclass(frozen=True)
+class State:
+    state: str
+    url: str
+    position: float
+    duration: float
+    position_updated: float
+    features: int
+    volume: float | None
+    muted: bool | None
+
+    @classmethod
+    def read(cls, value):
+        attrs = value.get("attributes", {})
+        if not isinstance(attrs, dict):
+            attrs = {}
+        return cls(
+            value.get("state", "unavailable"),
+            attrs.get("media_content_id") if isinstance(attrs.get("media_content_id"), str) else "",
+            number(attrs.get("media_position")),
+            number(attrs.get("media_duration")),
+            timestamp(attrs.get("media_position_updated_at")),
+            int(number(attrs.get("supported_features"))),
+            number(attrs.get("volume_level"), None),
+            attrs.get("is_volume_muted") if type(attrs.get("is_volume_muted")) is bool else None,
+        )
+
+
+class HomeAssistant:
+    def __init__(self, base, token, config):
+        parsed = urlsplit(base)
+        try:
+            address = ipaddress.IPv4Address(parsed.hostname or "")
+        except ValueError:
+            raise ValueError("HA media control requires a fixed private address") from None
+        if parsed.scheme not in ("http", "https") or not address.is_private or not parsed.port or parsed.path or parsed.query or parsed.fragment or parsed.username or not token:
+            raise ValueError("Incomplete HA media control configuration")
+        if not isinstance(config, list) or not 1 <= len(config) <= 12:
+            raise ValueError("Invalid HA DLNA allowlist")
+        self.base = base
+        self.token = token
+        self.renderers = {}
+        self.entities = set()
+        self.cache = {}
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        for row in config:
+            entity, name, cast_id, peer = (row.get(key) for key in ("entity", "name", "castId", "peer")) if isinstance(row, dict) else (None, None, None, None)
+            if not isinstance(entity, str) or not ENTITY.fullmatch(entity) or not isinstance(peer, str) or not ENTITY.fullmatch(peer) or not isinstance(name, str) or not 1 <= len(name) <= 100:
+                raise ValueError("Invalid HA renderer")
+            if not isinstance(cast_id, str) or str(uuid.UUID(cast_id)) != cast_id or entity in self.entities:
+                raise ValueError("Invalid duplicate HA renderer")
+            identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, "nuvio-ha-dlna:" + entity))
+            self.renderers[identifier] = Renderer(identifier, entity, name, cast_id, peer)
+            self.entities.update((entity, peer))
+        self.thread = threading.Thread(target=self.poll, name="ha-dlna-discovery", daemon=True)
+        self.thread.start()
+
+    @classmethod
+    def configured(cls, environ):
+        base = environ.get("MUSIC_HA_DLNA_BASE")
+        if not base:
+            return None
+        return cls(base, Path(environ["MUSIC_HA_DLNA_TOKEN_FILE"]).read_text(encoding="ascii").strip(),
+                   json.loads(environ["MUSIC_HA_DLNA_DEVICES"]))
+
+    def request(self, path, payload=None):
+        # Never follow a redirect that could forward the credential outside HA.
+        # Avoid ambient HTTP proxies on the worker's VPN network.
+        try:
+            with requests.Session() as client:
+                client.trust_env = False
+                reply = client.request("POST" if payload is not None else "GET", self.base + path,
+                                       json=payload, headers={"Authorization": "Bearer " + self.token},
+                                       timeout=(2, 8 if payload is not None else 3), allow_redirects=False)
+                if reply.status_code != 200:
+                    raise fault("cast_receiver_unavailable")
+                return reply.json()
+        except (requests.RequestException, ValueError):
+            raise fault("cast_receiver_unavailable") from None
+
+    def state(self, entity):
+        if entity not in self.entities:
+            raise fault("cast_receiver_unavailable", 404)
+        body = self.request("/api/states/" + entity)
+        if not isinstance(body, dict) or body.get("entity_id") != entity:
+            raise fault("cast_receiver_unavailable")
+        return State.read(body)
+
+    def service(self, renderer, action, **data):
+        if self.renderers.get(renderer.id) != renderer or action not in (
+            "play_media", "media_play", "media_pause", "media_stop", "media_seek", "volume_set", "volume_mute"
+        ):
+            raise fault("invalid_cast_action", 400)
+        self.request("/api/services/media_player/" + action, {"entity_id": renderer.entity, **data})
+
+    def poll(self):
+        while not self.stopped.is_set():
+            for renderer in self.renderers.values():
+                if self.stopped.is_set():
+                    return
+                try:
+                    state = self.state(renderer.entity)
+                except media.ServiceError:
+                    state = None
+                with self.lock:
+                    self.cache[renderer.id] = (state, time.monotonic())
+            self.stopped.wait(4)
+
+    def list(self):
+        with self.lock:
+            now = time.monotonic()
+            return [{"id": renderer.id, "name": renderer.name, "kind": "dlna", "castId": renderer.cast_id}
+                    for renderer in self.renderers.values()
+                    if renderer.id in self.cache and self.cache[renderer.id][0] is not None
+                    and self.cache[renderer.id][0].state in AVAILABLE and now - self.cache[renderer.id][1] <= 15]
+
+    def physical_id(self, device):
+        renderer = self.renderers.get(device)
+        return renderer.cast_id if renderer else device
+
+    def connect(self, device):
+        renderer = self.renderers.get(device)
+        if renderer is None:
+            raise fault("cast_receiver_unavailable", 404)
+        receiver = DlnaReceiver(self, renderer)
+        receiver.check_available()
+        return receiver
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join(timeout=1)
+
+
+class DlnaReceiver:
+    """Normalize HA status into the shared playback state machine.
+
+    No Cast application/session identity is fabricated. Ownership and stop
+    verification use HA's exact current media URL, with a fresh state read.
+    """
+    def __init__(self, api, renderer):
+        self.api, self.renderer = api, renderer
+        self.media_controller = DlnaMedia(self)
+        self.expected_url = ""
+        self.cached = None
+        self.cached_at = 0
+        self.started_at = 0
+        self.started_wall = 0
+        self.last_playing = None
+        self.pending_seek = None
+        self.pending_pause = False
+        self.seek_error = False
+
+    def refresh(self, fresh=False):
+        now = time.monotonic()
+        if not fresh and now - self.cached_at < .6:
+            return self.cached
+        try:
+            self.cached = self.api.state(self.renderer.entity)
+        except media.ServiceError:
+            self.cached = None
+        self.cached_at = time.monotonic()
+        return self.cached
+
+    def required(self):
+        state = self.refresh(True)
+        if state is None or state.state not in AVAILABLE:
+            raise fault("cast_receiver_unavailable")
+        return state
+
+    def check_available(self):
+        state = self.required()
+        if state.state in ACTIVE and (not self.expected_url or state.url != self.expected_url):
+            raise fault("cast_receiver_busy", 409)
+        # The two integrations describe the same physical device. An active
+        # foreign Cast app may not be reflected in its DLNA transport state.
+        peer = self.api.state(self.renderer.peer)
+        if peer.state in ACTIVE:
+            raise fault("cast_receiver_busy", 409)
+
+    @property
+    def status(self):
+        state = self.refresh()
+        return SimpleNamespace(volume_level=state.volume if state and state.features & VOLUME else None,
+                               volume_muted=state.muted if state and state.features & MUTE else None,
+                               app_id=None, session_id=None)
+
+    @property
+    def is_idle(self):
+        state = self.refresh()
+        return bool(state and state.state in AVAILABLE and state.state not in ACTIVE)
+
+    @property
+    def can_seek(self):
+        state = self.refresh()
+        return bool(state and state.features & SEEK)
+
+    def owns(self, url):
+        state = self.refresh(True)
+        return bool(state and state.url == url)
+
+    def stop_owned(self, url):
+        state = self.required()
+        if state.url and state.url != url:
+            return
+        if state.state not in ACTIVE:
+            return
+        if state.url != url or not state.features & STOP:
+            raise fault("cast_stop_failed")
+        self.api.service(self.renderer, "media_stop")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = self.required()
+            if state.state not in ACTIVE or (state.url and state.url != url):
+                return
+            time.sleep(.25)
+        raise fault("cast_stop_failed")
+
+    def action(self, action, feature, **data):
+        state = self.required()
+        if not self.expected_url or state.url != self.expected_url:
+            raise fault("cast_not_owned", 409)
+        if not state.features & feature:
+            raise fault("cast_action_unsupported", 409)
+        self.api.service(self.renderer, action, **data)
+        self.cached_at = 0
+
+    def set_volume(self, value):
+        self.action("volume_set", VOLUME, volume_level=value)
+
+    def set_volume_muted(self, value):
+        self.action("volume_mute", MUTE, is_volume_muted=value)
+
+
+class DlnaMedia:
+    def __init__(self, receiver):
+        self.receiver = receiver
+
+    def play_media(self, url, mime, *, title, current_time, autoplay, stream_type, media_info):
+        receiver = self.receiver
+        receiver.check_available()
+        receiver.expected_url = url
+        receiver.started_at = time.monotonic()
+        receiver.started_wall = time.time()
+        receiver.last_playing = None
+        receiver.pending_seek = number(current_time) if current_time else None
+        receiver.pending_pause = not autoplay
+        receiver.seek_error = False
+        receiver.api.service(receiver.renderer, "play_media", media_content_id=url,
+                             media_content_type="video/m3u8" if "mpegurl" in mime.lower() else mime,
+                             extra={"title":title,"autoplay":autoplay})
+        receiver.cached_at = 0
+
+    @property
+    def status(self):
+        receiver = self.receiver
+        state = receiver.refresh()
+        if state is None or state.state not in AVAILABLE:
+            return SimpleNamespace(content_id=None, player_state="UNKNOWN", idle_reason=None,
+                                   adjusted_current_time=0, duration=0)
+        own = bool(receiver.expected_url and state.url == receiver.expected_url)
+        reason = None
+        player_state = {"playing":"PLAYING", "paused":"PAUSED", "buffering":"BUFFERING"}.get(state.state, "IDLE")
+        if own and state.state in ("playing", "paused"):
+            if state.position_updated >= receiver.started_wall - 1 and (state.duration or state.position or state.state == "playing"):
+                receiver.last_playing = state
+                # Wait until the renderer actually has the item before seeking.
+                if receiver.pending_seek is not None:
+                    if state.features & SEEK:
+                        try:
+                            receiver.action("media_seek", SEEK, seek_position=receiver.pending_seek)
+                        except media.ServiceError:
+                            receiver.seek_error = True
+                        receiver.pending_seek = None
+                    elif time.monotonic() - receiver.started_at > 8:
+                        receiver.seek_error = True
+                        receiver.pending_seek = None
+                if receiver.pending_pause and state.features & PAUSE:
+                    try: receiver.action("media_pause", PAUSE)
+                    except media.ServiceError: pass
+                    receiver.pending_pause = False
+            # HA can optimistically report playing before a DLNA decoder loads.
+            if not receiver.last_playing or receiver.pending_seek is not None:
+                player_state = "BUFFERING"
+        elif own and state.state not in ACTIVE and receiver.last_playing:
+            last = receiver.last_playing
+            if last.duration and max(last.position, state.position) >= max(0, last.duration - 8):
+                reason = "FINISHED"
+            else:
+                reason = "CANCELLED"
+        return SimpleNamespace(content_id=state.url or None, player_state=player_state, idle_reason=reason,
+                               adjusted_current_time=state.position, duration=state.duration)
+
+    def play(self):
+        self.receiver.action("media_play", PLAY)
+
+    def pause(self):
+        self.receiver.action("media_pause", PAUSE)
+
+    def seek(self, value):
+        self.receiver.action("media_seek", SEEK, seek_position=value)
