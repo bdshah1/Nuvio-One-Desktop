@@ -208,6 +208,36 @@ def independent_relay_source(grant):
 def factory(service, select_hls):
     def source_for(owner, descriptor, headers, *, voice=False, deadline=None):
         kind, sid = descriptor.get("kind"), descriptor.get("id")
+        if kind == "music-shared":
+            if not service.shared:
+                raise fault(503, "shared_storage_unavailable")
+            if voice:
+                rows = descriptor.get("sharedRows")
+                if not isinstance(rows, (list, tuple)) or not 1 <= len(rows) <= MAX_QUEUE:
+                    raise fault(400, "invalid_cast_queue")
+            else:
+                playlist = descriptor.get("playlistId")
+                queue = descriptor.get("sharedQueue")
+                profile = descriptor.get("profile")
+                if (not isinstance(queue, list) or not 1 <= len(queue) <= MAX_QUEUE
+                        or type(profile) is not int or not 1 <= profile <= 6
+                        or any(not isinstance(entry, dict) or set(entry) != {"id", "playlistId"} for entry in queue)
+                        or queue[0] != {"id": sid, "playlistId": playlist}):
+                    raise fault(400, "invalid_cast_queue")
+                entries = [{"listId": media.canonical_uuid(entry["playlistId"]), "entryId": media.canonical_uuid(entry["id"])} for entry in queue]
+                rows = service.playlists.resolve_many(headers.get("Authorization"), headers.get("apikey"), profile, owner[1], entries)
+                if len(rows) != len(entries) or any(row.get("id") != entry["entryId"] or row.get("listId") != entry["listId"] for row, entry in zip(rows, entries)):
+                    raise fault(502, "shared_backend_invalid_response")
+            audio = service.shared.resolved(rows)
+            prepared = {}
+            native = []
+            for index, track in enumerate(audio):
+                entry = f"track{index+1:04}.m4a"
+                def read(range_header, track=track):
+                    return service.shared.open_audio(track, range_header)
+                prepared[entry] = read
+                native.append((entry, track.title, track.artist, track.duration))
+            return Source("audio/mp4", entry=native[0][0], prepared_items=prepared, native_items=tuple(native))
         if voice:
             video, profile = descriptor.get("video"), descriptor.get("profile")
             if (kind != "music" or not isinstance(video, str) or not media.VIDEO_ID.fullmatch(video)
@@ -217,6 +247,17 @@ def factory(service, select_hls):
             try:
                 if descriptor.get("radio"):
                     return station_source(owner, session, descriptor)
+                if descriptor.get("queue"):
+                    try:
+                        initial = music_source(owner, session, owned=True, force_ts=True)
+                        first = {"video": video, "title": descriptor.get("title", "Music"), "duration": initial.info.get("duration", 0)}
+                        queue = OnlineMusicQueue(first, descriptor["queue"], initial)
+                        return Source(media.MIME_HLS, entry=queue.entry(0), read=queue.read, info={"hlsSegmentFormat":"ts"},
+                                      native_items=queue.items(), release=queue.close, next_music=initial.next_music, online_queue=queue)
+                    except media.ServiceError:
+                        # Existing receiver-owned sequential fallback still
+                        # retains the complete authorized queue.
+                        pass
                 return music_source(owner, session, owned=True)
             except Exception:
                 service.playback.close(session.key, video, owner)

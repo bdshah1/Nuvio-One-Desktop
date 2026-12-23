@@ -638,7 +638,12 @@ class Controller:
                 file.prefetch(0)
                 source = Source("audio/mp4",entry=native_items[0][0],file=file,file_entries=entries,native_items=tuple(native_items))
             else:
-                prepared_descriptor = {**descriptor, "title": title, "queue": queue} if kind == "music" else descriptor
+                if kind == "music":
+                    prepared_descriptor = {**descriptor, "title": title, "queue": queue}
+                elif kind == "music-shared":
+                    prepared_descriptor = {**descriptor, "profile": data.get("profile")}
+                else:
+                    prepared_descriptor = descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, takeover=takeover)
             if radio and not source.next_music:

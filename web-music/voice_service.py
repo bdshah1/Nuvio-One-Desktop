@@ -30,7 +30,8 @@ ERRORS = frozenset(("cast_receiver_busy", "cast_receiver_unavailable", "cast_loa
                     "session_limit", "resolver_rate_limit", "voice_unauthorized", "voice_authority_unavailable",
                     "no_browser_hls", "media_unavailable", "retained_music_expired", "profile_unverified",
                     "cast_ended", "voice_cancelled", "voice_deadline", "voice_start_failed",
-                    "catalog_busy", "catalog_unavailable", "radio_no_tracks"))
+                    "catalog_busy", "catalog_unavailable", "radio_no_tracks", "shared_storage_unavailable",
+                    "shared_audio_unavailable", "shared_backend_conflict", "shared_backend_unavailable", "shared_playlist_empty"))
 
 
 def fail(status, code):
@@ -61,14 +62,27 @@ class Preset:
     owner: tuple
     profile: int
     device: str
-    video: str
+    video: str | None
     title: str
     retained_id: str | None = None
     radio_seeds: tuple = ()
+    playlist_id: str | None = None
+    entries: tuple = field(default=(), compare=False)
 
     @classmethod
     def from_row(cls, row):
         try:
+            if row.get("playlist_id") is not None:
+                playlist=uuid_for(row["playlist_id"])
+                entries=row["entries"]
+                grant=cls(uuid_for(row["grant_id"]), (uuid_for(row["account_id"]),uuid_for(row["profile_uuid"])),
+                          row["profile_index"],uuid_for(row["receiver_id"]),None,row["title"],playlist_id=playlist,
+                          entries=tuple(entries))
+                if (type(grant.profile) is not int or not 1<=grant.profile<=6 or not isinstance(grant.title,str)
+                        or not 1<=len(grant.title)<=200 or not isinstance(entries,list) or len(entries)>500
+                        or any(not isinstance(entry,dict) or entry.get("listId")!=playlist or uuid_for(entry["id"])!=entry["id"] for entry in entries)):
+                    raise ValueError()
+                return grant
             grant = cls(uuid_for(row["grant_id"]),
                         (uuid_for(row["account_id"]), uuid_for(row["profile_uuid"])),
                         row["profile_index"], uuid_for(row["receiver_id"]),
@@ -98,10 +112,10 @@ class Authority:
             raise ValueError("Invalid voice API key")
         self.api_key = api_key
 
-    def __call__(self, token):
+    def call(self, token, rpc, maximum):
         conn = http.client.HTTPSConnection(media.HOME_ACCOUNT_HOST, timeout=3, context=media.TLS)
         try:
-            conn.request("POST", "/rest/v1/rpc/nuvio_voice_resolve",
+            conn.request("POST", "/rest/v1/rpc/" + rpc,
                          json.dumps({"p_token": token}),
                          {"Content-Type": "application/json", "apikey": self.api_key})
             with conn.getresponse() as response:
@@ -109,8 +123,8 @@ class Authority:
                     raise fail(401, "voice_unauthorized")
                 if response.status != 200:
                     raise fail(503, "voice_authority_unavailable")
-                body = response.read(4097)
-                if len(body) > 4096:
+                body = response.read(maximum + 1)
+                if len(body) > maximum:
                     raise ValueError()
                 rows = json.loads(body)
                 if rows == []:
@@ -122,6 +136,14 @@ class Authority:
             raise fail(503, "voice_authority_unavailable") from None
         finally:
             conn.close()
+
+    def __call__(self, token):
+        try:
+            return self.call(token, "nuvio_voice_resolve", 4096)
+        except media.ServiceError as error:
+            if error.code != "voice_unauthorized":
+                raise
+        return self.call(token, "nuvio_music_voice_resolve", 2*1024**2)
 
 
 @dataclass
@@ -286,7 +308,25 @@ class Voice:
         station_tracks = None
         transient_source = ("no_browser_hls", "media_unavailable", "cast_source_unavailable")
         try:
-            if preset.retained_id:
+            if preset.playlist_id:
+                if not preset.entries:
+                    raise fail(422, "shared_playlist_empty")
+                if all(entry.get("backendId") for entry in preset.entries):
+                    descriptor = {"kind":"music-shared", "id":preset.entries[0]["id"], "playlistId":preset.playlist_id,
+                                  "sharedRows":preset.entries}
+                else:
+                    from cast_service import music_queue_items
+                    tracks = [entry.get("track", {}) for entry in preset.entries]
+                    songs = music_queue_items([{"video":track.get("id"),"title":track.get("title"),
+                                                 "artist":track.get("artist", ""),"duration":track.get("duration") or 0}
+                                                for track in tracks if track.get("provider")=="youtube"])
+                    if not songs:
+                        raise fail(422, "shared_playlist_empty")
+                    descriptor = {"kind":"music", "id":preset.id.replace("-", ""), "profile":preset.profile,
+                                  "video":songs[0]["video"], "queue":songs[1:]}
+                def prepare_source(owner, description, headers):
+                    return self.source_for(owner, description, headers, voice=True, deadline=deadline)
+            elif preset.retained_id:
                 descriptor = {"kind": "music-retained", "id": preset.retained_id,
                               "retainedQueue": [{"id": preset.retained_id, "title": preset.title}]}
                 prepare_source = self.source_for
