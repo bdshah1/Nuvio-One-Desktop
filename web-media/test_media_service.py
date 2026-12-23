@@ -466,6 +466,69 @@ class MediaTests(unittest.TestCase):
         grant=self.service.receiver_grant(self.session.key,VIDEO,OWNER)
         self.assertEqual((grant["videoFormat"],grant["audioFormat"]),("fmp4","fmp4"))
 
+    def test_detached_parent_keeps_only_exact_receiver_until_release(self):
+        grant = self.service.receiver_grant(self.session.key, VIDEO, OWNER)["url"]
+        key, secret, child = grant.removeprefix(PREFIX + "/receiver/").split("/", 2)
+        with self.assertRaises(ServiceError):
+            self.service.close(key, VIDEO, OTHER)
+        self.service.close(key, VIDEO, OWNER)
+        with self.assertRaises(ServiceError):
+            self.service.media(key, "master.m3u8", self.session.cookie)
+        self.assertEqual(self.service.receiver_media(key, secret, child, None).status, 200)
+        with self.assertRaises(ServiceError):
+            self.service.receiver_media(key, "f" * 64, child, None)
+        with self.assertRaises(ServiceError):
+            self.service.release_receiver_grant(grant.replace(secret, "f" * 64))
+        self.service.release_receiver_grant(grant)
+        self.assertNotIn(key, self.service.sessions)
+        self.assertEqual(self.service.target_budget.used, 0)
+
+    def test_detached_parent_expires_at_receiver_idle_and_parent_deadline(self):
+        grant = self.service.receiver_grant(self.session.key, VIDEO, OWNER)["url"]
+        key, secret, child = grant.removeprefix(PREFIX + "/receiver/").split("/", 2)
+        self.service.close(key, VIDEO, OWNER)
+        self.now += 119
+        self.service.receiver_media(key, secret, child, None)
+        self.now += 299
+        self.assertEqual(self.service.receiver_media(key, secret, child, None).status, 200)
+        self.now = self.session.expires_at
+        with self.assertRaises(ServiceError):
+            self.service.receiver_media(key, secret, child, None)
+        self.assertNotIn(key, self.service.sessions)
+
+    def test_detached_parent_initial_grant_expires_after_120_seconds(self):
+        grant = self.service.receiver_grant(self.session.key, VIDEO, OWNER)["url"]
+        key, secret, child = grant.removeprefix(PREFIX + "/receiver/").split("/", 2)
+        self.service.close(key, VIDEO, OWNER)
+        self.now += 120
+        with self.assertRaises(ServiceError):
+            self.service.receiver_media(key, secret, child, None)
+        self.assertNotIn(key, self.service.sessions)
+
+    def test_close_during_receiver_preparation_does_not_publish_grant(self):
+        started, resume = threading.Event(), threading.Event()
+        original = self.service.receiver_source
+        def blocked(*args):
+            started.set()
+            self.assertTrue(resume.wait(5))
+            return original(*args)
+        self.service.receiver_source = blocked
+        errors = []
+        def grant():
+            try:
+                self.service.receiver_grant(self.session.key, VIDEO, OWNER)
+            except ServiceError as error:
+                errors.append(error)
+        thread = threading.Thread(target=grant)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        self.service.close(self.session.key, VIDEO, OWNER)
+        resume.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertNotIn(self.session.key, self.service.sessions)
+
     def test_open_includes_only_valid_resolved_channel_id(self):
         self.assertNotIn("channelId", self.payload)
         channel_id = "UC" + "A" * 22

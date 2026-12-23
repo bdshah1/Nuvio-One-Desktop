@@ -594,6 +594,7 @@ class Session:
         self.receiver_deadline = 0
         self.receiver_idle = 0
         self.receiver_master = b""
+        self.detached = False
         self.handle_key = secrets.token_bytes(32)
         self.video_id = video_id
         self.owner = owner
@@ -675,7 +676,7 @@ class Session:
         with self.lock:
             delivered = self.last_media_delivery_at
             if (
-                self.closed or self.expires_at <= now or self.last_used + SESSION_IDLE <= now
+                self.closed or self.detached or self.expires_at <= now or self.last_used + SESSION_IDLE <= now
                 or self.owner != owner or self.profile != profile or self.video_id != video_id
                 or self.duration_ms is None or self.is_live is None
                 or delivered is None or delivered > now or delivered + HISTORY_PROOF_FRESH_SECONDS <= now
@@ -1045,7 +1046,9 @@ class MediaService:
 
     def prune(self, now):
         for key, session in list(self.sessions.items()):
-            if session.expires_at <= now or session.last_used + SESSION_IDLE <= now:
+            detached_expired = session.detached and (
+                not session.receiver_secret or now >= min(session.receiver_deadline, session.receiver_idle))
+            if session.expires_at <= now or detached_expired or (not session.detached and session.last_used + SESSION_IDLE <= now):
                 session.close()
                 del self.sessions[key]
 
@@ -1123,12 +1126,17 @@ class MediaService:
 
     def close(self, key, video_id, owner):
         with self.lock:
+            self.prune(self.clock())
             session = self.sessions.get(key)
             if session is not None:
                 if session.owner != owner or session.video_id != video_id:
                     raise ServiceError(403, "profile_unverified")
-                session.close()
-                del self.sessions[key]
+                now = self.clock()
+                if session.receiver_secret and now < min(session.receiver_deadline, session.receiver_idle):
+                    session.detached = True
+                else:
+                    session.close()
+                    del self.sessions[key]
 
     def session_for(self, key, cookie):
         with self.lock:
@@ -1137,7 +1145,7 @@ class MediaService:
             session = self.sessions.get(key)
             if session is None:
                 raise ServiceError(410, "session_expired")
-            if not cookie or not secrets.compare_digest(session.cookie, cookie):
+            if session.detached or not cookie or not secrets.compare_digest(session.cookie, cookie):
                 raise ServiceError(403, "media_access_denied")
             session.last_used = now
             return session
@@ -1147,7 +1155,7 @@ class MediaService:
             now = self.clock()
             self.prune(now)
             session = self.sessions.get(key)
-            if not session or session.owner != owner or session.video_id != video_id:
+            if not session or session.detached or session.owner != owner or session.video_id != video_id:
                 raise ServiceError(403, "profile_unverified")
         master, video, audio = cast_master(session.get_master(), relay=relay and session.is_live is not True)
         video_playlist = self.receiver_source(session, video).body
@@ -1165,7 +1173,7 @@ class MediaService:
         with self.lock:
             now = self.clock()
             self.prune(now)
-            if self.sessions.get(key) is not session:
+            if self.sessions.get(key) is not session or session.detached:
                 raise ServiceError(410, "session_expired")
             session.receiver_master = master
             session.receiver_secret = secrets.token_hex(32)
@@ -1181,9 +1189,9 @@ class MediaService:
             compact = COMPACT_SEGMENT_PATH.fullmatch(original)
             path = SESSION_PATH.fullmatch(original)
             if compact:
-                return self.compact_segment(*compact.groups(), session.cookie, byte_range)
+                return self.compact_segment_for(session, *compact.groups()[1:], byte_range)
             if path:
-                return self.media(*path.groups(), session.cookie, byte_range)
+                return self.media_for(session, path.group(2), byte_range)
         raise ServiceError(404, "not_found")
 
     def receiver_media(self, key, secret, child, byte_range):
@@ -1218,6 +1226,9 @@ class MediaService:
             session.receiver_secret = ""
             session.receiver_master = b""
             session.receiver_deadline = session.receiver_idle = 0
+            if session.detached:
+                session.close()
+                del self.sessions[key]
 
     def record_media_delivery(self, key):
         with self.lock:
@@ -1238,6 +1249,9 @@ class MediaService:
 
     def media(self, key, child, cookie, byte_range=None):
         session = self.session_for(key, cookie)
+        return self.media_for(session, child, byte_range)
+
+    def media_for(self, session, child, byte_range=None):
         if child == "master.m3u8":
             return Upstream(200, MIME_HLS, session.get_master())
         target = session.get(child)
@@ -1305,6 +1319,9 @@ class MediaService:
 
     def compact_segment(self, key, stem, index_text, tag, suffix, cookie, byte_range=None):
         session = self.session_for(key, cookie)
+        return self.compact_segment_for(session, stem, index_text, tag, suffix, byte_range)
+
+    def compact_segment_for(self, session, stem, index_text, tag, suffix, byte_range=None):
         index = int(index_text)
         if str(index) != index_text or not secrets.compare_digest(session.segment_tag(stem, index, suffix), tag):
             raise ServiceError(404, "unknown_media")
