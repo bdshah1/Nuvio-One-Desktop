@@ -465,18 +465,18 @@ class MusicService:
         if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
         try:
             page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded,**options})
-            return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
+            return [{"video":card["id"],"title":str(card.get("title") or "")[:200],"artist":str(card.get("artist") or "")[:200],
                      "duration":card.get("duration") or 0,**{key:card[key] for key in ("album","year") if card.get(key)}} for row in page["rows"] for card in row["items"]
-                    if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]
+                    if card.get("kind")=="song" and card.get("provider")=="youtube" and card.get("title")][:40]
         finally:self.catalog_slots.release()
 
     def playlist_tracks(self,playlist_id):
         if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
         try:
             page=self.public_catalog.page({"action":"detail","kind":"playlist","id":playlist_id})
-            return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
+            return [{"video":card["id"],"title":str(card.get("title") or "")[:200],"artist":str(card.get("artist") or "")[:200],
                      "duration":card.get("duration") or 0,**{key:card[key] for key in ("album","year") if card.get(key)}} for row in page["rows"] for card in row["items"]
-                    if card.get("kind")=="song" and card.get("provider")=="youtube"][:500]
+                    if card.get("kind")=="song" and card.get("provider")=="youtube" and card.get("title")][:500]
         finally:self.catalog_slots.release()
 
 def cookie_value(headers):

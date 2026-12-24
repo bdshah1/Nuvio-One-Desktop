@@ -51,19 +51,27 @@ def music_queue_items(items, limit=MAX_QUEUE):
     if (not isinstance(items,list) or len(items)>limit or
             any(not isinstance(item,dict) or not isinstance(item.get("video"),str) or not media.VIDEO_ID.fullmatch(item["video"])
                 or not isinstance(item.get("title"),str) or not 1<=len(item["title"])<=200
-                or not isinstance(item.get("artist",""),str) or len(item.get("artist",""))>200
+                or (item.get("artist") is not None and (not isinstance(item.get("artist"),str) or len(item["artist"])>200))
                 or type(item.get("duration",0)) not in (int,float) or not math.isfinite(item.get("duration",0))
                 or not 0<=item.get("duration",0)<=86400 for item in items)):
         raise fault(400,"invalid_cast_queue")
     normalized=[]
     for item in items:
-        track={"video":item["video"],"title":item["title"],"artist":item.get("artist",""),"duration":item.get("duration",0)}
+        track={"video":item["video"],"title":item["title"],"artist":item.get("artist") or "","duration":item.get("duration",0)}
         if isinstance(item.get("album"),str) and item["album"].strip():
             track["album"]=item["album"].strip()[:200]
         if isinstance(item.get("year"),str) and re.fullmatch(r"[0-9]{4}",item["year"]):
             track["year"]=item["year"]
         normalized.append(track)
     return normalized
+
+
+def music_playlist(value):
+    if (not isinstance(value, dict) or value.get("kind") not in ("library", "youtube")
+            or not isinstance(value.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", value["id"])
+            or not isinstance(value.get("title"), str) or not 1 <= len(value["title"]) <= 200):
+        raise fault(400, "invalid_cast_source")
+    return {key: value[key] for key in ("kind", "id", "title")}
 
 
 def private_host(value):
@@ -403,6 +411,8 @@ class Session:
     source_key: tuple | None = None
     queue: list = field(default_factory=list)
     queue_offset: int = 0
+    playlist: dict | None = None
+    music_video: str | None = None
     advancing: bool = False
     next_music: object = None
     closed: bool = False
@@ -539,6 +549,8 @@ class Controller:
                     "status":status, "localSource":bool(session.source.file)}
                 if session.persistent_music:
                     item["persistentMusic"] = True
+                    if session.playlist:
+                        item["playlist"] = session.playlist
                 if session.persistent_video:
                     item["persistentVideo"] = True
                     item["detachableVideo"] = session.detachable_video
@@ -683,6 +695,7 @@ class Controller:
             raise fault(400, "invalid_cast_source")
         music = self.music_kind(kind, descriptor.get("mime"))
         video = self.video_kind(kind, descriptor.get("mime"))
+        playlist = music_playlist(data["playlist"]) if persistent_music and data.get("playlist") is not None else None
         airplay_audio = selected.get("kind") == "airplay" and selected.get("audio") is True and music
         if (persistent_music and (not music or (dlna and not airplay_audio))) or (persistent_video and not video) or (replace_id and (not music and not video)):
             raise fault(400, "invalid_cast_source")
@@ -752,7 +765,7 @@ class Controller:
                 if (not isinstance(items, list) or not 1<=len(items)<=MAX_QUEUE
                         or any(not isinstance(item, dict) or type(item.get("size")) is not int or not 1<=item["size"]<=4*1024**3
                                or not isinstance(item.get("title"), str) or not 1<=len(item["title"])<=200
-                               or not isinstance(item.get("artist", ""), str) or len(item.get("artist", ""))>200
+                               or (item.get("artist") is not None and (not isinstance(item.get("artist"), str) or len(item["artist"])>200))
                                or type(item.get("duration")) not in (int,float) or not math.isfinite(item["duration"]) or not 0<item["duration"]<=86400 for item in items)):
                     raise fault(400,"invalid_cast_queue")
                 entries = {}
@@ -761,7 +774,7 @@ class Controller:
                 for index, item in enumerate(items):
                     entry = f"track{index+1:04}.m4a"
                     entries[entry] = (offset, item["size"])
-                    native_items.append((entry, item["title"], item.get("artist", ""), item["duration"]))
+                    native_items.append((entry, item["title"], item.get("artist") or "", item["duration"]))
                     offset += item["size"]
                 if offset>32*1024**3:
                     raise fault(400,"invalid_cast_queue")
@@ -779,7 +792,9 @@ class Controller:
                     prepared_descriptor = descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
             session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, airplay_audio=airplay_audio, takeover=takeover,
-                              persistent_music=persistent_music, persistent_video=persistent_video, replaces_id=replace_id)
+                              persistent_music=persistent_music, persistent_video=persistent_video, replaces_id=replace_id, playlist=playlist)
+            if kind == "music" and isinstance(descriptor.get("video"), str) and media.VIDEO_ID.fullmatch(descriptor["video"]):
+                session.music_video = descriptor["video"]
             if radio and not source.next_music:
                 raise fault(422,"cast_source_unavailable")
             if radio or source.online_queue:
@@ -1421,6 +1436,7 @@ class Controller:
                         raise
                     prior, source = old[0], None
                     session.queue_offset=next_offset
+                    session.music_video = video
                     if session.radio:
                         session.radio.waiting_since=0
                         session.radio.advance_failures=0
@@ -1457,6 +1473,32 @@ class Controller:
 
         threading.Thread(target=open_next, daemon=True).start()
         return True
+
+    def music_queue(self, session):
+        with session.lock:
+            if session.closed or session.replaced_by or not session.persistent_music:
+                raise fault(410, "cast_ended")
+            if session.source.native_items:
+                self.update_native_queue(session)
+            current = session.queue_offset
+            offset = 0
+            if session.radio:
+                offset = max(0, current - 20)
+                tracks = session.radio.tracks[offset:current + 61]
+                length = len(session.radio.tracks)
+            elif session.source.online_queue:
+                tracks = session.source.online_queue.tracks[:]
+                length = len(tracks)
+            elif session.source.native_items:
+                tracks = [{"title": title, "artist": artist, "duration": duration}
+                          for _, title, artist, duration in session.source.native_items]
+                length = len(tracks)
+            else:
+                offset = current
+                tracks = [{"title": session.title, "video": session.music_video, "duration": session.last_duration},
+                          *({"title": title, "video": video} for video, title in session.queue)]
+                length = offset + len(tracks)
+            return {"tracks": tracks, "offset": offset, "current": current, "length": length, "playlist": session.playlist}
 
     def snapshot(self, session, state, position):
         if session.persistent:
@@ -2035,6 +2077,9 @@ class Handler(media.Handler):
             return
         session = controller.owned(data.get("id"), owner)
         if action=="append":self.reply_json(200,controller.append_music(session,data));return
+        if action == "queue":
+            self.reply_json(200, controller.music_queue(session))
+            return
         if action == "reconnect":
             self.reply_json(200,controller.reconnect_sender(session));return
         if action == "start": controller.start(session, data.get("position", 0), data.get("autoplay", True))

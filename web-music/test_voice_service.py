@@ -490,6 +490,45 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(len(descriptor["queue"]), 499)
         self.assertEqual([t["video"] for t in descriptor["queue"]], [t["video"] for t in tracks[1:]])
         self.authority.mark_verified.assert_called_once_with(TOKEN, "Fixture Online Mix", grant_id)
+        active = self.controller.active(PRESET.owner)
+        self.assertEqual(len(active), 1)
+        expected_playlist = {"kind": "youtube", "id": "VLPLfixture1234", "title": "Fixture Online Mix"}
+        self.assertTrue(active[0]["persistentMusic"])
+        self.assertEqual(active[0]["playlist"], expected_playlist)
+        session = next(iter(self.controller.sessions.values()))
+        self.assertEqual(self.controller.music_queue(session)["playlist"], expected_playlist)
+
+    def test_voice_playlist_handles_absent_artist_title_and_empty_normalized_tracks(self):
+        playlist_id = str(uuid.uuid4())
+        preset = Preset(str(uuid.uuid4()), (ACCOUNT, PROFILE), 1, DEVICE, None, "Sparse Mix",
+                        playlist_id=playlist_id, catalog_playlist_id="VLPLsparse1234")
+        self.authority.side_effect = None
+        self.authority.return_value = preset
+        self.controller.playlist_tracks = Mock(return_value=[
+            {"video": "vid00000001", "title": "", "artist": None, "duration": 180},
+            {"video": "vid00000002", "title": "Track 2", "artist": None, "duration": 180},
+        ])
+        job = self.voice.submit(AUTH, {**self.body(), "alias": "Sparse Mix"})
+        self.assertEqual(self.terminal(job), {"jobId": job["jobId"], "state": "playing", "error": None})
+        descriptor = self.source.call_args.args[1]
+        self.assertEqual(descriptor["video"], "vid00000002")
+        self.assertEqual(descriptor["queue"], [])
+        self.controller.stop(next(iter(self.controller.sessions.values())))
+
+        self.controller.playlist_tracks = Mock(return_value=[
+            {"video": "vid00000001", "title": "   ", "artist": None},
+            {"video": "vid00000002", "title": None},
+        ])
+        empty_job = self.voice.submit(AUTH, {**self.body(), "alias": "Sparse Mix"})
+        self.assertEqual(self.terminal(empty_job)["error"], "shared_playlist_empty")
+
+        lib_preset = replace(PRESET, video=None, playlist_id=playlist_id, entries=(
+            {"id": str(uuid.uuid4()), "listId": playlist_id, "track": None},
+            {"id": str(uuid.uuid4()), "listId": playlist_id, "track": {"provider": "youtube", "id": "vid00000003", "title": ""}},
+        ))
+        self.authority.return_value = lib_preset
+        empty_lib_job = self.voice.submit(AUTH, {**self.body(), "alias": "Sparse Lib"})
+        self.assertEqual(self.terminal(empty_lib_job)["error"], "shared_playlist_empty")
 
     def test_catalog_playlist_rejects_invalid_rows_empty_and_revoked_recheck(self):
         playlist_id = str(uuid.uuid4())

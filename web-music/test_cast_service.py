@@ -326,6 +326,40 @@ class CastTests(unittest.TestCase):
                                                 "replaceId": previous.id, "persistentMusic": True}, {})
         return self.controller.owned(result["id"], owner)
 
+    def test_music_queue_snapshots_for_sequential_and_radio_sessions(self):
+        first = {"video": "abcdefghijk", "title": "First", "artist": None, "duration": 60}
+        second = {"video": "bcdefghijkl", "title": "Second", "duration": 61}
+        playlist = {"kind": "youtube", "id": "VLPLfixture1234", "title": "Fixture Mix"}
+        self.controller.source_for = lambda *_: Source(MIME_HLS, entry="audio.m3u8", next_music=Mock(), release=Mock())
+        seq_data = self.controller.prepare(OWNER, {
+            "device": DEVICE, "title": "First", "persistentMusic": True, "playlist": playlist,
+            "source": {"kind": "music", "video": first["video"], "queue": [second]},
+        }, {})
+        seq_session = self.controller.owned(seq_data["id"], OWNER)
+        seq_snapshot = self.controller.music_queue(seq_session)
+        self.assertEqual(seq_snapshot["offset"], 0)
+        self.assertEqual(seq_snapshot["current"], 0)
+        self.assertEqual(seq_snapshot["length"], 2)
+        self.assertEqual([t["video"] for t in seq_snapshot["tracks"]], [first["video"], second["video"]])
+        self.assertEqual(seq_snapshot["playlist"], playlist)
+        self.controller.release(seq_session, stop_receiver=False)
+
+        self.controller.radio_tracks = Mock(return_value=[second])
+        radio_data = self.controller.prepare(OWNER, {
+            "device": DEVICE, "title": "First", "persistentMusic": True,
+            "source": {"kind": "music", "video": first["video"], "queue": [second],
+                       "radio": {"title": "My Radio", "seedIds": [first["video"]], "current": first}},
+        }, {})
+        radio_session = self.controller.owned(radio_data["id"], OWNER)
+        radio_snapshot = self.controller.music_queue(radio_session)
+        self.assertEqual(radio_snapshot["offset"], 0)
+        self.assertEqual(radio_snapshot["current"], 0)
+        self.assertEqual(radio_snapshot["length"], 2)
+        self.assertEqual([t["video"] for t in radio_snapshot["tracks"]], [first["video"], second["video"]])
+        self.assertEqual(radio_snapshot["tracks"][0]["artist"], "")
+        self.assertIsNone(radio_snapshot["playlist"])
+        self.controller.release(radio_session, stop_receiver=False)
+
     def test_music_replacement_retains_old_source_until_new_url_observed(self):
         old = self.persistent_song()
         new = self.prepare_song_replacement(old)
@@ -1960,6 +1994,7 @@ class AirPlayTests(unittest.TestCase):
             client.get.reset_mock()
             prime_airplay_movie(base+"a0-v720-start332.m3u8",0)
             self.assertEqual([call.args[0] for call in client.get.call_args_list], [base+"a0-v720-332.ts"])
+
 
 
 if __name__ == "__main__":

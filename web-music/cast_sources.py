@@ -64,7 +64,7 @@ class OnlineMusicQueue:
         return f"track{index:04d}/index.m3u8"
 
     def items(self):
-        return tuple((self.entry(i),track["title"],track.get("artist",""),track.get("duration") or 0)
+        return tuple((self.entry(i),str(track.get("title") or ""),str(track.get("artist") or ""),track.get("duration") or 0)
                      for i,track in enumerate(self.tracks))
 
     def append(self,tracks):

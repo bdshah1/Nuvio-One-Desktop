@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -194,6 +195,30 @@ class Job:
         return {"jobId": self.id, "state": self.state, "error": self.error}
 
 
+def _normalize_voice_tracks(items, id_key="video"):
+    """Normalize voice playlist tracks, skipping entries missing a valid ID or title."""
+    normalized = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        video = item.get(id_key)
+        title = str(item.get("title") or "").strip()[:200]
+        if not isinstance(video, str) or not media.VIDEO_ID.fullmatch(video) or not title:
+            continue
+        artist = str(item.get("artist") or "").strip()[:200]
+        raw_duration = item.get("duration")
+        duration = raw_duration if type(raw_duration) in (int, float) and math.isfinite(raw_duration) and 0 <= raw_duration <= 86400 else 0
+        normalized.append({
+            "video": video,
+            "title": title,
+            "artist": artist,
+            "duration": duration,
+            "album": item.get("album"),
+            "year": item.get("year"),
+        })
+    return normalized
+
+
 class Voice:
     def __init__(self, controller, authority, accounts, source_for, clock=time.monotonic, wait=time.sleep):
         self.controller, self.authority, self.accounts = controller, authority, frozenset(accounts)
@@ -363,11 +388,11 @@ class Voice:
                             raise
                         self.wait(1)
                         tracks = self.controller.playlist_tracks(preset.catalog_playlist_id)
-                    if not tracks:
-                        raise fail(422, "shared_playlist_empty")
                     timings["catalogMs"] = round((time.monotonic() - catalog_started) * 1000)
                     from cast_service import music_queue_items
-                    songs = music_queue_items(tracks)
+                    songs = music_queue_items(_normalize_voice_tracks(tracks))
+                    if not songs:
+                        raise fail(422, "shared_playlist_empty")
                     playlist_track_title = songs[0]["title"]
                     descriptor = {"kind": "music", "id": preset.id.replace("-", ""), "profile": preset.profile,
                                   "title": songs[0]["title"], "video": songs[0]["video"], "queue": songs[1:]}
@@ -379,11 +404,11 @@ class Voice:
                                       "sharedRows":preset.entries}
                     else:
                         from cast_service import music_queue_items
-                        tracks = [entry.get("track", {}) for entry in preset.entries]
-                        songs = music_queue_items([{"video":track.get("id"),"title":str(track.get("title") or "")[:200],
-                                                     "artist":str(track.get("artist") or "")[:200],"duration":track.get("duration") or 0,
-                                                     "album":track.get("album"),"year":track.get("year")}
-                                                    for track in tracks if track.get("provider")=="youtube"])
+                        tracks = [entry.get("track") or {} for entry in preset.entries]
+                        songs = music_queue_items(_normalize_voice_tracks(
+                            [track for track in tracks if isinstance(track, dict) and track.get("provider") == "youtube"],
+                            id_key="id",
+                        ))
                         if not songs:
                             raise fail(422, "shared_playlist_empty")
                         playlist_track_title=songs[0]["title"]
@@ -429,11 +454,18 @@ class Voice:
                 title = playlist_track_title or preset.title
                 if station_tracks:
                     first = candidates.pop(0)
-                    title = first["title"]
+                    title = first.get("title") or preset.title
                     descriptor.update(video=first["video"], queue=[],
                                       radio={"title": preset.title[:120], "seedIds": list(preset.radio_seeds),
                                              "current": first, "recentIds": attempted.copy()})
                 data = {"device": preset.device, "title": title, "source": descriptor}
+                if preset.playlist_id:
+                    data["persistentMusic"] = True
+                    data["playlist"] = {
+                        "kind": "youtube" if preset.catalog_playlist_id else "library",
+                        "id": preset.catalog_playlist_id or preset.playlist_id,
+                        "title": preset.title,
+                    }
                 try:
                     if preset.radio_seeds:
                         # Activating a station explicitly authorizes replacement on
