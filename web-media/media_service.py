@@ -86,7 +86,7 @@ SPONSOR_CATEGORIES = frozenset({
     "preview", "music_offtopic", "filler",
 })
 TLS = ssl.create_default_context()
-HOME_ACCOUNT_HOST = "home-account.example.invalid"
+HOME_ACCOUNT_URL_ENV = "NUVIO_HOME_ACCOUNT_URL"
 COOKIE_NAME = "onetube_media"
 
 
@@ -149,6 +149,17 @@ def canonical_uuid(value):
         raise ServiceError(403, "profile_unverified") from None
 
 
+def home_account_connection(timeout):
+    account = urlsplit(os.environ.get(HOME_ACCOUNT_URL_ENV, "").strip())
+    if (
+        account.scheme != "https" or not account.hostname
+        or account.username is not None or account.password is not None
+        or account.path not in ("", "/") or account.query or account.fragment
+    ):
+        raise ValueError("Expected a Home account HTTPS origin")
+    return http.client.HTTPSConnection(account.hostname, port=account.port, timeout=timeout, context=TLS)
+
+
 def home_json(path, bearer, key, post=False, deadline=None):
     # Exact trusted home endpoint. Do not follow redirects, use proxies, or
     # send the session headers to any of the media or extractor hosts.
@@ -156,7 +167,10 @@ def home_json(path, bearer, key, post=False, deadline=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise upstream_error("profile_service_unavailable")
-    conn = http.client.HTTPSConnection(HOME_ACCOUNT_HOST, timeout=min(12, remaining), context=TLS)
+    try:
+        conn = home_account_connection(min(12, remaining))
+    except ValueError:
+        raise upstream_error("profile_service_unavailable") from None
     headers = {"Authorization": bearer, "apikey": key, "Accept": "application/json"}
     if post:
         headers["Content-Type"] = "application/json"

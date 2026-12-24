@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,7 +20,11 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-private const val ACCOUNT_BASE = "https://home-account.example.invalid"
+internal fun configuredHomeAccountBase(): String? =
+    System.getenv("NUVIO_HOME_ACCOUNT_URL")?.trim()?.toHttpUrlOrNull()?.takeIf { url ->
+        url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
+            url.encodedPath == "/" && url.query == null && url.fragment == null
+    }?.toString()?.trimEnd('/')
 private val json = Gson()
 private val backend = OkHttpClient.Builder().followRedirects(false).callTimeout(Duration.ofSeconds(15)).build()
 private val resolverSlot = Semaphore(1)
@@ -40,8 +45,9 @@ private fun owner(exchange: HttpExchange, profile: Int): String {
     val key = exchange.requestHeaders.getFirst("apikey") ?: throw EngineException(401)
     if (!bearer.startsWith("Bearer ") || bearer.length > 8192 || key.isBlank() || key.length > 8192) throw EngineException(401)
     if (profile !in 1..6) throw EngineException(400)
+    val accountBase = configuredHomeAccountBase() ?: throw EngineException(503, "nuvio_account_unavailable")
     fun request(path: String, post: Boolean = false): com.google.gson.JsonElement {
-        val builder = Request.Builder().url(ACCOUNT_BASE + path).header("Authorization", bearer).header("apikey", key)
+        val builder = Request.Builder().url(accountBase + path).header("Authorization", bearer).header("apikey", key)
         if (post) builder.post("{}".toRequestBody("application/json".toMediaType()))
         return backend.newCall(builder.build()).execute().use(::readJson)
     }

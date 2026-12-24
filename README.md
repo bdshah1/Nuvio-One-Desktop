@@ -242,3 +242,7 @@ This is an unofficial fork. It is **not affiliated with or endorsed by NuvioMedi
 This app is a client-side player. It does not host, store or distribute any media, and it ships with no channels, playlists or content sources. Only use sources you own or are authorized to access. Nuvio's [legal and DMCA information](https://github.com/NuvioMedia/NuvioTV#legal--dmca) applies here too.
 
 Licensed under the **GNU General Public License v3.0**, like upstream Nuvio. See [LICENSE](LICENSE). If you share a build, share its source too.
+
+## Home Provider deployment
+
+Set `NUVIO_HOME_ACCOUNT_URL` in the Provider, web-media, and web-music service environments to the trusted HTTPS origin of your Home account backend. The origin accepts an optional port. Keep credentials, path, query, and fragment out of the URL. Authenticated routes require this setting.

@@ -17,10 +17,10 @@ import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.Semaphore
 
-private const val HOME_ACCOUNT_BASE = "https://home-account.example.invalid"
-
 internal class AccountRoutes(
-    private val service: AccountService, private val linkSync: Boolean, private val homeBase: String = HOME_ACCOUNT_BASE
+    private val service: AccountService,
+    private val linkSync: Boolean,
+    private val homeBase: String? = configuredHomeAccountBase(),
 ) {
     private val json = Gson()
     private val slots = Semaphore(4)
@@ -126,7 +126,8 @@ internal class AccountRoutes(
             ?: throw EngineException(401, "nuvio_authentication_required")
 
         private fun request(path: String, body: JsonObject? = null): JsonElement {
-            val builder = Request.Builder().url(homeBase + path).header("Authorization", bearer).header("apikey", key)
+            val accountBase = homeBase ?: throw EngineException(503, "nuvio_account_unavailable")
+            val builder = Request.Builder().url(accountBase + path).header("Authorization", bearer).header("apikey", key)
             if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
             return http.newCall(builder.build()).execute().use { response ->
                 if (response.code in setOf(401, 403)) throw EngineException(401, "nuvio_authentication_required")

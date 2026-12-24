@@ -5,6 +5,7 @@ from media_service import jpeg_dimensions, webp_dimensions
 import http.client
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -19,10 +20,31 @@ from media_service import (
     LONG_VOD_MANIFEST_LIMIT, MEDIA_LIMIT, MEDIA_MANIFEST_LIMIT, MASTER_MANIFEST_LIMIT,
     MEDIA_LINE_LIMIT, MIME_HLS, PREFIX, PROFILE_SESSION_LIMIT, SESSION_TTL,
     MediaService, PinnedHttps, ServiceError, Session, TargetBudget, Upstream, build_master,
-    checked_url, configured_bind, configured_internal_key, fetch,
+    checked_url, configured_bind, configured_internal_key, fetch, home_account_connection, home_json,
     media_cookie, parse_segments, resolve_public, resolve_video, rewrite_compact_media, rewrite_media, validate_content_range,
     validate_profile, validate_range,
 )
+
+
+class HomeAccountConfigurationTests(unittest.TestCase):
+    def test_configured_origin_uses_its_https_host_and_port(self):
+        with (
+            patch.dict(os.environ, NUVIO_HOME_ACCOUNT_URL="https://account.example.invalid:8443/"),
+            patch("media_service.http.client.HTTPSConnection") as connection,
+        ):
+            self.assertIs(home_account_connection(3), connection.return_value)
+            self.assertEqual(connection.call_args.args, ("account.example.invalid",))
+            self.assertEqual(connection.call_args.kwargs["port"], 8443)
+
+    def test_invalid_config_never_opens_a_connection(self):
+        invalid = ("", "http://account.example.invalid", "https://user@account.example.invalid",
+                   "https://account.example.invalid/path", "https://account.example.invalid:99999")
+        with patch("media_service.http.client.HTTPSConnection") as connection:
+            for origin in invalid:
+                with self.subTest(origin=origin), patch.dict(os.environ, NUVIO_HOME_ACCOUNT_URL=origin):
+                    with self.assertRaises(ServiceError):
+                        home_json("/auth/v1/user", "Bearer fixture", "fixture-key")
+            connection.assert_not_called()
 
 
 VIDEO = "aqz-KE-bpKQ"
@@ -1148,4 +1170,3 @@ class StoryboardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

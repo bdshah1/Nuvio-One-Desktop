@@ -116,8 +116,9 @@ class Authority:
         self.api_key = api_key
 
     def call(self, rpc, fields, maximum):
-        conn = http.client.HTTPSConnection(media.HOME_ACCOUNT_HOST, timeout=3, context=media.TLS)
+        conn = None
         try:
+            conn = media.home_account_connection(3)
             conn.request("POST", "/rest/v1/rpc/" + rpc,
                          json.dumps(fields),
                          {"Content-Type": "application/json", "apikey": self.api_key})
@@ -133,7 +134,8 @@ class Authority:
         except (OSError, ValueError, http.client.HTTPException):
             raise fail(503, "voice_authority_unavailable") from None
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def __call__(self, token, alias=None):
         if alias is None:

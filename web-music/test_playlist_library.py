@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -63,7 +64,10 @@ class PlaylistTests(unittest.TestCase):
                 self.route = route
             def getresponse(self): return Context()
             def close(self): pass
-        with patch("playlist_library.http.client.HTTPSConnection", Connection):
+        with (
+            patch.dict(os.environ, NUVIO_HOME_ACCOUNT_URL="https://account.example.invalid"),
+            patch("media_service.http.client.HTTPSConnection", Connection),
+        ):
             with self.assertRaises(media.ServiceError) as denied:
                 rpc("nuvio_music_library", {}, "key", "Bearer fixture")
             self.assertEqual(denied.exception.status, 409)

@@ -40,8 +40,9 @@ def rpc(function, body, key, bearer=None):
         raise media.ServiceError(400, "invalid_playlist_request") from None
     if len(data) > MAX_REQUEST:
         raise media.ServiceError(413, "body_too_large")
-    conn = http.client.HTTPSConnection(media.HOME_ACCOUNT_HOST, timeout=15, context=media.TLS)
+    conn = None
     try:
+        conn = media.home_account_connection(15)
         conn.request("POST", "/rest/v1/rpc/" + function, data, headers)
         with conn.getresponse() as response:
             raw = response.read(MAX_RESPONSE + 1)
@@ -65,7 +66,8 @@ def rpc(function, body, key, bearer=None):
     except (OSError, ValueError, http.client.HTTPException):
         raise media.ServiceError(503, "playlist_authority_unavailable") from None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 class PlaylistLibrary:
