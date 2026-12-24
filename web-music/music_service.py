@@ -470,6 +470,15 @@ class MusicService:
                     if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]
         finally:self.catalog_slots.release()
 
+    def playlist_tracks(self,playlist_id):
+        if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
+        try:
+            page=self.public_catalog.page({"action":"collection","kind":"playlist","id":playlist_id})
+            return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
+                     "duration":card.get("duration") or 0,**{key:card[key] for key in ("album","year") if card.get(key)}} for row in page["rows"] for card in row["items"]
+                    if card.get("kind")=="song" and card.get("provider")=="youtube"][:500]
+        finally:self.catalog_slots.release()
+
 def cookie_value(headers):
     values=[v.split("=",1)[1].strip() for line in headers.get_all("Cookie",[]) for field in line.split(";") if (v:=field.strip()).startswith(COOKIE+"=")]
     return values[0] if len(values)==1 and re.fullmatch(r"[a-f0-9]{64}",values[0]) else None
@@ -619,7 +628,7 @@ def main():
     from cast_sources import factory as cast_source_factory
     cast=None
     try:
-        cast=configure_cast(service.owner_verifier,cast_source_factory(service,select_hls),service.radio_tracks)
+        cast=configure_cast(service.owner_verifier,cast_source_factory(service,select_hls),service.radio_tracks,service.playlist_tracks)
     except Exception:
         # Cast is optional and must fail closed without interrupting Music.
         print("LAN Cast initialization failed",flush=True)

@@ -478,13 +478,14 @@ class Session:
 
 
 class Controller:
-    def __init__(self, base, devices, owner_verifier, source_for, radio_tracks=None, dlna=None):
+    def __init__(self, base, devices, owner_verifier, source_for, radio_tracks=None, dlna=None, playlist_tracks=None):
         parsed = urlsplit(base)
         if parsed.scheme != "http" or not private_host(parsed.hostname) or not parsed.port or parsed.path or parsed.query or parsed.fragment or parsed.username:
             raise ValueError("Cast media base must be a private LAN IP and port")
         self.base, self.devices, self.verify, self.source_for = base, devices, owner_verifier, source_for
         self.radio_tracks = radio_tracks
         self.dlna = dlna
+        self.playlist_tracks = playlist_tracks
         self.sessions = {}
         self.reservations = {}
         self.reservation_owners = {}
@@ -2201,7 +2202,7 @@ def serve(controller, bind, port, ingress_key, voice=None):
     return server
 
 
-def configured(owner_verifier, source_for, radio_tracks=None):
+def configured(owner_verifier, source_for, radio_tracks=None, playlist_tracks=None):
     base = os.environ.get("MUSIC_CAST_LAN_BASE", "")
     hosts = [host.strip() for host in os.environ.get("MUSIC_CAST_HOSTS", "").split(",") if host.strip()]
     secret_file = os.environ.get("MUSIC_CAST_INGRESS_KEY_FILE", "")
@@ -2227,7 +2228,7 @@ def configured(owner_verifier, source_for, radio_tracks=None):
         dlna = HomeAssistant.configured(os.environ)
     except (KeyError, OSError, ValueError):
         print("HA DLNA initialization failed", flush=True)
-    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks, dlna=dlna)
+    controller = Controller(base, Devices(hosts, allowed), verify, source_for, radio_tracks, dlna=dlna, playlist_tracks=playlist_tracks)
     voice = None
     if os.environ.get("MUSIC_VOICE_ENABLED") == "1":
         try:

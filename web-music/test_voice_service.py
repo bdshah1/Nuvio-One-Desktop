@@ -449,6 +449,84 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.request("GET", VOICE_PREFIX + "jobs/" + str(uuid.uuid4()))[0], 404)
         self.source.assert_not_called()
 
+    def test_catalog_playlist_alias_resolves_ordered_duplicates_and_large_queue(self):
+        playlist_id = str(uuid.uuid4())
+        grant_id = str(uuid.uuid4())
+        row = {
+            "grant_id": grant_id,
+            "account_id": ACCOUNT,
+            "profile_uuid": PROFILE,
+            "profile_index": 1,
+            "receiver_id": DEVICE,
+            "title": "Fixture Online Mix",
+            "playlist_id": playlist_id,
+            "entries": [{
+                "listId": playlist_id,
+                "catalogId": "VLPLfixture1234",
+                "provider": "youtube",
+                "kind": "playlist",
+            }],
+        }
+        preset = Preset.from_row(row)
+        self.assertEqual(preset.catalog_playlist_id, "VLPLfixture1234")
+        self.authority.side_effect = None
+        self.authority.return_value = preset
+        # 500 tracks with intentional duplicate video IDs in exact order.
+        tracks = [
+            {"video": f"vid{i % 250:08d}", "title": f"Track {i}", "artist": "Artist", "duration": 180}
+            for i in range(500)
+        ]
+        self.controller.playlist_tracks = Mock(return_value=tracks)
+        job = self.voice.submit(AUTH, {**self.body(), "alias": "Fixture Online Mix"})
+        self.assertEqual(self.terminal(job), {"jobId": job["jobId"], "state": "playing", "error": None})
+        self.controller.playlist_tracks.assert_called_once_with("VLPLfixture1234")
+        self.source.assert_called_once()
+        self.assertEqual(self.source.call_args.kwargs["voice"], True)
+        descriptor = self.source.call_args.args[1]
+        self.assertEqual(descriptor["kind"], "music")
+        self.assertEqual(descriptor["video"], tracks[0]["video"])
+        self.assertEqual(len(descriptor["queue"]), 499)
+        self.assertEqual([t["video"] for t in descriptor["queue"]], [t["video"] for t in tracks[1:]])
+        self.authority.mark_verified.assert_called_once_with(TOKEN, "Fixture Online Mix", grant_id)
+
+    def test_catalog_playlist_rejects_invalid_rows_empty_and_revoked_recheck(self):
+        playlist_id = str(uuid.uuid4())
+        bad_album = {
+            "grant_id": str(uuid.uuid4()),
+            "account_id": ACCOUNT,
+            "profile_uuid": PROFILE,
+            "profile_index": 1,
+            "receiver_id": DEVICE,
+            "title": "Bad Album",
+            "playlist_id": playlist_id,
+            "entries": [{"listId": playlist_id, "catalogId": "MPREb_1234", "provider": "youtube", "kind": "album"}],
+        }
+        with self.assertRaises(ServiceError):
+            Preset.from_row(bad_album)
+        bad_id = {
+            **bad_album,
+            "entries": [{"listId": playlist_id, "catalogId": "../bad", "provider": "youtube", "kind": "playlist"}],
+        }
+        with self.assertRaises(ServiceError):
+            Preset.from_row(bad_id)
+
+        preset = Preset(str(uuid.uuid4()), (ACCOUNT, PROFILE), 1, DEVICE, None, "Empty Mix",
+                        playlist_id=playlist_id, catalog_playlist_id="VLPLempty1234")
+        self.authority.side_effect = None
+        self.authority.return_value = preset
+        self.controller.playlist_tracks = Mock(return_value=[])
+        empty_job = self.voice.submit(AUTH, {**self.body(), "alias": "Empty Mix"})
+        self.assertEqual(self.terminal(empty_job)["error"], "shared_playlist_empty")
+
+        # Revocation during recheck must stop playback and fail with voice_unauthorized.
+        self.controller.playlist_tracks = Mock(return_value=[
+            {"video": "vid00000001", "title": "Track 1", "artist": "Artist", "duration": 180}
+        ])
+        self.authority.side_effect = [preset, ServiceError(401, "voice_unauthorized")]
+        revoked_job = self.voice.submit(AUTH, {**self.body(), "alias": "Revoked Mix"})
+        self.assertEqual(self.terminal(revoked_job)["error"], "voice_unauthorized")
+        self.release.assert_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,6 +70,7 @@ class Preset:
     retained_id: str | None = None
     radio_seeds: tuple = ()
     playlist_id: str | None = None
+    catalog_playlist_id: str | None = None
     entries: tuple = field(default=(), compare=False)
 
     @classmethod
@@ -78,6 +79,19 @@ class Preset:
             if row.get("playlist_id") is not None:
                 playlist=uuid_for(row["playlist_id"])
                 entries=row["entries"]
+                if (isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
+                        and set(entries[0]) == {"listId", "catalogId", "provider", "kind"}
+                        and entries[0].get("listId") == playlist
+                        and entries[0].get("provider") == "youtube"
+                        and entries[0].get("kind") == "playlist"
+                        and isinstance(entries[0].get("catalogId"), str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]{3,160}", entries[0]["catalogId"])):
+                    grant = cls(uuid_for(row["grant_id"]), (uuid_for(row["account_id"]), uuid_for(row["profile_uuid"])),
+                                row["profile_index"], uuid_for(row["receiver_id"]), None, row["title"],
+                                playlist_id=playlist, catalog_playlist_id=entries[0]["catalogId"])
+                    if type(grant.profile) is not int or not 1 <= grant.profile <= 6 or not isinstance(grant.title, str) or not 1 <= len(grant.title) <= 200:
+                        raise ValueError()
+                    return grant
                 grant=cls(uuid_for(row["grant_id"]), (uuid_for(row["account_id"]),uuid_for(row["profile_uuid"])),
                           row["profile_index"],uuid_for(row["receiver_id"]),None,row["title"],playlist_id=playlist,
                           entries=tuple(entries))
@@ -338,23 +352,43 @@ class Voice:
         transient_source = ("no_browser_hls", "media_unavailable", "cast_source_unavailable")
         try:
             if preset.playlist_id:
-                if not preset.entries:
-                    raise fail(422, "shared_playlist_empty")
-                if all(entry.get("backendId") for entry in preset.entries):
-                    descriptor = {"kind":"music-shared", "id":preset.entries[0]["id"], "playlistId":preset.playlist_id,
-                                  "sharedRows":preset.entries}
-                else:
-                    from cast_service import music_queue_items
-                    tracks = [entry.get("track", {}) for entry in preset.entries]
-                    songs = music_queue_items([{"video":track.get("id"),"title":str(track.get("title") or "")[:200],
-                                                 "artist":str(track.get("artist") or "")[:200],"duration":track.get("duration") or 0,
-                                                 "album":track.get("album"),"year":track.get("year")}
-                                                for track in tracks if track.get("provider")=="youtube"])
-                    if not songs:
+                if preset.catalog_playlist_id:
+                    if not self.controller.playlist_tracks:
+                        raise fail(503, "catalog_unavailable")
+                    catalog_started = time.monotonic()
+                    try:
+                        tracks = self.controller.playlist_tracks(preset.catalog_playlist_id)
+                    except media.ServiceError as error:
+                        if error.code not in ("catalog_busy", "catalog_unavailable") or time.monotonic() + 75 >= deadline:
+                            raise
+                        self.wait(1)
+                        tracks = self.controller.playlist_tracks(preset.catalog_playlist_id)
+                    if not tracks:
                         raise fail(422, "shared_playlist_empty")
-                    playlist_track_title=songs[0]["title"]
-                    descriptor = {"kind":"music", "id":preset.id.replace("-", ""), "profile":preset.profile,
-                                  "video":songs[0]["video"], "queue":songs[1:]}
+                    timings["catalogMs"] = round((time.monotonic() - catalog_started) * 1000)
+                    from cast_service import music_queue_items
+                    songs = music_queue_items(tracks)
+                    playlist_track_title = songs[0]["title"]
+                    descriptor = {"kind": "music", "id": preset.id.replace("-", ""), "profile": preset.profile,
+                                  "title": songs[0]["title"], "video": songs[0]["video"], "queue": songs[1:]}
+                else:
+                    if not preset.entries:
+                        raise fail(422, "shared_playlist_empty")
+                    if all(entry.get("backendId") for entry in preset.entries):
+                        descriptor = {"kind":"music-shared", "id":preset.entries[0]["id"], "playlistId":preset.playlist_id,
+                                      "sharedRows":preset.entries}
+                    else:
+                        from cast_service import music_queue_items
+                        tracks = [entry.get("track", {}) for entry in preset.entries]
+                        songs = music_queue_items([{"video":track.get("id"),"title":str(track.get("title") or "")[:200],
+                                                     "artist":str(track.get("artist") or "")[:200],"duration":track.get("duration") or 0,
+                                                     "album":track.get("album"),"year":track.get("year")}
+                                                    for track in tracks if track.get("provider")=="youtube"])
+                        if not songs:
+                            raise fail(422, "shared_playlist_empty")
+                        playlist_track_title=songs[0]["title"]
+                        descriptor = {"kind":"music", "id":preset.id.replace("-", ""), "profile":preset.profile,
+                                      "title":songs[0]["title"], "video":songs[0]["video"], "queue":songs[1:]}
                 def prepare_source(owner, description, headers):
                     return self.source_for(owner, description, headers, voice=True, deadline=deadline)
             elif preset.retained_id:
