@@ -10,7 +10,7 @@ import media_service as media
 MAX_REQUEST = 2 * 1024 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
 ACTIONS = frozenset(("read", "detail", "create", "rename", "delete", "save", "add",
-                     "remove", "reorder", "edit", "like", "artist", "migrate", "retry", "access", "voice"))
+                     "remove", "reorder", "edit", "like", "artist", "migrate", "retry", "access", "voice", "share-link"))
 ERRORS = {
     "playlist_duplicate": 409, "playlist_conflict": 409, "playlist_busy": 409,
     "playlist_operation_conflict": 409, "playlist_alias_conflict": 409,

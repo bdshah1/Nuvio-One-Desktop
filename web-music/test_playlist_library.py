@@ -32,6 +32,11 @@ class PlaylistTests(unittest.TestCase):
         library.request("Bearer fixture", "key", 1, PROFILE, {"action":"edit","listId":LIST,
             "name":"Revised","entryIds":[ENTRY],"expectedRevision":3,"operationId":"edit"})
         self.assertEqual(calls[-1][1]["p_request"]["entryIds"], [ENTRY])
+        collection = {"provider": "youtube", "kind": "playlist", "id": "VLPLfixture", "title": "Fixture Mix"}
+        library.request("Bearer fixture", "key", 1, PROFILE,
+                        {"action": "share-link", "collection": collection, "operationId": "share"})
+        self.assertEqual(calls[-1][1]["p_request"],
+                         {"action": "share-link", "collection": collection, "operationId": "share"})
         with self.assertRaises(media.ServiceError) as denied:
             library.request("Bearer fixture", "key", 1, PROFILE, {"action": "resolve-many"})
         self.assertEqual(denied.exception.code, "invalid_playlist_request")

@@ -462,8 +462,8 @@ class Voice:
                 if preset.playlist_id:
                     data["persistentMusic"] = True
                     data["playlist"] = {
-                        "kind": "youtube" if preset.catalog_playlist_id else "library",
-                        "id": preset.catalog_playlist_id or preset.playlist_id,
+                        "kind": "library",
+                        "id": preset.playlist_id,
                         "title": preset.title,
                     }
                 try:

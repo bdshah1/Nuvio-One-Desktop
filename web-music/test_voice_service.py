@@ -492,7 +492,7 @@ class VoiceTests(unittest.TestCase):
         self.authority.mark_verified.assert_called_once_with(TOKEN, "Fixture Online Mix", grant_id)
         active = self.controller.active(PRESET.owner)
         self.assertEqual(len(active), 1)
-        expected_playlist = {"kind": "youtube", "id": "VLPLfixture1234", "title": "Fixture Online Mix"}
+        expected_playlist = {"kind": "library", "id": playlist_id, "title": "Fixture Online Mix"}
         self.assertTrue(active[0]["persistentMusic"])
         self.assertEqual(active[0]["playlist"], expected_playlist)
         session = next(iter(self.controller.sessions.values()))
