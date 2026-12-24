@@ -1,5 +1,6 @@
 import http.client
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from cast_service import Controller, Source, serve
 from media_service import MIME_HLS, ServiceError
+from music_service import MusicService
 from test_cast_service import DEVICE, MARKER, FakeDevices
 from voice_service import Authority, Preset, Voice, START_PATH, ALIASES_PATH, VOICE_PREFIX, RADIO_START_CACHE_SECONDS
 
@@ -526,6 +528,37 @@ class VoiceTests(unittest.TestCase):
         revoked_job = self.voice.submit(AUTH, {**self.body(), "alias": "Revoked Mix"})
         self.assertEqual(self.terminal(revoked_job)["error"], "voice_unauthorized")
         self.release.assert_called()
+
+    def test_catalog_playlist_alias_uses_actual_catalog_detail_contract(self):
+        playlist_id = str(uuid.uuid4())
+        grant_id = str(uuid.uuid4())
+        preset = Preset(grant_id, (ACCOUNT, PROFILE), 1, DEVICE, None, "Fixture Online Mix",
+                        playlist_id=playlist_id, catalog_playlist_id="VLPLfixture1234")
+        self.authority.side_effect = None
+        self.authority.return_value = preset
+        fake_client = Mock()
+        fake_client.get_playlist.return_value = {
+            "title": "Fixture Online Mix",
+            "trackCount": 2,
+            "tracks": [
+                {"videoId": "vid00000001", "title": "First", "artists": [{"name": "Artist 1"}], "duration_seconds": 180},
+                {"videoId": "vid00000002", "title": "Second", "artists": [{"name": "Artist 2"}], "duration": "3:30"},
+            ],
+        }
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        service = MusicService(tmpdir.name)
+        self.addCleanup(service.download.closed.set)
+        service.public_catalog.client_factory = lambda: fake_client
+        self.controller.playlist_tracks = service.playlist_tracks
+        job = self.voice.submit(AUTH, {**self.body(), "alias": "Fixture Online Mix"})
+        self.assertEqual(self.terminal(job), {"jobId": job["jobId"], "state": "playing", "error": None})
+        fake_client.get_playlist.assert_called_once_with("PLfixture1234", limit=501)
+        descriptor = self.source.call_args.args[1]
+        self.assertEqual(descriptor["video"], "vid00000001")
+        self.assertEqual([t["video"] for t in descriptor["queue"]], ["vid00000002"])
+        self.assertEqual(descriptor["queue"][0]["duration"], 210)
+        self.authority.mark_verified.assert_called_once_with(TOKEN, "Fixture Online Mix", grant_id)
 
 
 if __name__ == "__main__":
