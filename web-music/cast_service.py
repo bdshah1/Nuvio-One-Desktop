@@ -14,7 +14,7 @@ from pathlib import Path
 import media_service as media
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 from voice_service import Authority, Voice, ALIASES_PATH, JOB_PATH, START_PATH, VOICE_PREFIX
-from ha_dlna import HomeAssistant, movie_playlist, shifted_movie_playlist
+from ha_dlna import HomeAssistant, movie_playlist, shifted_movie_playlist, prime_airplay_movie
 
 CONTROL = "/cast/web"
 MEDIA = "/cast/media"
@@ -1070,6 +1070,8 @@ class Controller:
                 session.url = session.dlna_movie_variant
                 cast.timeline_offset = None
             session.dlna_loaded_urls.add(session.url)
+            if cast.renderer.kind == "airplay":
+                prime_airplay_movie(session.url, position)
         session.started = True
         session.started_at = time.monotonic()
         session.cast.media_controller.play_media(session.url, session.source.mime, title=session.title,

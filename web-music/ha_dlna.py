@@ -111,6 +111,31 @@ def shifted_movie_playlist(variant_url, position):
     return url, offset
 
 
+def prime_airplay_movie(variant_url, position):
+    """Fill the initial relay window before pyatv's short startup poll."""
+    path = urlsplit(variant_url)
+    match = re.fullmatch(r"(a\d{1,2}-v\d{3,4})(?:-start(\d{1,5}))?\.m3u8", path.path.rsplit("/", 1)[-1])
+    if not match or not path.path.startswith("/iptv/cast/access/") or path.query or path.fragment:
+        raise fault("cast_source_unavailable")
+    rendition, shifted = match.groups()
+    start = int(shifted or 0)
+    target = int(position // 2) * 2 if not shifted else start
+    deadline = time.monotonic() + 50
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            for second in dict.fromkeys((start, target)):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise fault("cast_source_unavailable")
+                segment = urljoin(variant_url, f"{rendition}-{second}.ts")
+                with client.get(segment, timeout=(3, remaining), allow_redirects=False, stream=True) as response:
+                    if response.status_code != 200 or not response.raw.read(1):
+                        raise fault("cast_source_unavailable")
+    except (requests.RequestException, ValueError, OSError):
+        raise fault("cast_source_unavailable") from None
+
+
 @dataclass(frozen=True)
 class Renderer:
     id: str
@@ -743,7 +768,7 @@ class AirPlayMedia:
             state = "BUFFERING" if not ready or receiver.pending_seek is not None else "PAUSED" if info.get("rate") == 0 else "PLAYING"
             return SimpleNamespace(content_id=receiver.expected_url, player_state=state, idle_reason=None,
                                    adjusted_current_time=receiver.last_position, duration=receiver.last_duration)
-        reason = "ERROR" if receiver.failed else "FINISHED" if receiver.last_duration and receiver.last_position >= receiver.last_duration - 3 else "CANCELLED" if receiver.session_uuid else None
+        reason = "ERROR" if receiver.failed or (receiver.finished.is_set() and receiver.expected_url and not receiver.last_duration) else "FINISHED" if receiver.last_duration and receiver.last_position >= receiver.last_duration - 3 else "CANCELLED" if receiver.session_uuid else None
         return SimpleNamespace(content_id=receiver.expected_url if not info and receiver.finished.is_set() else None,
                                player_state="IDLE" if receiver.finished.is_set() else "BUFFERING", idle_reason=reason,
                                adjusted_current_time=receiver.last_position, duration=receiver.last_duration)

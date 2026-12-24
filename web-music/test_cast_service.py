@@ -16,7 +16,7 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,cast_subtitle,factory
 from media_service import MIME_HLS, ServiceError, Upstream
-from ha_dlna import AirPlayReceiver, DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist
+from ha_dlna import AirPlayReceiver, DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist, prime_airplay_movie
 from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -1869,7 +1869,7 @@ class AirPlayTests(unittest.TestCase):
         source = Source(MIME_HLS, external="/iptv/cast/access/fixture/secret/a0.m3u8", release=Mock())
         controller = Controller("http://10.54.8.15:58103", FakeDevices(), lambda *_: OWNER, lambda *_: source, dlna=self.api)
         self.addCleanup(controller.close)
-        with patch("cast_service.movie_playlist", side_effect=lambda url:url):
+        with patch("cast_service.movie_playlist", side_effect=lambda url:url), patch("cast_service.prime_airplay_movie"):
             prepared = controller.prepare(OWNER, {"device":self.renderer.id,"title":"Fixture","source":{"kind":"relay-vod"},"persistentVideo":True}, {})
             session = controller.owned(prepared["id"], OWNER)
             controller.start(session, 0, True)
@@ -1879,6 +1879,19 @@ class AirPlayTests(unittest.TestCase):
         self.assertEqual(controller.active(OWNER)[0]["device"]["kind"], "airplay")
         controller.disconnect_device(OWNER,self.renderer.id)
         source.release.assert_called_once()
+
+    def test_airplay_prebuffers_initial_and_resume_relay_segments(self):
+        base = "http://10.54.8.15:58103/iptv/cast/access/id/secret/"
+        with patch("ha_dlna.requests.Session") as factory:
+            client=factory.return_value.__enter__.return_value
+            response=client.get.return_value.__enter__.return_value
+            response.status_code=200
+            response.raw.read.return_value=b"G"
+            prime_airplay_movie(base+"a0-v720.m3u8", 333)
+            self.assertEqual([call.args[0] for call in client.get.call_args_list], [base+"a0-v720-0.ts",base+"a0-v720-332.ts"])
+            client.get.reset_mock()
+            prime_airplay_movie(base+"a0-v720-start332.m3u8",0)
+            self.assertEqual([call.args[0] for call in client.get.call_args_list], [base+"a0-v720-332.ts"])
 
 
 if __name__ == "__main__":
