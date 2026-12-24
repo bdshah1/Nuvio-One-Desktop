@@ -146,6 +146,7 @@ class Renderer:
     kind: str = "dlna"
     address: str | None = None
     other_peer: str | None = None
+    audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,15 +204,18 @@ class HomeAssistant:
             kind = row.get("kind", "dlna")
             address = row.get("address")
             other_peer = row.get("otherPeer")
+            audio = row.get("audio", False)
             if kind not in ("dlna", "airplay") or (other_peer is not None and (not isinstance(other_peer, str) or not ENTITY.fullmatch(other_peer))):
                 raise ValueError("Invalid HA renderer transport")
+            if type(audio) is not bool or (audio and kind != "airplay"):
+                raise ValueError("Invalid HA renderer audio capability")
             if kind == "airplay":
                 if not isinstance(address, str) or not ipaddress.IPv4Address(address).is_private:
                     raise ValueError("AirPlay requires a fixed private address")
             elif address is not None or other_peer is not None:
                 raise ValueError("Invalid DLNA renderer fields")
             identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, "nuvio-ha-dlna:" + entity))
-            self.renderers[identifier] = Renderer(identifier, entity, name, cast_id, peer, kind, address, other_peer)
+            self.renderers[identifier] = Renderer(identifier, entity, name, cast_id, peer, kind, address, other_peer, audio)
             self.entities.update((entity, peer))
             if other_peer:
                 self.entities.add(other_peer)
@@ -315,7 +319,8 @@ class HomeAssistant:
     def list(self):
         with self.lock:
             now = time.monotonic()
-            return [{"id": renderer.id, "name": renderer.name, "kind": renderer.kind, "castId": renderer.cast_id}
+            return [{"id": renderer.id, "name": renderer.name, "kind": renderer.kind, "castId": renderer.cast_id,
+                     **({"audio": True} if renderer.audio else {})}
                     for renderer in self.renderers.values()
                     if renderer.id in self.cache and self.cache[renderer.id][0] is not None
                     and self.cache[renderer.id][0].state in AVAILABLE and now - self.cache[renderer.id][1] <= 15]

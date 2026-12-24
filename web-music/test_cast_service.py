@@ -1863,6 +1863,49 @@ class AirPlayTests(unittest.TestCase):
         self.assertEqual(status.player_state, "PLAYING")
         self.receiver.stop_owned("http://relay/cast/fixture")
 
+    def test_audio_opt_in_advances_airplay_urls_and_disconnects(self):
+        airplay = Mock()
+        renderer = {"id":self.renderer.id,"name":self.renderer.name,"kind":"airplay","castId":DEVICE}
+        airplay.list.return_value = [renderer]
+        airplay.physical_id.side_effect = lambda device: DEVICE if device == self.renderer.id else device
+        airplay.renderers = {self.renderer.id:self.renderer}
+        cast = Mock(can_seek=True)
+        cast.status = SimpleNamespace(app_id=None, volume_level=None, volume_muted=None)
+        airplay.connect.return_value = cast
+        items = (("track0001.m4a","First","Artist",60), ("track0002.m4a","Second","Artist",60))
+        source = Source("audio/mp4", entry=items[0][0], native_items=items, release=Mock())
+        controller = Controller("http://10.54.8.3:8090", FakeDevices(), Mock(), Mock(return_value=source), dlna=airplay)
+        self.addCleanup(controller.close)
+        data = {"device":self.renderer.id, "title":"First", "source":{"kind":"music-retained","id":"fixture"},
+                "persistentMusic":True}
+        with self.assertRaises(ServiceError):
+            controller.prepare(OWNER,data,{})
+        renderer["audio"] = True
+        grant = controller.prepare(OWNER,data,{})
+        session = controller.owned(grant["id"], OWNER)
+        media = cast.media_controller
+        def report(url, state, reason=None, position=0):
+            media.status = SimpleNamespace(content_id=url, player_state=state, idle_reason=reason,
+                                           adjusted_current_time=position, duration=60)
+        media.play_media.side_effect = lambda url, *args, **kwargs: report(url,"PLAYING")
+        controller.start(session,0,True)
+        first = session.url
+        self.assertTrue(first.endswith("track0001.m4a"))
+        self.assertEqual(controller.status(session)["state"],"playing")
+        report(first,"IDLE","FINISHED",60)
+        self.assertEqual(controller.status(session)["state"],"loading")
+        second = session.url
+        self.assertTrue(second.endswith("track0002.m4a"))
+        self.assertEqual(controller.status(session)["queueOffset"],1)
+        controller.command(session,"previous",None)
+        self.assertEqual(session.url,first)
+        controller.command(session,"next",None)
+        self.assertEqual(session.url,second)
+        controller.disconnect_device(OWNER,self.renderer.id)
+        cast.stop_owned.assert_called_once_with(second)
+        source.release.assert_called_once()
+        media.queue_next.assert_not_called()
+
     def test_controller_routes_video_to_airplay_and_disconnects_by_device(self):
         self.api.list.return_value = [{"id":self.renderer.id,"name":self.renderer.name,"kind":"airplay","castId":DEVICE}]
         self.api.physical_id.side_effect = lambda device: DEVICE if device == self.renderer.id else device

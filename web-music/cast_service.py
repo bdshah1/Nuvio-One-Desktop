@@ -430,6 +430,7 @@ class Session:
     disconnect_retry_at: float = 0
     max_lifetime: float = MAX_SECONDS
     dlna: bool = False
+    airplay_audio: bool = False
     dlna_movie_variant: str | None = None
     dlna_loaded_urls: set = field(default_factory=set)
     takeover: bool = False
@@ -681,11 +682,12 @@ class Controller:
             raise fault(400, "invalid_cast_source")
         music = self.music_kind(kind, descriptor.get("mime"))
         video = self.video_kind(kind, descriptor.get("mime"))
-        if (persistent_music and (dlna or not music)) or (persistent_video and not video) or (replace_id and (not music and not video)):
+        airplay_audio = selected.get("kind") == "airplay" and selected.get("audio") is True and music
+        if (persistent_music and (not music or (dlna and not airplay_audio))) or (persistent_video and not video) or (replace_id and (not music and not video)):
             raise fault(400, "invalid_cast_source")
         if descriptor.get("subtitle") is not None and kind not in ("relay-vod","onetube"):
             raise fault(422,"cast_subtitle_unavailable")
-        if dlna and (kind not in ("relay", "relay-vod", "onetube", "local") or (kind == "local" and descriptor.get("mime") != "video/mp4")):
+        if dlna and not airplay_audio and (kind not in ("relay", "relay-vod", "onetube", "local") or (kind == "local" and descriptor.get("mime") != "video/mp4")):
             raise fault(422, "cast_dlna_video_only")
         radio=radio_station(descriptor.get("radio"),queue)
         if radio and (kind!="music" or not self.radio_tracks):
@@ -775,7 +777,7 @@ class Controller:
                 else:
                     prepared_descriptor = descriptor
                 source = (source_for or self.source_for)(owner, prepared_descriptor, headers)
-            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, takeover=takeover,
+            session = Session(owner, device, title, source, source_key=source_key, kind=kind, radio=radio, dlna=dlna, airplay_audio=airplay_audio, takeover=takeover,
                               persistent_music=persistent_music, persistent_video=persistent_video, replaces_id=replace_id)
             if radio and not source.next_music:
                 raise fault(422,"cast_source_unavailable")
@@ -1054,12 +1056,16 @@ class Controller:
 
     def load(self, session, position, autoplay):
         if session.source.native_items:
-            try:
-                self.load_native_queue(session, position, autoplay)
-                return
-            except media.ServiceError:
-                if not session.source.online_queue or session.queue_offset!=0:raise
-                self.sequential_music(session)
+            if session.airplay_audio:
+                entry, session.title, _, _ = session.source.native_items[session.queue_offset]
+                session.url = self.base + session.prefix + entry
+            else:
+                try:
+                    self.load_native_queue(session, position, autoplay)
+                    return
+                except media.ServiceError:
+                    if not session.source.online_queue or session.queue_offset!=0:raise
+                    self.sequential_music(session)
         if session.dlna and session.dlna_movie_variant:
             cast = session.cast
             # HA's idle feature mask may omit SEEK even on a capable device.
@@ -1083,6 +1089,21 @@ class Controller:
         session.started_at = session.touched = time.monotonic()
         session.relay_last_motion = session.relay_sample_at = session.started_at
         session.wants_playback = autoplay
+
+    def step_airplay_queue(self, session, offset):
+        previous = (session.queue_offset, session.url, session.title, session.loaded,
+                    session.last_position, session.last_duration)
+        session.queue_offset = offset
+        session.loaded = False
+        session.last_position = session.last_duration = 0
+        try:
+            self.load(session, 0, session.wants_playback)
+        except Exception:
+            (session.queue_offset, session.url, session.title, session.loaded,
+             session.last_position, session.last_duration) = previous
+            raise
+        if session.radio:
+            session.radio.waiting_since = 0
 
     def sequential_music(self,session):
         queue=session.source.online_queue
@@ -1156,6 +1177,12 @@ class Controller:
                 return {"queueLength":count}
             if expected!=count or count+len(tracks)>MAX_QUEUE+1:raise fault(409,"invalid_cast_queue")
             status=self.update_native_queue(session)
+            if session.airplay_audio:
+                if session.disconnect_pending or not status or status.content_id != session.url:
+                    raise fault(409, "cast_not_owned")
+                queue.append(tracks)
+                session.source.native_items = queue.items()
+                return {"queueLength": len(queue.tracks)}
             if (not status or status.content_id!=session.url or getattr(status,"media_session_id",None) is None
                     or (station and status.player_state not in ("PLAYING","PAUSED","BUFFERING"))):
                 raise fault(409,"cast_not_owned")
@@ -1251,7 +1278,8 @@ class Controller:
         # while the same receiver application and media remain ours.
         if (not status or status.player_state!="IDLE" or status.idle_reason not in ("FINISHED","ERROR")
                 or (status.content_id and not self.owns_media(session,status.content_id))
-                or not session.receiver_app_session or getattr(session.cast.status,"session_id",None)!=session.receiver_app_session):
+                or (not session.airplay_audio and (not session.receiver_app_session
+                    or getattr(session.cast.status,"session_id",None)!=session.receiver_app_session))):
             return False
         if station.ready:
             station.tracks.extend(station.ready);station.ready=[]
@@ -1372,7 +1400,8 @@ class Controller:
                         return
                     m = session.cast.media_controller.status
                     if (m.content_id not in (None, "", session.url) or (not manual and m.player_state in ("PLAYING", "PAUSED"))
-                            or (session.radio and (session.disconnect_pending or getattr(session.cast.status,"session_id",None)!=session.receiver_app_session))):
+                            or (session.radio and (session.disconnect_pending or (not session.airplay_audio
+                                and getattr(session.cast.status,"session_id",None)!=session.receiver_app_session)))):
                         session.queue.clear()
                         return
                     old = (session.source, session.receiver, session.url, session.title,
@@ -1486,12 +1515,23 @@ class Controller:
                 return self.snapshot(session, "loading", session.last_position)
             if session.source.native_items:
                 m = self.update_native_queue(session)
+                if (session.airplay_audio and session.loaded and m and m.content_id == session.url
+                        and m.player_state == "IDLE" and m.idle_reason == "FINISHED"):
+                    if session.wants_playback and session.queue_offset + 1 < len(session.source.native_items):
+                        self.step_airplay_queue(session, session.queue_offset + 1)
+                        return self.snapshot(session, "loading", 0)
+                    if session.wants_playback and session.radio and session.source.online_queue:
+                        station = session.radio
+                        station.waiting_since = station.waiting_since or time.monotonic()
+                        if time.monotonic() - station.waiting_since < RADIO_WAIT_SECONDS and len(station.tracks) < RADIO_TRACK_LIMIT:
+                            return self.snapshot(session, "loading", session.last_position)
+                    return self.snapshot(session, "finished", session.last_duration)
                 if m and m.content_id == session.url:
                     state = {"PLAYING": "playing", "PAUSED": "paused", "BUFFERING": "loading"}.get(m.player_state)
                     if state:
                         if state=="loading" and session.file_waiting:return self.snapshot(session,"paused",session.last_position)
                         return self.snapshot(session, state, session.last_position)
-                if m and m.player_state == "IDLE" and m.idle_reason == "FINISHED" and session.queue_offset == len(session.source.native_items)-1:
+                if not session.airplay_audio and m and m.player_state == "IDLE" and m.idle_reason == "FINISHED" and session.queue_offset == len(session.source.native_items)-1:
                     if self.continue_radio(session,m):return self.snapshot(session,"loading",session.last_position)
                     return self.snapshot(session, "finished", session.last_duration)
                 if (m and m.player_state=="IDLE" and m.idle_reason=="FINISHED" and session.uncertain_queue_length is not None
@@ -1500,11 +1540,11 @@ class Controller:
                     return self.snapshot(session,"finished",session.last_duration)
                 if self.can_resume_file(session,m):
                     return self.snapshot(session,"paused",session.last_position)
-                if (session.source.online_queue and session.queue_offset==0 and not session.loaded and m and m.idle_reason=="ERROR"
+                if (not session.airplay_audio and session.source.online_queue and session.queue_offset==0 and not session.loaded and m and m.idle_reason=="ERROR"
                         and self.owns_media(session,m.content_id)):
                     self.sequential_music(session);self.load(session,session.last_position,True)
                     return self.snapshot(session,"loading",session.last_position)
-                if (session.source.online_queue and m and m.player_state=="IDLE" and m.idle_reason=="ERROR"
+                if (not session.airplay_audio and session.source.online_queue and m and m.player_state=="IDLE" and m.idle_reason=="ERROR"
                         and m.content_id==session.url and session.queue_offset<len(session.source.native_items)-1
                         and session.failed_queue_offset!=session.queue_offset):
                     # A catalog entry can become unavailable even after its
@@ -1671,6 +1711,11 @@ class Controller:
                     session.relay_last_motion=session.relay_sample_at=time.monotonic()
                     session.relay_progress=0
                 m.seek(value)
+            elif action in ("next", "previous") and session.airplay_audio and session.source.native_items:
+                target = session.queue_offset + (1 if action == "next" else -1)
+                if not 0 <= target < len(session.source.native_items):
+                    raise fault(409, "cast_action_unsupported")
+                self.step_airplay_queue(session, target)
             elif action == "next" and session.source.native_items and session.queue_offset < len(session.source.native_items)-1: m.queue_next()
             elif action == "previous" and session.source.native_items and session.queue_offset > 0:
                 if session.queue_offset==session.native_window_start:
