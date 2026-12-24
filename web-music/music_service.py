@@ -459,12 +459,12 @@ class MusicService:
             if error.status not in (409,503):
                 raise
 
-    def radio_tracks(self,seeds,excluded):
+    def radio_tracks(self,seeds,excluded,**options):
         # Recommendations are the same public guest catalog as the Radio UI.
         # No browser token, cookie, or external recipient is needed after handoff.
         if not self.catalog_slots.acquire(False):raise fault(429,"catalog_busy")
         try:
-            page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded})
+            page=self.public_catalog.radio({"seedIds":seeds,"excludeIds":excluded,**options})
             return [{"video":card["id"],"title":card["title"][:200],"artist":card.get("artist","")[:200],
                      "duration":card.get("duration") or 0,**{key:card[key] for key in ("album","year") if card.get(key)}} for row in page["rows"] for card in row["items"]
                     if card.get("kind")=="song" and card.get("provider")=="youtube"][:40]

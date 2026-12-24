@@ -145,6 +145,38 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(refill["rows"][0]["items"],[])
         self.assertEqual(client.search.call_count,2)
 
+    def test_radio_latest_uses_fresh_search_seeds_and_filters_by_release_year(self):
+        year=time.gmtime().tm_year
+        def song(index,release):
+            return {"videoId":f"{index:011d}","title":f"Fixture {index}","artist":"Test Artist","year":release}
+        newest,recent,old,unknown,future=[song(i,release) for i,release in enumerate((year,year-2,year-3,None,year+1))]
+        client=Mock()
+        client.search.side_effect=[[],[old],[newest,recent,old]]
+        client.get_watch_playlist.return_value={"tracks":[old,unknown,recent,future,newest]}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        page=catalog.radio({"prompt":"Fixture mood","latest":True})
+        self.assertEqual(page["seedIds"][:2],[newest["videoId"],recent["videoId"]])
+        client.search.assert_called_with(f"Fixture mood new music {year}",filter="songs",limit=12)
+        self.assertEqual([item["id"] for item in page["rows"][0]["items"]],[newest["videoId"],recent["videoId"]])
+        self.assertEqual(page["options"],{"latest":True})
+        refill=catalog.radio({"seedIds":page["seedIds"],"latest":True,"excludeIds":[newest["videoId"]]})
+        self.assertEqual([item["id"] for item in refill["rows"][0]["items"]],[recent["videoId"]])
+        for key in ("latest","shuffle"):
+            with self.assertRaises(ServiceError):
+                catalog.radio({"seedIds":page["seedIds"],key:"true"})
+
+    def test_radio_shuffle_reorders_the_pool_before_cutting_the_batch(self):
+        tracks=[{"videoId":f"{i:011d}","title":f"Fixture {i}"} for i in range(45)]
+        client=Mock()
+        client.get_watch_playlist.return_value={"tracks":tracks}
+        catalog=Catalog(Artwork(),client_factory=lambda:client)
+        request={"seedIds":[tracks[0]["videoId"]],"excludeIds":[tracks[-1]["videoId"]]}
+        with patch("catalog.random.shuffle",side_effect=lambda rows:rows.reverse()):
+            result=catalog.radio({**request,"shuffle":True})
+        self.assertEqual([item["id"] for item in result["rows"][0]["items"]],
+                         [track["videoId"] for track in tracks[-2:3:-1]])
+        self.assertEqual(result["options"],{"shuffle":True})
+
     def test_radio_artist_surprise_and_request_validation(self):
         from ytmusicapi.exceptions import YTMusicUserError
         artist="UC"+"a"*22

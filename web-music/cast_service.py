@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 
 import media_service as media
+from catalog import radio_options
 from cast_range import CHUNK, LOOKAHEAD_BYTES, RangeSource, byte_range
 from voice_service import Authority, Voice, ALIASES_PATH, JOB_PATH, START_PATH, VOICE_PREFIX
 from ha_dlna import HomeAssistant, movie_playlist, shifted_movie_playlist, prime_airplay_movie
@@ -353,6 +354,7 @@ class Radio:
     seeds: list
     recent: list
     tracks: list
+    options: dict = field(default_factory=dict)
     pending: bool = False
     retry_at: float = 0
     failures: int = 0
@@ -377,7 +379,7 @@ def radio_station(value, queue):
             or any(not isinstance(video,str) or not media.VIDEO_ID.fullmatch(video) for video in [*seeds,*recent])):
         raise fault(400,"invalid_radio_request")
     first=music_queue_items([value.get("current")],1)
-    return Radio(title,list(dict.fromkeys(seeds)),recent,[*first,*queue])
+    return Radio(title,list(dict.fromkeys(seeds)),recent,[*first,*queue],options=radio_options(value))
 
 
 @dataclass
@@ -1201,7 +1203,7 @@ class Controller:
         def generate():
             tracks=[]
             try:
-                candidates=self.radio_tracks(seeds,exclude)
+                candidates=self.radio_tracks(seeds,exclude,**station.options)
                 for track in music_queue_items(candidates,40):
                     if track["video"] not in existing:
                         existing.add(track["video"]);tracks.append(track)
@@ -1454,7 +1456,7 @@ class Controller:
         if session.radio:
             station=session.radio
             offset=max(0,session.queue_offset-20)
-            result["radioQueue"]={"title":station.title,"seedIds":station.seeds,"offset":offset,
+            result["radioQueue"]={"title":station.title,"seedIds":station.seeds,"offset":offset,**station.options,
                                   "tracks":station.tracks[offset:session.queue_offset+41]}
             result["queueLength"]=len(station.tracks)
         if waiting:

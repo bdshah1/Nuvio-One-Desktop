@@ -697,7 +697,7 @@ class CastTests(unittest.TestCase):
             callback_function(len(messages)<3,{})
         self.devices.media.send_message.side_effect=send
         prepared=self.controller.prepare(OWNER,{"device":DEVICE,"title":"Radio","source":{"kind":"music","id":"fixture","queue":[second],
-            "radio":{"title":"My station","seedIds":[first["video"]],"current":first}}},{})
+            "radio":{"title":"My station","seedIds":[first["video"]],"current":first,"latest":True,"shuffle":True}}},{})
         session=self.controller.owned(prepared["id"],OWNER)
         self.controller.start(session,0,True)
         # No sender status/append invocation. The relay's janitor alone
@@ -708,6 +708,7 @@ class CastTests(unittest.TestCase):
         self.assertEqual(session.radio.ready,[fourth])
         self.assertEqual([message["type"] for message in messages],["QUEUE_LOAD","QUEUE_INSERT","QUEUE_INSERT"])
         self.assertIn(second["video"],self.controller.radio_tracks.call_args_list[0].args[1])
+        self.assertEqual(self.controller.radio_tracks.call_args_list[0].kwargs,{"latest":True,"shuffle":True})
         with self.assertRaises(ServiceError):
             self.controller.append_music(session,{"queue":[fourth],"expectedLength":3})
         self.devices.media.status.content_id=self.controller.base+session.prefix+online.entry(2)
@@ -723,6 +724,7 @@ class CastTests(unittest.TestCase):
         self.devices.media.status.idle_reason=None
         status=self.controller.status(session,touch=False)
         self.assertEqual(status["radioQueue"]["tracks"][-1],fourth)
+        self.assertTrue(status["radioQueue"]["latest"] and status["radioQueue"]["shuffle"])
         self.assertEqual(status["queueOffset"],3)
         self.controller.stop(session)
         self.assertTrue(session.closed)

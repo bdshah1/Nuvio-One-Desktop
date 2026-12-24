@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import time
@@ -20,6 +21,17 @@ MAX_CATALOG_RESPONSE = 8 * 1024 * 1024
 ALBUM_YEAR_CACHE_LIMIT = 512
 ALBUM_YEAR_CACHE_SECONDS = 86400
 ALBUM_YEAR_BATCH = 4
+
+
+def radio_options(data):
+    options = {}
+    for key in ("latest", "shuffle"):
+        value = data.get(key, False)
+        if type(value) is not bool:
+            raise ServiceError(400, "invalid_radio_request")
+        if value:
+            options[key] = value
+    return options
 
 def long_radio_track(track):
     # Prefer individual recordings in a radio rotation. Keep longer works
@@ -258,6 +270,14 @@ class Catalog:
 
         prompt=data.get("prompt","")
         surprise=data.get("surprise",False)
+        options=radio_options(data)
+        latest=options.get("latest",False)
+        shuffle=options.get("shuffle",False)
+        year=time.gmtime().tm_year
+
+        def recent(track):
+            release=release_year(track.get("year"))
+            return release is not None and year-2<=int(release)<=year
         if not isinstance(prompt,str) or len(prompt)>120 or type(surprise) is not bool:
             raise ServiceError(400,"invalid_radio_request")
         prompt=prompt.strip()
@@ -283,6 +303,10 @@ class Catalog:
                         if not tracks:
                             tracks=self.radio_tracks(artist.get("videos",{}).get("results"))
                         if tracks:
+                            if shuffle:
+                                anchors=[track for track in tracks[:8] if not long_radio_track(track)]
+                                random.shuffle(anchors)
+                                tracks=anchors+[track for track in tracks if track not in anchors]
                             seed_tracks.append(tracks[0])
                             # One selected artist gets additional anchor songs
                             # to provide fresh mixes on subsequent radio rounds.
@@ -306,6 +330,12 @@ class Catalog:
                 if prompt and len(seed_tracks)<3:
                     if not candidates:
                         candidates=self.radio_prompt_tracks(client,prompt)
+                    if shuffle and candidates:
+                        # Retain the strongest match and vary the other anchors
+                        # so restarting changes recommendations as well as order.
+                        alternate=candidates[1:]
+                        random.shuffle(alternate)
+                        candidates=[candidates[0],*alternate]
                     # Anchor the most relevant result, then favour different
                     # artists before filling unused slots with other songs.
                     names_seen={track["artist"].casefold() for track in seed_tracks}
@@ -324,6 +354,19 @@ class Catalog:
             except failures:
                 if not seed_tracks:
                     raise upstream_error("catalog_unavailable") from None
+            if latest:
+                # Ordinary artist and mood results often lead with all-time
+                # favourites. Add fresh search anchors before expanding radio.
+                query=" ".join([prompt,*artist_names]).strip()
+                if query:
+                    try:
+                        fresh=self.radio_tracks(client.search(f"{query[:120]} new music {year}",filter="songs",limit=12))
+                        candidates=[track for track in fresh if not long_radio_track(track) and
+                                    (not track.get("year") or recent(track))]
+                        candidates.sort(key=recent,reverse=True)
+                        seed_tracks=candidates[:2]+seed_tracks
+                    except failures:
+                        pass
             seeds=list(dict.fromkeys(track["id"] for track in seed_tracks))[:3]
             if not seeds:
                 raise ServiceError(422,"radio_no_tracks")
@@ -332,7 +375,12 @@ class Catalog:
         for seed in seeds:
             try:
                 response=client.get_watch_playlist(videoId=seed,radio=True,limit=25)
-                pools.append(iter(self.radio_tracks(response.get("tracks"))))
+                cards=self.radio_tracks(response.get("tracks"))
+                if latest:
+                    cards=[card for card in cards if recent(card)]
+                if shuffle:
+                    random.shuffle(cards)
+                pools.append(iter(cards))
             except failures:
                 continue
         if not pools:
@@ -342,7 +390,8 @@ class Catalog:
         # balanced. Suppress repeat video identities across all pools and
         # successive batches without a server-side station or user history.
         tracks=[]
-        while pools and len(tracks)<40:
+        limit=75 if latest or shuffle else 40
+        while pools and len(tracks)<limit:
             active=[]
             for pool in pools:
                 for card in pool:
@@ -351,11 +400,19 @@ class Catalog:
                         excluded.add(card["id"])
                         active.append(pool)
                         break
-                if len(tracks)>=40:
+                if len(tracks)>=limit:
                     break
             pools=active
+        if latest:
+            tracks.sort(key=lambda track: (-int(track["year"]),long_radio_track(track)))
+        else:
+            tracks.sort(key=long_radio_track)
+        tracks=tracks[:40]
+        if latest and shuffle:
+            random.shuffle(tracks)
+            tracks.sort(key=long_radio_track)
         title=prompt or ", ".join(artist_names) or "Radio"
-        return {"rows":[{"title":text(title,120),"items":sorted(tracks,key=long_radio_track)}],"seedIds":seeds}
+        return {"rows":[{"title":text(title,120),"items":tracks}],"seedIds":seeds,"options":options}
 
     def bollywood(self):
         from ytmusicapi.exceptions import YTMusicError
