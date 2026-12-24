@@ -8,6 +8,7 @@ from datetime import datetime
 import ipaddress
 import json
 import math
+import plistlib
 import re
 import threading
 import time
@@ -117,6 +118,9 @@ class Renderer:
     name: str
     cast_id: str
     peer: str
+    kind: str = "dlna"
+    address: str | None = None
+    other_peer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,9 +175,21 @@ class HomeAssistant:
                 raise ValueError("Invalid HA renderer")
             if not isinstance(cast_id, str) or str(uuid.UUID(cast_id)) != cast_id or entity in self.entities:
                 raise ValueError("Invalid duplicate HA renderer")
+            kind = row.get("kind", "dlna")
+            address = row.get("address")
+            other_peer = row.get("otherPeer")
+            if kind not in ("dlna", "airplay") or (other_peer is not None and (not isinstance(other_peer, str) or not ENTITY.fullmatch(other_peer))):
+                raise ValueError("Invalid HA renderer transport")
+            if kind == "airplay":
+                if not isinstance(address, str) or not ipaddress.IPv4Address(address).is_private:
+                    raise ValueError("AirPlay requires a fixed private address")
+            elif address is not None or other_peer is not None:
+                raise ValueError("Invalid DLNA renderer fields")
             identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, "nuvio-ha-dlna:" + entity))
-            self.renderers[identifier] = Renderer(identifier, entity, name, cast_id, peer)
+            self.renderers[identifier] = Renderer(identifier, entity, name, cast_id, peer, kind, address, other_peer)
             self.entities.update((entity, peer))
+            if other_peer:
+                self.entities.add(other_peer)
         self.thread = threading.Thread(target=self.poll, name="ha-dlna-discovery", daemon=True)
         self.thread.start()
 
@@ -185,7 +201,7 @@ class HomeAssistant:
         return cls(base, Path(environ["MUSIC_HA_DLNA_TOKEN_FILE"]).read_text(encoding="ascii").strip(),
                    json.loads(environ["MUSIC_HA_DLNA_DEVICES"]))
 
-    def request(self, path, payload=None):
+    def request(self, path, payload=None, read_timeout=None):
         # Never follow a redirect that could forward the credential outside HA.
         # Avoid ambient HTTP proxies on the worker's VPN network.
         try:
@@ -193,7 +209,7 @@ class HomeAssistant:
                 client.trust_env = False
                 reply = client.request("POST" if payload is not None else "GET", self.base + path,
                                        json=payload, headers={"Authorization": "Bearer " + self.token},
-                                       timeout=(2, 8 if payload is not None else 3), allow_redirects=False)
+                                       timeout=(2, read_timeout if read_timeout is not None else 8 if payload is not None else 3), allow_redirects=False)
                 if reply.status_code != 200:
                     print(json.dumps({"haDlna":"request_failed","method":"POST" if payload is not None else "GET","status":reply.status_code}),flush=True)
                     raise fault("cast_receiver_unavailable")
@@ -216,6 +232,46 @@ class HomeAssistant:
             raise fault("invalid_cast_action", 400)
         self.request("/api/services/media_player/" + action, {"entity_id": renderer.entity, **data})
 
+    def airplay_load(self, renderer, url, title):
+        if self.renderers.get(renderer.id) != renderer or renderer.kind != "airplay":
+            raise fault("invalid_cast_action", 400)
+        # HA's Apple TV integration keeps this service call open for the
+        # complete AirPlay URL playback. Stop is a separate service call.
+        self.request("/api/services/media_player/play_media", {
+            "entity_id": renderer.entity, "media_content_id": url,
+            "media_content_type": "video", "extra": {"title": title},
+        }, read_timeout=86400)
+
+    def airplay_request(self, renderer, action="info", value=None):
+        if self.renderers.get(renderer.id) != renderer or renderer.kind != "airplay":
+            raise fault("invalid_cast_action", 400)
+        if action == "info":
+            method, path = "GET", "/playback-info"
+        elif action == "rate" and value in (0, 1):
+            method, path = "POST", f"/rate?value={value:.1f}"
+        elif action == "seek" and type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 86400:
+            method, path = "POST", f"/scrub?position={value:.3f}"
+        else:
+            raise fault("invalid_cast_action", 400)
+        try:
+            with requests.Session() as client:
+                client.trust_env = False
+                with client.request(method, f"http://{renderer.address}:7000{path}", timeout=(2, 4),
+                                    allow_redirects=False, stream=True) as reply:
+                    if reply.status_code != 200:
+                        raise fault("cast_receiver_unavailable")
+                    if action != "info":
+                        return None
+                    body = reply.raw.read(65537)
+            if len(body) > 65536:
+                raise fault("cast_receiver_unavailable")
+            data = plistlib.loads(body) if body else {}
+            if not isinstance(data, dict):
+                raise fault("cast_receiver_unavailable")
+            return data
+        except (requests.RequestException, ValueError, OSError, plistlib.InvalidFileException):
+            raise fault("cast_receiver_unavailable") from None
+
     def poll(self):
         while not self.stopped.is_set():
             for renderer in self.renderers.values():
@@ -223,6 +279,8 @@ class HomeAssistant:
                     return
                 try:
                     state = self.state(renderer.entity)
+                    if renderer.kind == "airplay":
+                        self.airplay_request(renderer)
                 except media.ServiceError:
                     state = None
                 with self.lock:
@@ -232,7 +290,7 @@ class HomeAssistant:
     def list(self):
         with self.lock:
             now = time.monotonic()
-            return [{"id": renderer.id, "name": renderer.name, "kind": "dlna", "castId": renderer.cast_id}
+            return [{"id": renderer.id, "name": renderer.name, "kind": renderer.kind, "castId": renderer.cast_id}
                     for renderer in self.renderers.values()
                     if renderer.id in self.cache and self.cache[renderer.id][0] is not None
                     and self.cache[renderer.id][0].state in AVAILABLE and now - self.cache[renderer.id][1] <= 15]
@@ -250,7 +308,7 @@ class HomeAssistant:
         renderer = self.renderers.get(device)
         if renderer is None:
             raise fault("cast_receiver_unavailable", 404)
-        receiver = DlnaReceiver(self, renderer)
+        receiver = AirPlayReceiver(self, renderer) if renderer.kind == "airplay" else DlnaReceiver(self, renderer)
         if takeover:
             receiver.take_over()
         receiver.check_available()
@@ -309,6 +367,14 @@ class DlnaReceiver:
         peer = self.api.state(self.renderer.peer)
         if peer.state in ACTIVE:
             raise fault("cast_receiver_busy", 409)
+        for renderer in self.api.renderers.values():
+            if renderer.kind == "airplay" and renderer.cast_id == self.renderer.cast_id:
+                try:
+                    playing = self.api.airplay_request(renderer)
+                except media.ServiceError:
+                    continue
+                if playing:
+                    raise fault("cast_receiver_busy", 409)
 
     def replacement(self):
         # The HA renderer uses a new transport URL for each grant. Keep the
@@ -473,3 +539,222 @@ class DlnaMedia:
         if not self.receiver.can_seek:
             raise fault("cast_action_unsupported", 409)
         self.receiver.action("media_seek", SEEK, seek_position=value)
+
+
+class AirPlayReceiver:
+    """HA-owned AirPlay URL playback with the renderer's session telemetry.
+
+    HA's Apple TV integration does not surface video positions on an
+    AirPlay-only receiver. Keep its own long-running LOAD request and verify
+    the UUID from the admitted receiver before giving it playback commands.
+    """
+    def __init__(self, api, renderer):
+        self.api, self.renderer = api, renderer
+        self.media_controller = AirPlayMedia(self)
+        self.expected_url = ""
+        self.session_uuid = None
+        self.finished = threading.Event()
+        self.finished.set()
+        self.cancelled = threading.Event()
+        self.failed = False
+        self.cached = None
+        self.cached_at = 0
+        self.started_at = 0
+        self.last_position = self.last_duration = 0
+        self.timeline_offset = None
+        self.seek_error = False
+        self.pending_seek = None
+        self.seek_sent = 0
+        self.pending_pause = False
+
+    def info(self, fresh=False):
+        if fresh or self.cached is None or time.monotonic() - self.cached_at >= .6:
+            self.cached = self.api.airplay_request(self.renderer)
+            self.cached_at = time.monotonic()
+        return self.cached
+
+    @staticmethod
+    def identifier(info):
+        value = info.get("uuid")
+        return value if isinstance(value, str) and 1 <= len(value) <= 100 else None
+
+    def check_available(self):
+        state = self.api.state(self.renderer.entity)
+        if state.state not in AVAILABLE:
+            raise fault("cast_receiver_unavailable")
+        current = self.info(True)
+        if current and (not self.session_uuid or self.identifier(current) != self.session_uuid):
+            raise fault("cast_receiver_busy", 409)
+        for peer in (self.renderer.peer, self.renderer.other_peer):
+            if peer and self.api.state(peer).state in ACTIVE:
+                raise fault("cast_receiver_busy", 409)
+
+    def take_over(self):
+        # A foreign AirPlay connection cannot be stopped by HA's own stream
+        # controller. The user can disconnect it from the original sender.
+        try:
+            self.check_available()
+        except media.ServiceError:
+            raise fault("cast_takeover_failed") from None
+
+    def replacement(self):
+        self.check_available()
+        self.stop_owned(self.expected_url)
+        return AirPlayReceiver(self.api, self.renderer)
+
+    @property
+    def status(self):
+        return SimpleNamespace(volume_level=None, volume_muted=None, app_id=None, session_id=None)
+
+    @property
+    def is_idle(self):
+        try:
+            return not self.info(True) and self.finished.is_set()
+        except media.ServiceError:
+            return False
+
+    @property
+    def can_seek(self):
+        if self.timeline_offset is not None:
+            return False
+        try:
+            info = self.info()
+            return bool(self.session_uuid and self.identifier(info) == self.session_uuid and info.get("seekableTimeRanges"))
+        except media.ServiceError:
+            return False
+
+    def control(self, action, value):
+        info = self.info(True)
+        if not self.session_uuid or self.identifier(info) != self.session_uuid or self.finished.is_set():
+            raise fault("cast_not_owned", 409)
+        self.api.airplay_request(self.renderer, action, value)
+        self.cached_at = 0
+
+    def stop_owned(self, *urls):
+        if self.expected_url not in urls or not self.expected_url:
+            return
+        self.cancelled.set()
+        info = self.info(True)
+        identity = self.identifier(info)
+        if self.session_uuid and identity and identity != self.session_uuid:
+            return
+        if self.finished.is_set() and not info:
+            return
+        # Only HA's own ongoing LOAD is eligible for STOP. During initial
+        # loading it may not have published a UUID yet.
+        if (self.finished.is_set() and not self.session_uuid) or (info and not identity):
+            raise fault("cast_stop_failed")
+        self.api.service(self.renderer, "media_stop")
+        deadline = time.monotonic() + 8
+        last_stop = time.monotonic()
+        while time.monotonic() < deadline:
+            current = self.info(True)
+            if self.finished.is_set() and (not current or self.session_uuid and self.identifier(current) != self.session_uuid):
+                return
+            if current and not self.session_uuid and not self.finished.is_set():
+                self.session_uuid = self.identifier(current)
+            # A disconnected pending LOAD may only have just entered HA.
+            # Retry STOP while the request is outstanding and the exact
+            # receiver session is still ours.
+            if time.monotonic() - last_stop >= 1.5 and (not current or self.identifier(current) == self.session_uuid):
+                self.api.service(self.renderer, "media_stop")
+                last_stop = time.monotonic()
+            time.sleep(.25)
+        raise fault("cast_stop_failed")
+
+    def set_volume(self, value):
+        raise fault("cast_action_unsupported", 409)
+
+    def set_volume_muted(self, value):
+        raise fault("cast_action_unsupported", 409)
+
+
+class AirPlayMedia:
+    def __init__(self, receiver):
+        self.receiver = receiver
+
+    def play_media(self, url, mime, *, title, current_time, autoplay, stream_type, media_info):
+        receiver = self.receiver
+        if not receiver.finished.is_set():
+            receiver.stop_owned(receiver.expected_url)
+        receiver.check_available()
+        receiver.expected_url = url
+        receiver.session_uuid = None
+        receiver.started_at = time.monotonic()
+        receiver.last_position = receiver.last_duration = 0
+        receiver.pending_seek = number(current_time) if current_time else None
+        receiver.seek_sent = 0
+        receiver.seek_error = receiver.failed = False
+        receiver.pending_pause = not autoplay
+        receiver.cached_at = 0
+        receiver.cancelled.clear()
+        receiver.finished.clear()
+
+        def load():
+            try:
+                if not receiver.cancelled.is_set():
+                    receiver.api.airplay_load(receiver.renderer, url, title)
+            except Exception:
+                receiver.failed = True
+            finally:
+                receiver.finished.set()
+
+        threading.Thread(target=load, name="ha-airplay-load", daemon=True).start()
+
+    @property
+    def status(self):
+        receiver = self.receiver
+        try:
+            info = receiver.info()
+        except media.ServiceError:
+            return SimpleNamespace(content_id=None, player_state="UNKNOWN", idle_reason=None, adjusted_current_time=0, duration=0)
+        identity = receiver.identifier(info)
+        if identity and not receiver.session_uuid and not receiver.finished.is_set() and receiver.expected_url:
+            receiver.session_uuid = identity
+        own = bool(identity and identity == receiver.session_uuid)
+        if own and not receiver.finished.is_set():
+            position = number(info.get("position"))
+            duration = number(info.get("duration"))
+            offset = receiver.timeline_offset or 0
+            ready = info.get("readyToPlay") is True
+            if ready and receiver.pending_seek is not None:
+                if not receiver.seek_sent:
+                    try:
+                        receiver.control("seek", receiver.pending_seek)
+                        receiver.seek_sent = time.monotonic()
+                    except media.ServiceError:
+                        receiver.seek_error = True
+                        receiver.pending_seek = None
+                elif abs(position - receiver.pending_seek) < 4 or position >= receiver.pending_seek:
+                    receiver.pending_seek = None
+                elif time.monotonic() - receiver.seek_sent > 8:
+                    receiver.seek_error = True
+                    receiver.pending_seek = None
+            if ready and receiver.pending_pause and receiver.pending_seek is None:
+                try:
+                    receiver.control("rate", 0)
+                except media.ServiceError:
+                    pass
+                receiver.pending_pause = False
+                return SimpleNamespace(content_id=receiver.expected_url, player_state="BUFFERING", idle_reason=None,
+                                       adjusted_current_time=position + offset, duration=duration + offset)
+            receiver.last_position = position + offset
+            receiver.last_duration = duration + offset if duration else 0
+            state = "BUFFERING" if not ready or receiver.pending_seek is not None else "PAUSED" if info.get("rate") == 0 else "PLAYING"
+            return SimpleNamespace(content_id=receiver.expected_url, player_state=state, idle_reason=None,
+                                   adjusted_current_time=receiver.last_position, duration=receiver.last_duration)
+        reason = "ERROR" if receiver.failed else "FINISHED" if receiver.last_duration and receiver.last_position >= receiver.last_duration - 3 else "CANCELLED" if receiver.session_uuid else None
+        return SimpleNamespace(content_id=receiver.expected_url if not info and receiver.finished.is_set() else None,
+                               player_state="IDLE" if receiver.finished.is_set() else "BUFFERING", idle_reason=reason,
+                               adjusted_current_time=receiver.last_position, duration=receiver.last_duration)
+
+    def play(self):
+        self.receiver.control("rate", 1)
+
+    def pause(self):
+        self.receiver.control("rate", 0)
+
+    def seek(self, value):
+        if not self.receiver.can_seek:
+            raise fault("cast_action_unsupported", 409)
+        self.receiver.control("seek", value)

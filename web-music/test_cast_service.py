@@ -16,7 +16,7 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,cast_subtitle,factory
 from media_service import MIME_HLS, ServiceError, Upstream
-from ha_dlna import DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist
+from ha_dlna import AirPlayReceiver, DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist
 from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -1782,6 +1782,103 @@ class HaDlnaTests(unittest.TestCase):
         self.assertEqual(select_movie_playlist(base,manifest),base.rsplit('/',1)[0]+"/a0-v720.m3u8")
         with self.assertRaises(ServiceError):
             select_movie_playlist(base,manifest.replace("a0-v720.m3u8","https://foreign/a0-v720.m3u8"))
+
+
+class AirPlayTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.renderer = Renderer("00000000-0000-4000-8000-000000000011", "media_player.airplay", "Fixture AirPlay", DEVICE,
+                                 "media_player.dlna", "airplay", "10.54.8.14", "media_player.google_cast")
+        self.info = {}
+        self.load_started = threading.Event()
+        self.release_load = threading.Event()
+        self.api.state.return_value = State.read({"state":"idle", "attributes":{}})
+        self.api.airplay_request.side_effect = self.request
+        self.api.airplay_load.side_effect = self.load
+        self.api.service.side_effect = self.service
+        self.receiver = AirPlayReceiver(self.api, self.renderer)
+        self.addCleanup(self.release_load.set)
+
+    def request(self, renderer, action="info", value=None):
+        self.assertEqual(renderer, self.renderer)
+        if action == "info":
+            return dict(self.info)
+        if action == "rate":
+            self.info["rate"] = value
+        if action == "seek":
+            self.info["position"] = value
+
+    def load(self, renderer, url, title):
+        self.info.update(uuid="fixture-owned-session", duration=60, readyToPlay=True, position=0, rate=1,
+                         seekableTimeRanges=[{"start":0,"duration":60}])
+        self.load_started.set()
+        self.release_load.wait(10)
+
+    def service(self, renderer, action, **kwargs):
+        self.assertEqual(renderer, self.renderer)
+        self.assertEqual(action, "media_stop")
+        self.info.clear()
+        self.release_load.set()
+
+    def begin(self, position=0):
+        self.receiver.media_controller.play_media("http://relay/cast/fixture", MIME_HLS, title="Fixture", current_time=position,
+                                                  autoplay=True, stream_type="BUFFERED", media_info={})
+        self.assertTrue(self.load_started.wait(2))
+
+    def test_airplay_status_commands_and_confirmed_stop_use_playback_uuid(self):
+        self.begin()
+        self.receiver.cached_at = 0
+        status = self.receiver.media_controller.status
+        self.assertEqual(status.content_id, "http://relay/cast/fixture")
+        self.assertEqual(status.player_state, "PLAYING")
+        self.assertTrue(self.receiver.can_seek)
+        self.receiver.media_controller.pause()
+        self.assertEqual(self.receiver.media_controller.status.player_state, "PAUSED")
+        self.receiver.media_controller.seek(12)
+        self.receiver.media_controller.play()
+        self.assertEqual(self.receiver.media_controller.status.adjusted_current_time, 12)
+        self.receiver.stop_owned("http://relay/cast/fixture")
+        self.assertTrue(self.receiver.finished.is_set())
+        self.assertTrue(self.receiver.is_idle)
+
+    def test_airplay_does_not_stop_or_command_foreign_uuid(self):
+        self.begin()
+        self.receiver.cached_at = 0
+        self.receiver.media_controller.status
+        self.info["uuid"] = "foreign-session"
+        with self.assertRaises(ServiceError):
+            self.receiver.media_controller.pause()
+        self.receiver.stop_owned("http://relay/cast/fixture")
+        self.api.service.assert_not_called()
+
+    def test_airplay_resume_waits_for_confirmed_initial_seek(self):
+        self.begin(24)
+        self.receiver.cached_at = 0
+        self.assertEqual(self.receiver.media_controller.status.player_state, "BUFFERING")
+        self.receiver.cached_at = 0
+        status = self.receiver.media_controller.status
+        self.assertEqual(status.adjusted_current_time, 24)
+        self.assertEqual(status.player_state, "PLAYING")
+        self.receiver.stop_owned("http://relay/cast/fixture")
+
+    def test_controller_routes_video_to_airplay_and_disconnects_by_device(self):
+        self.api.list.return_value = [{"id":self.renderer.id,"name":self.renderer.name,"kind":"airplay","castId":DEVICE}]
+        self.api.physical_id.side_effect = lambda device: DEVICE if device == self.renderer.id else device
+        self.api.renderers = {self.renderer.id:self.renderer}
+        self.api.connect.return_value = self.receiver
+        source = Source(MIME_HLS, external="/iptv/cast/access/fixture/secret/a0.m3u8", release=Mock())
+        controller = Controller("http://10.54.8.15:58103", FakeDevices(), lambda *_: OWNER, lambda *_: source, dlna=self.api)
+        self.addCleanup(controller.close)
+        with patch("cast_service.movie_playlist", side_effect=lambda url:url):
+            prepared = controller.prepare(OWNER, {"device":self.renderer.id,"title":"Fixture","source":{"kind":"relay-vod"},"persistentVideo":True}, {})
+            session = controller.owned(prepared["id"], OWNER)
+            controller.start(session, 0, True)
+        self.assertTrue(self.load_started.wait(2))
+        self.receiver.cached_at = 0
+        self.assertEqual(controller.status(session)["state"], "playing")
+        self.assertEqual(controller.active(OWNER)[0]["device"]["kind"], "airplay")
+        controller.disconnect_device(OWNER,self.renderer.id)
+        source.release.assert_called_once()
 
 
 if __name__ == "__main__":

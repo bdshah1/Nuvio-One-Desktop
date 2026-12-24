@@ -522,7 +522,7 @@ class Controller:
         devices = {item["id"]: item for item in self.device_list()}
         if self.dlna:
             for item in self.dlna.renderers.values():
-                devices.setdefault(item.id, {"id":item.id,"name":item.name,"kind":"dlna"})
+                devices.setdefault(item.id, {"id":item.id,"name":item.name,"kind":item.kind})
         result = []
         for session in sessions:
             try:
@@ -670,7 +670,7 @@ class Controller:
         selected = next((item for item in self.device_list() if item["id"] == device), None)
         if selected is None:
             raise fault(404, "cast_receiver_unavailable")
-        dlna = selected.get("kind") == "dlna"
+        dlna = selected.get("kind") in ("dlna", "airplay")
         queue = music_queue_items(descriptor.get("queue",[]))
         if queue and descriptor.get("kind")!="music":
             raise fault(400, "invalid_cast_queue")
