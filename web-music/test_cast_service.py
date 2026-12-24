@@ -16,7 +16,7 @@ from cast_range import CHUNK, CACHE_BYTES, RangeSource, byte_range
 from cast_service import Controller, Devices, Source, serve, disconnect
 from cast_sources import OnlineMusicQueue,cast_subtitle,factory
 from media_service import MIME_HLS, ServiceError, Upstream
-from ha_dlna import AirPlayReceiver, DlnaReceiver, Renderer, State, select_movie_playlist, shifted_movie_playlist, prime_airplay_movie
+from ha_dlna import AirPlayReceiver, DlnaReceiver, HomeAssistant, Renderer, State, select_movie_playlist, shifted_movie_playlist, prime_airplay_movie
 from datetime import datetime, timezone
 
 DEVICE = "00000000-0000-4000-8000-000000000001"
@@ -1863,7 +1863,30 @@ class AirPlayTests(unittest.TestCase):
         self.assertEqual(status.player_state, "PLAYING")
         self.receiver.stop_owned("http://relay/cast/fixture")
 
-    def test_audio_opt_in_advances_airplay_urls_and_disconnects(self):
+    def test_available_airplay_receivers_advertise_audio(self):
+        rows = [
+            {"entity": f"media_player.fixture_{index}", "name": name, "castId": DEVICE,
+             "peer": "media_player.google_cast", "kind": kind,
+             **({"address": f"10.54.8.{index + 10}"} if kind == "airplay" else {})}
+            for index, (name, kind) in enumerate((
+                ("First AirPlay", "airplay"), ("Second AirPlay", "airplay"),
+                ("Offline AirPlay", "airplay"), ("DLNA", "dlna"),
+            ))
+        ]
+        with patch.object(HomeAssistant, "poll"):
+            api = HomeAssistant("http://10.54.8.2:8123", "fixture", rows)
+        self.addCleanup(api.close)
+        for renderer in api.renderers.values():
+            state = "unavailable" if renderer.name == "Offline AirPlay" else "idle"
+            api.cache[renderer.id] = (State.read({"state": state, "attributes": {}}), time.monotonic())
+
+        devices = {row["name"]: row for row in api.list()}
+        self.assertEqual(set(devices), {"First AirPlay", "Second AirPlay", "DLNA"})
+        self.assertIs(devices["First AirPlay"]["audio"], True)
+        self.assertIs(devices["Second AirPlay"]["audio"], True)
+        self.assertNotIn("audio", devices["DLNA"])
+
+    def test_airplay_audio_queue_advances_and_disconnects(self):
         airplay = Mock()
         renderer = {"id":self.renderer.id,"name":self.renderer.name,"kind":"airplay","castId":DEVICE}
         airplay.list.return_value = [renderer]
